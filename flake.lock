@@ -119,11 +119,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792977339,
-        "narHash": "sha256-hqkVilblpykHOBBMc45/yPG75CgSQBOIXp1IA6q+OD4=",
+        "lastModified": 1793660673,
+        "narHash": "sha256-r1UCS7kqCu37HNnu3CxDLQ5uYk4gZVY1m1LLxdt2Fw4=",
         "owner": "daveman1010221",
         "repo": "vigil-rs-nix",
-        "rev": "8e050cf903cc2cea9d05e1ccaa2341703545e3de",
+        "rev": "8c9db7cb2fe5a3ea240dd3693cd8197b2d5129a4",
         "type": "github"
       },
       "original": {
