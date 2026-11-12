@@ -168,6 +168,20 @@
     }
     {
       after = [ "kube-apiserver" ];
+      command = "/bin/u7s-kube-nftpolicy";
+      enabled = true;
+      killDelay = null;
+      logs = u:
+        u.Disabled;
+      name = "kube-nftpolicy";
+      onFailure = u:
+        u.Restart;
+      onSuccess = u:
+        u.Restart;
+      summary = "NetworkPolicy, enforced in nftables";
+    }
+    {
+      after = [ "kube-apiserver" ];
       command = "/bin/u7s-cluster-bootstrap";
       enabled = true;
       killDelay = null;

@@ -29,6 +29,7 @@ in      Node.base "nix-usernetes-node" (p.common # p.pods # p.controlPlane) boot
           , s.kubeScheduler
           , s.kubelet
           , s.kubeProxy // { after = [ "kube-apiserver" ] }
+          , s.kubeNftpolicy // { after = [ "kube-apiserver" ] }
           , s.clusterBootstrap
           ]
         }

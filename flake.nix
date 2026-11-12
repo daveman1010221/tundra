@@ -13,9 +13,13 @@
     nix-container-lib.inputs.nixpkgs.follows = "nixpkgs";
     nix-container-lib.inputs.flake-utils.follows = "flake-utils";
     nix-container-lib.inputs.vigil-rs.follows = "vigil-rs";
+    # NetworkPolicy, enforced on each node in nftables, IPv4 only: a node service on every node that runs pods.
+    kube-nftpolicy.url = "github:daveman1010221/kube-nftpolicy";
+    kube-nftpolicy.inputs.nixpkgs.follows = "nixpkgs";
+    kube-nftpolicy.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils, vigil-rs, nix-container-lib }:
+  outputs = { self, nixpkgs, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
     flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
       let
         pkgs = import nixpkgs {
@@ -335,6 +339,19 @@
             --proxy-mode=nftables \
             --cluster-cidr=${clusterCidr} \
             --conntrack-max-per-core=0
+        '';
+
+        # NetworkPolicy, enforced on the node by kube-nftpolicy (its own flake), for the node's pods, in an nftables table
+        # of the `ip` family. A worker has its own kubeconfig (kube-nftpolicy.conf, written by `just cluster-init`),
+        # whose user reads pods, namespaces and NetworkPolicies (its rbac.yaml, applied by cluster-bootstrap); the
+        # single node uses the admin's.
+        kubeNftpolicy = kube-nftpolicy.packages.${system}.default;
+        kubeNftpolicyRun = pkgs.writeShellScriptBin "u7s-kube-nftpolicy" ''
+          export PATH=${servicePath}
+          until [ -e /etc/kubernetes/kube-nftpolicy.conf ] || [ -e /etc/kubernetes/admin.conf ]; do sleep 2; done
+          config=/etc/kubernetes/admin.conf
+          [ -e /etc/kubernetes/kube-nftpolicy.conf ] && config=/etc/kubernetes/kube-nftpolicy.conf
+          exec ${kubeNftpolicy}/bin/kube-nftpolicy --kubeconfig="$config" --node-name="''${NODE_NAME:-$(cat /etc/hostname)}"
         '';
 
         # ── kubelet configuration ─────────────────────────────────────────────
@@ -779,8 +796,8 @@
 
         # ── cluster bootstrap ─────────────────────────────────────────────────
         # A one-shot service: it waits for /etc/kubernetes/admin.conf (written by just init's _gen-configs step) and a
-        # live apiserver, then applies what the image carries in /var/lib/cluster-bootstrap: the kube-dns Service, and a
-        # cluster's control plane also its CoreDNS. It runs at every start; kubectl apply is idempotent.
+        # live apiserver, then applies what the image carries in /var/lib/cluster-bootstrap: the kube-dns Service,
+        # kube-nftpolicy's read access, and a cluster's control plane also its CoreDNS. It runs at every start; kubectl apply is idempotent.
         clusterBootstrapRun = pkgs.writeShellScriptBin "u7s-cluster-bootstrap" ''
           export PATH=${servicePath}:${kubernetes}/bin
           ${waitFor "/etc/kubernetes/admin.conf"}
@@ -819,7 +836,7 @@
 
         # Each role's scripts: a node that runs pods, one that runs the control plane, the single node both.
         commonScripts       = [ nodeIpRun nodePrepare ];
-        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun ];
+        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun ];
         controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────
@@ -914,6 +931,7 @@
             # Applied by the cluster-bootstrap service after apiserver is ready.
             mkdir -p var/lib/cluster-bootstrap var/lib/etcd
             cp ${kubeDNSServiceManifest} var/lib/cluster-bootstrap/kube-dns-service.yaml
+            cp ${kubeNftpolicy}/share/kube-nftpolicy/rbac.yaml var/lib/cluster-bootstrap/kube-nftpolicy-rbac.yaml
           '' + pkgs.lib.optionalString (role == "single") ''
 
             # ── CoreDNS, a static pod ──────────────────────────────────────────

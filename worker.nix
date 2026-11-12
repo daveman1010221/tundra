@@ -108,6 +108,20 @@
         u.Restart;
       summary = "kube-proxy";
     }
+    {
+      after = [];
+      command = "/bin/u7s-kube-nftpolicy";
+      enabled = true;
+      killDelay = null;
+      logs = u:
+        u.Disabled;
+      name = "kube-nftpolicy";
+      onFailure = u:
+        u.Restart;
+      onSuccess = u:
+        u.Restart;
+      summary = "NetworkPolicy, enforced in nftables";
+    }
   ];
   shell = null;
   ssh = null;

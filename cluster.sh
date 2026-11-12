@@ -206,6 +206,8 @@ cmd_up() {
     for n in "${WORKERS[@]}"; do
         podman exec "$(ctr "$n")" test -f /etc/kubernetes/kubelet.conf 2>/dev/null \
             || { echo "Next: just cluster-init, to join the new nodes"; return; }
+        podman exec "$(ctr "$n")" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null \
+            || { echo "Next: just cluster-init, for kube-nftpolicy's credentials"; return; }
     done
 }
 
@@ -270,6 +272,27 @@ join_worker() {
     write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet "$server"
 }
 
+# kube-nftpolicy's credentials on a worker: a client certificate for system:kube-nftpolicy, the user its rbac.yaml lets
+# read pods, namespaces and NetworkPolicies (applied by the control plane's cluster-bootstrap), kept on the control
+# plane's volume (pki/nodes/<name>) and written into the worker as kube-nftpolicy.conf. Apart from join_worker, so that a
+# worker that joined before kube-nftpolicy gets them on the next init too.
+nftpolicy_credentials() {
+    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1
+    c=$(ctr "$w")
+    podman exec "$c" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null && return
+    echo "kube-nftpolicy credentials for $w."
+    podman exec "$(ctr "$CP")" bash -euc '
+        dir=$1
+        mkdir -p "$dir"
+        openssl genrsa -out "$dir/kube-nftpolicy.key" 2048 2>/dev/null
+        openssl req -new -key "$dir/kube-nftpolicy.key" -subj "/CN=system:kube-nftpolicy" -out "$dir/kube-nftpolicy.csr"
+        openssl x509 -req -in "$dir/kube-nftpolicy.csr" -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key \
+            -CAcreateserial -days 3650 -extfile <(printf "extendedKeyUsage=clientAuth") -out "$dir/kube-nftpolicy.crt" 2>/dev/null
+        rm -f "$dir/kube-nftpolicy.csr"
+    ' _ "$dir"
+    write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy "https://$(node_ip "$CP"):6443"
+}
+
 # The node-role label kubectl shows, and cluster.dhall's labels and taints, on every worker (the control plane is no
 # node). A worker registers with its labels and taints (NODE_LABELS, NODE_TAINTS); these are set again here, for a
 # worker created before they changed, and with the node-role label, which a kubelet may not set (NodeRestriction).
@@ -307,6 +330,7 @@ cmd_init() {
     just _gen-pki "$(ctr "$CP")" "$CP"
     just _gen-configs "$(ctr "$CP")" "$CP"
     for n in "${WORKERS[@]}"; do join_worker "$n"; done
+    for n in "${WORKERS[@]}"; do nftpolicy_credentials "$n"; done
     for n in "${WORKERS[@]}"; do just _prepull-images "$(ctr "$n")"; done
     wait_for_nodes
     apply_topology

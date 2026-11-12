@@ -107,6 +107,8 @@ let services =
       , kubelet = service // quiet // { name = "kubelet", summary = "kubelet", command = "/bin/u7s-kubelet", after = [ "containerd", "image-preload" ], killDelay = Some "20s" }
       -- After the apiserver where the node runs one (node.dhall); on a worker, its script waits for its kubeconfig.
       , kubeProxy = service // quiet // { name = "kube-proxy", summary = "kube-proxy", command = "/bin/u7s-kube-proxy" }
+      -- NetworkPolicy for the node's pods (kube-nftpolicy); its script waits for its kubeconfig, as kube-proxy's does.
+      , kubeNftpolicy = service // quiet // { name = "kube-nftpolicy", summary = "NetworkPolicy, enforced in nftables", command = "/bin/u7s-kube-nftpolicy" }
       , clusterBootstrap = service // quiet // oneShot // { name = "cluster-bootstrap", summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)", command = "/bin/u7s-cluster-bootstrap", after = [ "kube-apiserver" ] }
       }
 
