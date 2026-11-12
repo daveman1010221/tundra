@@ -344,14 +344,16 @@
         # NetworkPolicy, enforced on the node by kube-nftpolicy (its own flake), for the node's pods, in an nftables table
         # of the `ip` family. A worker has its own kubeconfig (kube-nftpolicy.conf, written by `just cluster-init`),
         # whose user reads pods, namespaces and NetworkPolicies (its rbac.yaml, applied by cluster-bootstrap); the
-        # single node uses the admin's.
+        # single node uses the admin's. Its pod range is the node's (POD_CIDR, as u7s-prepare reads it), so that a new pod
+        # is isolated before the API reports its address.
         kubeNftpolicy = kube-nftpolicy.packages.${system}.default;
         kubeNftpolicyRun = pkgs.writeShellScriptBin "u7s-kube-nftpolicy" ''
           export PATH=${servicePath}
           until [ -e /etc/kubernetes/kube-nftpolicy.conf ] || [ -e /etc/kubernetes/admin.conf ]; do sleep 2; done
           config=/etc/kubernetes/admin.conf
           [ -e /etc/kubernetes/kube-nftpolicy.conf ] && config=/etc/kubernetes/kube-nftpolicy.conf
-          exec ${kubeNftpolicy}/bin/kube-nftpolicy --kubeconfig="$config" --node-name="''${NODE_NAME:-$(cat /etc/hostname)}"
+          exec ${kubeNftpolicy}/bin/kube-nftpolicy --kubeconfig="$config" --node-name="''${NODE_NAME:-$(cat /etc/hostname)}" \
+            --pod-cidr="''${POD_CIDR:-10.244.0.0/24}"
         '';
 
         # ── kubelet configuration ─────────────────────────────────────────────

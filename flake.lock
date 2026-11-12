@@ -28,11 +28,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1794516795,
-        "narHash": "sha256-2E5Eslx4iKNDmXC6Yu9tYIKwbyaHbyeSWrkeJYgEnAY=",
+        "lastModified": 1794518681,
+        "narHash": "sha256-XUxO8xuZ2+EXAmeiWnp5m8Cf6d2fFjP2kD8+nSu+YLk=",
         "owner": "daveman1010221",
         "repo": "kube-nftpolicy",
-        "rev": "1d04a640fd7ed6e5a8ef158c4845922f90c94426",
+        "rev": "6539cdff00681aa686d69d125965a2eef9b94915",
         "type": "github"
       },
       "original": {
