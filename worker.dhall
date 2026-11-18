@@ -14,4 +14,4 @@ let p = Node.packages
 let s = Node.services
 
 in      Node.base "nix-usernetes-worker" (p.common # p.pods) Node.boot.pods
-    //  { services = [ s.containerd, s.imagePreload, s.kubelet, s.kubeProxy, s.kubeNftpolicy ] }
+    //  { services = [ s.containerd, s.imagePreload, s.kubelet, s.kubeProxy, s.kubeNftpolicy, s.devicePlugins ] }

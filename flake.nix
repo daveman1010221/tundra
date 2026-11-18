@@ -816,11 +816,17 @@
         # and the node's name resolves to itself (the control plane's kubeconfigs use it). The files that hold the
         # node's address and pod range are written from their templates, on a node that runs pods (a cluster's control
         # plane has neither). /run (a tmpfs) holds what the services hand each other.
+        # The group a pod is given to use the host's graphics card through Polar's device plugin, without root: it may
+        # write the kubelet's device-plugin directory and its socket on the gpu pool's node (u7s-device-plugins). Fixed,
+        # so a target's configuration can name it; inside the range the node's user namespace maps.
+        gpuGid = "2810";
+
         nodePrepare = pkgs.writeShellScriptBin "u7s-prepare" ''
           export PATH=${servicePath}
           set -eu
           name=''${NODE_NAME:-u7s-node}
           grep -qw "$name" /etc/hosts || echo "127.0.0.1 $name" >> /etc/hosts
+          grep -q '^gpu:' /etc/group || echo "gpu:x:${gpuGid}:" >> /etc/group
           ${nodeIp}
           if [ -e /etc/u7s/10-u7s.conflist.in ]; then
             sed "s|@POD_CIDR@|''${POD_CIDR:-10.244.0.0/24}|" /etc/u7s/10-u7s.conflist.in > /etc/cni/net.d/10-u7s.conflist
@@ -837,8 +843,33 @@
         '';
 
         # Each role's scripts: a node that runs pods, one that runs the control plane, the single node both.
+        # On the gpu pool's node, the kubelet's device-plugin directory and its socket kept writable by the gpu group, so
+        # Polar's device plugin registers without root: the directory root:gpu, the group kept by what is made in it and
+        # only its owner able to remove a file (3775: setgid and sticky, so no member of the group can delete or replace
+        # the kubelet's socket or another plugin's); the kubelet's socket group-writable (a Unix socket is connected to by
+        # writing it). The kubelet empties
+        # the directory and makes its socket again at every start, so this keeps them so, every two seconds. On any other
+        # node it does nothing, and stays up so it is not restarted.
+        devicePluginsRun = pkgs.writeShellScriptBin "u7s-device-plugins" ''
+          export PATH=${servicePath}
+          set -u
+          case ",''${NODE_LABELS:-}," in
+            *,polar.dev/pool=gpu,*) ;;
+            *) exec sleep infinity ;;
+          esac
+          dir=/var/lib/kubelet/device-plugins
+          while true; do
+            mkdir -p "$dir"
+            chgrp gpu "$dir" && chmod 3775 "$dir"
+            if [ -S "$dir/kubelet.sock" ]; then
+              chgrp gpu "$dir/kubelet.sock" && chmod g+w "$dir/kubelet.sock"
+            fi
+            sleep 2
+          done
+        '';
+
         commonScripts       = [ nodeIpRun nodePrepare ];
-        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun ];
+        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
         controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────

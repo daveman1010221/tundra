@@ -122,6 +122,20 @@
         u.Restart;
       summary = "NetworkPolicy, enforced in nftables";
     }
+    {
+      after = [ "kubelet" ];
+      command = "/bin/u7s-device-plugins";
+      enabled = true;
+      killDelay = null;
+      logs = u:
+        u.Disabled;
+      name = "device-plugins";
+      onFailure = u:
+        u.Restart;
+      onSuccess = u:
+        u.Restart;
+      summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node";
+    }
   ];
   shell = null;
   ssh = null;

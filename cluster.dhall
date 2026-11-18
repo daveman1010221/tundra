@@ -66,7 +66,9 @@ in  { -- the containers are <name>-<node> (and <name>-hub), the volumes <name>-<
         pool "services"
       , -- the graphics card's: Polar's device plugin advertises the host's GPU from this node only, and only what uses
         -- it (the resident search of intent) runs here. Every worker sees the card's render device, as they run
-        -- privileged; one node advertising it keeps two pods on different nodes from sharing the card unknowingly.
+        -- privileged; one node advertising it keeps two pods on different nodes from sharing the card unknowingly. The
+        -- plugin runs without root, in the group gpu (gid 2810), for which this node keeps the kubelet's device-plugin
+        -- directory and socket writable (flake.nix, u7s-device-plugins).
         dedicatedPool "gpu"
       ]
     }

@@ -109,6 +109,9 @@ let services =
       , kubeProxy = service // quiet // { name = "kube-proxy", summary = "kube-proxy", command = "/bin/u7s-kube-proxy" }
       -- NetworkPolicy for the node's pods (kube-nftpolicy); its script waits for its kubeconfig, as kube-proxy's does.
       , kubeNftpolicy = service // quiet // { name = "kube-nftpolicy", summary = "NetworkPolicy, enforced in nftables", command = "/bin/u7s-kube-nftpolicy" }
+      -- The gpu pool's node: the kubelet's device-plugin directory and socket kept writable by the gpu group, so Polar's
+      -- device plugin runs without root (flake.nix, u7s-device-plugins); on any other node it does nothing.
+      , devicePlugins = service // quiet // { name = "device-plugins", summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node", command = "/bin/u7s-device-plugins", after = [ "kubelet" ] }
       , clusterBootstrap = service // quiet // oneShot // { name = "cluster-bootstrap", summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)", command = "/bin/u7s-cluster-bootstrap", after = [ "kube-apiserver" ] }
       }
 
