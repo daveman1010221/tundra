@@ -64,5 +64,9 @@ in  { -- the containers are <name>-<node> (and <name>-hub), the volumes <name>-<
       , -- the rest, which Polar relies on but is not Polar proper (Flux, the registry, Keycloak, ...), and the
         -- cluster's CoreDNS: a cluster needs a worker with no taint
         pool "services"
+      , -- the graphics card's: Polar's device plugin advertises the host's GPU from this node only, and only what uses
+        -- it (the resident search of intent) runs here. Every worker sees the card's render device, as they run
+        -- privileged; one node advertising it keeps two pods on different nodes from sharing the card unknowingly.
+        dedicatedPool "gpu"
       ]
     }
