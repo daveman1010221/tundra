@@ -470,6 +470,14 @@
         # (routes cluster.sh adds), so traffic between pods is never masqueraded.
         clusterCidr = "10.244.0.0/16";
 
+        # The seccomp profile Polar's build runner runs under, as a Localhost profile (seccomp/polar-runner.py): the
+        # runtime's default and the calls that build a build action's namespaces. u7s-prepare puts it in the kubelet's
+        # seccomp directory at every start, since /var/lib/kubelet is a volume.
+        polarRunnerSeccomp = pkgs.runCommand "polar-runner-seccomp.json" { nativeBuildInputs = [ pkgs.python3 ]; } ''
+          python3 ${./seccomp/polar-runner.py} \
+            ${pkgs.docker.moby-src}/vendor/github.com/moby/profiles/seccomp/default.json $out
+        '';
+
         masqueradeRules = pkgs.writeText "u7s-masquerade.nft" ''
           table ip u7s-masquerade {
             chain postrouting {
@@ -833,6 +841,8 @@
             sed "s|@NODE_IP@|$NODE_IP|" /etc/u7s/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
           fi
           mkdir -p /run/u7s
+          mkdir -p /var/lib/kubelet/seccomp/polar
+          cp /etc/u7s/seccomp/polar-runner.json /var/lib/kubelet/seccomp/polar/runner.json
         '';
 
         # The node's address, for `just` (the apiserver's certificate, CoreDNS's kubeconfig).
@@ -935,6 +945,9 @@
             cp ${sysctlConfig} etc/sysctl.d/99-u7s.conf
             cp ${masqueradeRules} etc/u7s/masquerade.nft
             cp ${inClusterRegistryHostsToml} etc/u7s/registry-hosts.toml.in
+            # copied into the kubelet's seccomp directory by u7s-prepare
+            mkdir -p etc/u7s/seccomp
+            cp ${polarRunnerSeccomp} etc/u7s/seccomp/polar-runner.json
 
             # CNI binaries
             mkdir -p opt/cni/bin
