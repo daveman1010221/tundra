@@ -32,6 +32,18 @@ All control plane components (etcd, kube-apiserver, kube-controller-manager, kub
 - Podman 5.x
 - `just`
 - `nix` with flakes enabled
+- The host user's kernel key quota raised well past the default 200. runc gives every container a session keyring
+  (`_ses.<container id>`), and a rootless node maps every container's root to the host user, so every container on
+  every cluster this user runs, pause containers included, draws on that one quota. At 200, a container start fails
+  with `unable to create session key: disk quota exceeded`, reported as `StartError` (found 2026-12-10, at 178 keys for
+  u7c and u7s together). In the host's NixOS configuration:
+
+  ```nix
+  boot.kernel.sysctl = { "kernel.keys.maxkeys" = 20000; "kernel.keys.maxbytes" = 2000000; };
+  ```
+
+  At once, until the next boot: `sudo sysctl -w kernel.keys.maxkeys=20000 kernel.keys.maxbytes=2000000`. Use is in
+  `/proc/key-users`, the user's line: keys held, then the limit.
 
 ## Quickstart
 
