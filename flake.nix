@@ -418,6 +418,10 @@
                 [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.runc.options]
                   SystemdCgroup = false
                   NoPivotRoot = true
+                  # No session keyring of its own for each container: on a rootless node every container is the host
+                  # user, so they share its keyrings regardless, and one each draws the user's kernel key quota down,
+                  # every cluster's containers together (README, Requirements; found 2026-12-10).
+                  NoNewKeyring = true
           # The pause image, which _prepull-images in the Justfile loads.
           [plugins."io.containerd.cri.v1.images".pinned_images]
             sandbox = "registry.k8s.io/pause:3.10.2"
