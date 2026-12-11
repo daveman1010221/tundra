@@ -26,6 +26,11 @@ pub struct Snapshot {
     /// The kubelet's configuration, from the file its `--config` names; `None` when the node runs no kubelet, or the
     /// kubelet names no file.
     pub kubelet_config: Option<serde_yaml::Value>,
+    /// The CA certificate the kubelet authenticates its callers by (its `authentication.x509.clientCAFile`), as read.
+    pub kubelet_client_ca: Option<String>,
+    /// The cluster's own CA certificate (`/etc/kubernetes/pki/ca.crt`), as read: what the API server and every
+    /// component's certificate is issued by.
+    pub cluster_ca: Option<String>,
 }
 
 impl Snapshot {

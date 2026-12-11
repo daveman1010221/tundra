@@ -363,16 +363,32 @@ static CHECKS: &[Check] = &[
                 .kubelet_setting(&["authentication", "x509", "clientCAFile"])
                 .and_then(Value::as_str)
                 .filter(|p| !p.is_empty());
+            // The divergence rests on the kubelet's CA being its own: one shared with the cluster would let every
+            // certificate the cluster issued, other nodes' kubelets' included, call this kubelet with everything allowed.
+            let own_ca = match (&s.kubelet_client_ca, &s.cluster_ca) {
+                (Some(kubelet), Some(cluster)) => kubelet.trim() != cluster.trim(),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
             match (mode, anonymous, webhook, client_ca) {
                 (Some("Webhook"), _, _, _) => {
                     (Status::Met, "authorization.mode: Webhook".to_string())
                 }
+                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) if !own_ca => (
+                    Status::NotMet,
+                    format!(
+                        "authorization.mode: AlwaysAllow with callers authenticated by {ca}, which is not a CA of \
+                         the kubelet's own (it is the cluster's, or could not be read): every certificate the \
+                         cluster issued may call this kubelet with everything allowed"
+                    ),
+                ),
                 (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) => (
                     Status::Divergence,
                     format!(
                         "authorization.mode: AlwaysAllow, by decision: anonymous access off, no webhook, callers \
-                         authenticated only by client certificates from {ca}, a CA issuing only the API server's \
-                         certificate; who may reach the kubelet is decided by RBAC at the API server"
+                         authenticated only by client certificates from {ca}, a CA of the kubelet's own, not the \
+                         cluster's, issuing only the API server's certificate; who may reach the kubelet is decided \
+                         by RBAC at the API server"
                     ),
                 ),
                 _ => (
@@ -556,6 +572,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            ..Default::default()
         }
     }
 
@@ -586,7 +603,22 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            kubelet_client_ca: Some("-----BEGIN CERTIFICATE-----\nkubelet-client\n".to_string()),
+            cluster_ca: Some("-----BEGIN CERTIFICATE-----\ncluster\n".to_string()),
         }
+    }
+
+    #[test]
+    fn always_allow_with_the_cluster_s_own_ca_is_not_met() {
+        let mut snapshot = hardened();
+        snapshot.kubelet_client_ca = snapshot.cluster_ca.clone();
+        assert_eq!(status(&snapshot, "V-242392"), Status::NotMet);
+        snapshot.kubelet_client_ca = None;
+        assert_eq!(
+            status(&snapshot, "V-242392"),
+            Status::NotMet,
+            "a CA that could not be read is not shown to be the kubelet's own"
+        );
     }
 
     #[test]

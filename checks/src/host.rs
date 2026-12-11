@@ -11,6 +11,9 @@ use anyhow::{Context, Result};
 
 use crate::snapshot::{Process, Snapshot};
 
+/// Where nix-usernetes keeps the cluster's CA certificate, in every node.
+pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
+
 /// The snapshot of the node whose PID namespace `pid` is in (the node container's first process, for one).
 pub fn snapshot(pid: u32) -> Result<Snapshot> {
     snapshot_from(Path::new("/proc"), pid)
@@ -69,9 +72,24 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         },
         None => None,
     };
+    // Read through any of the node's processes: they share its mount namespace.
+    let reader = processes.first().map(|p| p.pid).unwrap_or(pid);
+    let kubelet_client_ca = kubelet_config
+        .as_ref()
+        .and_then(|c: &serde_yaml::Value| {
+            c.get("authentication")?
+                .get("x509")?
+                .get("clientCAFile")?
+                .as_str()
+        })
+        .filter(|path| !path.is_empty())
+        .and_then(|path| fs::read_to_string(in_root(proc_root, reader, path)).ok());
+    let cluster_ca = fs::read_to_string(in_root(proc_root, reader, CLUSTER_CA)).ok();
     Ok(Snapshot {
         processes,
         kubelet_config,
+        kubelet_client_ca,
+        cluster_ca,
     })
 }
 

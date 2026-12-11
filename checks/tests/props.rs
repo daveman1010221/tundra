@@ -43,6 +43,7 @@ proptest! {
         let snapshot = Snapshot {
             processes: vec![Process { pid: 1, program: "kube-apiserver".into(), args }],
             kubelet_config: None,
+            ..Default::default()
         };
         let check = checks().iter().find(|c| c.rule.vuln == "V-242390").unwrap();
         let expected = if value.as_deref() == Some("false") { Status::Met } else { Status::NotMet };
@@ -56,6 +57,7 @@ proptest! {
         let snapshot = Snapshot {
             processes: vec![Process { pid: 1, program: "kubelet".into(), args: vec![] }],
             kubelet_config: Some(config),
+            ..Default::default()
         };
         let check = checks().iter().find(|c| c.rule.vuln == "V-245541").unwrap();
         let expected = if seconds >= 300 { Status::Met } else { Status::NotMet };
