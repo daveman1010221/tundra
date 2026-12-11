@@ -3,3 +3,4 @@ result-*
 kubeconfig
 kubeconfig-*
 .direnv/
+/target

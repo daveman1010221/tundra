@@ -1,0 +1,45 @@
+//! What the checks read: a node's state, taken once, so that every check judges the same moment and a check can be
+//! tested against a state written by hand.
+
+use crate::flags::Flags;
+
+/// A process of the node: its program and its arguments after the program name.
+#[derive(Debug, Clone)]
+pub struct Process {
+    pub pid: u32,
+    /// The program's file name (`kube-apiserver`), from its first argument, not `comm`, which the kernel cuts to 15
+    /// characters (`kube-controller` for the controller manager).
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl Process {
+    pub fn flags(&self) -> Flags {
+        Flags::parse(&self.args)
+    }
+}
+
+/// A node's state, as the checks read it.
+#[derive(Debug, Clone, Default)]
+pub struct Snapshot {
+    pub processes: Vec<Process>,
+    /// The kubelet's configuration, from the file its `--config` names; `None` when the node runs no kubelet, or the
+    /// kubelet names no file.
+    pub kubelet_config: Option<serde_yaml::Value>,
+}
+
+impl Snapshot {
+    /// The process running `program`, if the node runs one.
+    pub fn component(&self, program: &str) -> Option<&Process> {
+        self.processes.iter().find(|p| p.program == program)
+    }
+
+    /// The value at `path` in the kubelet's configuration (`["authentication", "anonymous", "enabled"]`).
+    pub fn kubelet_setting(&self, path: &[&str]) -> Option<&serde_yaml::Value> {
+        let mut value = self.kubelet_config.as_ref()?;
+        for key in path {
+            value = value.get(*key)?;
+        }
+        Some(value)
+    }
+}

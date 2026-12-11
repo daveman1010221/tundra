@@ -1,0 +1,20 @@
+//! Checks a nix-usernetes node against DISA's Kubernetes STIG.
+//!
+//! Every check reads the node's state natively, never by running a command: a component's flags from its process's
+//! command line, the kubelet's configuration from the file its `--config` names (through `/proc/<pid>/root`), and later
+//! Kubernetes objects and probes. A check judges the *effective* value: a flag left out means the component's default,
+//! so `--anonymous-auth` absent is anonymous access on, though a `grep` for it finds nothing.
+//!
+//! The same checks run against an image being built and against a running node: [`Snapshot`] is what they read, and
+//! [`host::snapshot`] is how one is taken from a running node.
+
+pub mod duration;
+pub mod flags;
+pub mod host;
+pub mod kubernetes;
+pub mod report;
+pub mod rule;
+pub mod snapshot;
+
+pub use rule::{Finding, Rule, Severity, Status};
+pub use snapshot::{Process, Snapshot};

@@ -1141,9 +1141,27 @@
           };
         };
 
+        # The checks of a node against DISA's Kubernetes STIG (checks/): they read a running node's state through /proc,
+        # run nothing in it, and change nothing. Its tests run as part of the build.
+        u7sCheck = pkgs.rustPlatform.buildRustPackage {
+          pname = "u7s-check";
+          version = "0.1.0";
+          src = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ];
+          };
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "u7s-check" ];
+          cargoTestFlags = [ "-p" "u7s-check" ];
+          meta.mainProgram = "u7s-check";
+        };
+
       in {
+        checks.u7s-check = u7sCheck;
+
         packages = {
           kubernetes  = kubernetes;
+          u7s-check   = u7sCheck;
           node-image          = nodeImage;
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
@@ -1155,6 +1173,11 @@
           name = "nix-usernetes-dev";
           packages = [
             go
+            # the Rust tools (checks/)
+            pkgs.cargo
+            pkgs.rustc
+            pkgs.clippy
+            pkgs.rustfmt
             pkgs.git
             pkgs.gnumake
             containerd

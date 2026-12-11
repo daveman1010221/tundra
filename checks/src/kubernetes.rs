@@ -1,0 +1,681 @@
+//! DISA's Kubernetes STIG, Version 2 Release 6: the rules checked so far, and their checks.
+//!
+//! Each check judges the effective value a component runs with: a flag left out is the component's default for
+//! Kubernetes 1.37, which the check states. Where the STIG's own check is a `grep` that passes on a flag's absence while
+//! the default is the unsafe value (`--anonymous-auth`), the check here does not pass.
+
+use serde_yaml::Value;
+
+use crate::duration;
+use crate::rule::{Finding, Rule, Severity, Status};
+use crate::snapshot::Snapshot;
+
+/// A rule and how it is judged.
+pub struct Check {
+    pub rule: Rule,
+    pub judge: fn(&Snapshot) -> (Status, String),
+}
+
+impl Check {
+    pub fn run(&'static self, snapshot: &Snapshot) -> Finding {
+        let (status, evidence) = (self.judge)(snapshot);
+        Finding {
+            rule: &self.rule,
+            status,
+            evidence,
+        }
+    }
+}
+
+/// Every check, in the STIG's order of vulnerability id.
+pub fn checks() -> &'static [Check] {
+    CHECKS
+}
+
+/// Every check's finding against `snapshot`.
+pub fn run_all(snapshot: &Snapshot) -> Vec<Finding> {
+    checks().iter().map(|c| c.run(snapshot)).collect()
+}
+
+const APISERVER: &str = "kube-apiserver";
+const CONTROLLER_MANAGER: &str = "kube-controller-manager";
+const SCHEDULER: &str = "kube-scheduler";
+const ETCD: &str = "etcd";
+const KUBELET: &str = "kubelet";
+
+/// `program`'s flag `name`, judged by `ok` on its value (`None` when not given); not applicable when the node does not
+/// run `program`.
+fn flag(
+    snapshot: &Snapshot,
+    program: &str,
+    name: &str,
+    ok: impl Fn(Option<&str>) -> bool,
+    default: &str,
+) -> (Status, String) {
+    let Some(process) = snapshot.component(program) else {
+        return (
+            Status::NotApplicable,
+            format!("this node runs no {program}"),
+        );
+    };
+    let flags = process.flags();
+    let value = flags.get(name);
+    let said = match value {
+        Some(v) => format!("{program} (pid {}) runs with --{name}={v}", process.pid),
+        None => format!(
+            "{program} (pid {}) runs without --{name} ({default})",
+            process.pid
+        ),
+    };
+    (
+        if ok(value) {
+            Status::Met
+        } else {
+            Status::NotMet
+        },
+        said,
+    )
+}
+
+fn tls_min_at_least_1_2(value: Option<&str>) -> bool {
+    matches!(value, Some("VersionTLS12") | Some("VersionTLS13"))
+}
+
+/// The kubelet's setting at `path` as text, for evidence.
+fn setting_text(value: Option<&Value>) -> String {
+    match value {
+        None => "not set".to_string(),
+        Some(Value::String(s)) => format!("{s:?}"),
+        Some(other) => serde_yaml::to_string(other)
+            .unwrap_or_default()
+            .trim()
+            .to_string(),
+    }
+}
+
+/// The kubelet, and its configuration file; not applicable when the node runs no kubelet.
+fn kubelet(snapshot: &Snapshot) -> Result<crate::flags::Flags, (Status, String)> {
+    match snapshot.component(KUBELET) {
+        Some(p) => Ok(p.flags()),
+        None => Err((
+            Status::NotApplicable,
+            "this node runs no kubelet".to_string(),
+        )),
+    }
+}
+
+/// A kubelet flag the STIG forbids, because its configuration file must say it instead.
+fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(Status, String)> {
+    flags.get(name).map(|v| {
+        (
+            Status::NotMet,
+            format!(
+                "the kubelet runs with --{name}={v}; the setting belongs in its configuration file"
+            ),
+        )
+    })
+}
+
+static CHECKS: &[Check] = &[
+    Check {
+        rule: Rule {
+            vuln: "V-242376",
+            rule: "SV-242376r960759_rule",
+            stig_id: "CNTR-K8-000150",
+            severity: Severity::CatII,
+            title: "The Kubernetes Controller Manager must use TLS 1.2, at a minimum.",
+            ccis: &["CCI-000068"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                CONTROLLER_MANAGER,
+                "tls-min-version",
+                tls_min_at_least_1_2,
+                "not configured",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242377",
+            rule: "SV-242377r960759_rule",
+            stig_id: "CNTR-K8-000160",
+            severity: Severity::CatII,
+            title: "The Kubernetes Scheduler must use TLS 1.2, at a minimum.",
+            ccis: &["CCI-000068"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                SCHEDULER,
+                "tls-min-version",
+                tls_min_at_least_1_2,
+                "not configured",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242378",
+            rule: "SV-242378r960759_rule",
+            stig_id: "CNTR-K8-000170",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must use TLS 1.2, at a minimum.",
+            ccis: &["CCI-000068"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "tls-min-version",
+                tls_min_at_least_1_2,
+                "not configured",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242379",
+            rule: "SV-242379r960759_rule",
+            stig_id: "CNTR-K8-000180",
+            severity: Severity::CatII,
+            title: "The Kubernetes etcd must use TLS (--auto-tls configured false).",
+            ccis: &["CCI-000068"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "auto-tls",
+                |v| v == Some("false"),
+                "not configured; the STIG requires it stated",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242380",
+            rule: "SV-242380r960759_rule",
+            stig_id: "CNTR-K8-000190",
+            severity: Severity::CatII,
+            title: "The Kubernetes etcd must use TLS for peers (--peer-auto-tls configured false).",
+            ccis: &["CCI-000068"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "peer-auto-tls",
+                |v| v == Some("false"),
+                "not configured; the STIG requires it stated",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242384",
+            rule: "SV-242384r1137638_rule",
+            stig_id: "CNTR-K8-000300",
+            severity: Severity::CatII,
+            title: "The Kubernetes Scheduler must have secure binding.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                SCHEDULER,
+                "bind-address",
+                |v| v == Some("127.0.0.1"),
+                "default 0.0.0.0",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242385",
+            rule: "SV-242385r1137638_rule",
+            stig_id: "CNTR-K8-000310",
+            severity: Severity::CatII,
+            title: "The Kubernetes Controller Manager must have secure binding.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                CONTROLLER_MANAGER,
+                "bind-address",
+                |v| v == Some("127.0.0.1"),
+                "default 0.0.0.0",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242387",
+            rule: "SV-242387r1137639_rule",
+            stig_id: "CNTR-K8-000330",
+            severity: Severity::CatI,
+            title: "The Kubernetes Kubelet must have the readOnlyPort flag disabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "read-only-port") {
+                return found;
+            }
+            match s.kubelet_setting(&["readOnlyPort"]) {
+                None => (
+                    Status::Met,
+                    "readOnlyPort is not set: 0 for a kubelet given a configuration file"
+                        .to_string(),
+                ),
+                Some(v) if v.as_u64() == Some(0) => (Status::Met, "readOnlyPort: 0".to_string()),
+                Some(v) => (
+                    Status::NotMet,
+                    format!("readOnlyPort: {}", setting_text(Some(v))),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242390",
+            rule: "SV-242390r1137640_rule",
+            stig_id: "CNTR-K8-000360",
+            severity: Severity::CatI,
+            title: "The Kubernetes API server must have anonymous authentication disabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "anonymous-auth",
+                |v| v == Some("false"),
+                "default true: anonymous requests are accepted, though a grep for the flag finds nothing",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242391",
+            rule: "SV-242391r1137638_rule",
+            stig_id: "CNTR-K8-000370",
+            severity: Severity::CatI,
+            title: "The Kubernetes Kubelet must have anonymous authentication disabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "anonymous-auth") {
+                return found;
+            }
+            let enabled = s.kubelet_setting(&["authentication", "anonymous", "enabled"]);
+            let said = format!(
+                "authentication.anonymous.enabled: {}",
+                setting_text(enabled)
+            );
+            match enabled.and_then(Value::as_bool) {
+                Some(false) => (Status::Met, said),
+                _ => (Status::NotMet, said),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242392",
+            rule: "SV-242392r1137639_rule",
+            stig_id: "CNTR-K8-000380",
+            severity: Severity::CatI,
+            title: "The Kubernetes kubelet must enable explicit authorization.",
+            ccis: &["CCI-000213"],
+        },
+        // The divergence decided for nix-usernetes: no webhook. The kubelet authenticates callers by client certificate
+        // alone, from a CA that issues only the API server's certificate, so the API server is its only caller and
+        // decides, by RBAC, who may reach a kubelet; the kubelet's own authorization stays AlwaysAllow. This check
+        // verifies what the divergence rests on in the kubelet's configuration; that the CA issues nothing else is the
+        // PKI's to show.
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "authorization-mode") {
+                return found;
+            }
+            let mode = s
+                .kubelet_setting(&["authorization", "mode"])
+                .and_then(Value::as_str);
+            let anonymous = s
+                .kubelet_setting(&["authentication", "anonymous", "enabled"])
+                .and_then(Value::as_bool);
+            let webhook = s
+                .kubelet_setting(&["authentication", "webhook", "enabled"])
+                .and_then(Value::as_bool);
+            let client_ca = s
+                .kubelet_setting(&["authentication", "x509", "clientCAFile"])
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty());
+            match (mode, anonymous, webhook, client_ca) {
+                (Some("Webhook"), _, _, _) => {
+                    (Status::Met, "authorization.mode: Webhook".to_string())
+                }
+                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) => (
+                    Status::Divergence,
+                    format!(
+                        "authorization.mode: AlwaysAllow, by decision: anonymous access off, no webhook, callers \
+                         authenticated only by client certificates from {ca}, a CA issuing only the API server's \
+                         certificate; who may reach the kubelet is decided by RBAC at the API server"
+                    ),
+                ),
+                _ => (
+                    Status::NotMet,
+                    format!(
+                        "authorization.mode: {}; anonymous access {}; client CA {}",
+                        mode.unwrap_or("not set (default AlwaysAllow)"),
+                        match anonymous {
+                            Some(false) => "off",
+                            _ => "on",
+                        },
+                        client_ca.unwrap_or("not set"),
+                    ),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242397",
+            rule: "SV-242397r1137638_rule",
+            stig_id: "CNTR-K8-000440",
+            severity: Severity::CatI,
+            title: "The Kubernetes kubelet staticPodPath must not enable static pods.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "pod-manifest-path") {
+                return found;
+            }
+            match s
+                .kubelet_setting(&["staticPodPath"])
+                .and_then(Value::as_str)
+                .filter(|p| !p.is_empty())
+            {
+                None => (
+                    Status::Met,
+                    "staticPodPath is not set: the kubelet runs no static pods".to_string(),
+                ),
+                Some(path) => (Status::NotMet, format!("staticPodPath: {path}")),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242409",
+            rule: "SV-242409r960963_rule",
+            stig_id: "CNTR-K8-000910",
+            severity: Severity::CatII,
+            title: "Kubernetes Controller Manager must disable profiling.",
+            ccis: &["CCI-000381"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                CONTROLLER_MANAGER,
+                "profiling",
+                |v| v == Some("false"),
+                "default true",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242420",
+            rule: "SV-242420r1043178_rule",
+            stig_id: "CNTR-K8-001420",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubelet must have the SSL Certificate Authority set.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "client-ca-file") {
+                return found;
+            }
+            let ca = s.kubelet_setting(&["authentication", "x509", "clientCAFile"]);
+            match ca.and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(path) => (
+                    Status::Met,
+                    format!("authentication.x509.clientCAFile: {path}"),
+                ),
+                None => (
+                    Status::NotMet,
+                    format!("authentication.x509.clientCAFile: {}", setting_text(ca)),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242438",
+            rule: "SV-242438r961620_rule",
+            stig_id: "CNTR-K8-002600",
+            severity: Severity::CatII,
+            title: "Kubernetes API Server must configure timeouts to limit attack surface.",
+            ccis: &["CCI-002415"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "request-timeout",
+                |v| v.and_then(duration::parse).is_some_and(|d| d > 0),
+                "not configured",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-245541",
+            rule: "SV-245541r1069469_rule",
+            stig_id: "CNTR-K8-001300",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubelet must not disable timeouts.",
+            ccis: &["CCI-001133"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "streaming-connection-idle-timeout")
+            {
+                return found;
+            }
+            let set = s.kubelet_setting(&["streamingConnectionIdleTimeout"]);
+            let said = format!("streamingConnectionIdleTimeout: {}", setting_text(set));
+            // The STIG's check: a finding if not configured, or less than five minutes.
+            match set.and_then(Value::as_str).and_then(duration::parse) {
+                Some(d) if d >= 300_000_000_000 => (Status::Met, said),
+                _ => (Status::NotMet, said),
+            }
+        },
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::Process;
+
+    fn process(pid: u32, program: &str, args: &[&str]) -> Process {
+        Process {
+            pid,
+            program: program.to_string(),
+            args: args.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn status(snapshot: &Snapshot, vuln: &str) -> Status {
+        let check = checks()
+            .iter()
+            .find(|c| c.rule.vuln == vuln)
+            .expect("a check for the rule");
+        check.run(snapshot).status
+    }
+
+    /// nix-usernetes's single node as it is configured today (flake.nix's scripts and kubelet-config.yaml).
+    fn as_built() -> Snapshot {
+        Snapshot {
+            processes: vec![
+                process(10, "etcd", &["--data-dir=/var/lib/etcd", "--client-cert-auth=true"]),
+                process(11, "kube-apiserver", &["--authorization-mode=Node,RBAC", "--secure-port=6443"]),
+                process(12, "kube-controller-manager", &["--leader-elect=false"]),
+                process(13, "kube-scheduler", &["--kubeconfig=/etc/kubernetes/scheduler.conf", "--leader-elect=false"]),
+                process(14, "kubelet", &["--config=/etc/kubelet/kubelet-config.yaml", "--v=2"]),
+            ],
+            kubelet_config: Some(
+                serde_yaml::from_str(
+                    "staticPodPath: /etc/kubernetes/manifests\n\
+                     authentication:\n  anonymous:\n    enabled: true\n  webhook:\n    enabled: false\n\
+                     authorization:\n  mode: AlwaysAllow\n",
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    /// The same node, hardened as stage 1 and the kubelet's divergence intend.
+    fn hardened() -> Snapshot {
+        Snapshot {
+            processes: vec![
+                process(10, "etcd", &["--auto-tls=false", "--peer-auto-tls=false"]),
+                process(
+                    11,
+                    "kube-apiserver",
+                    &["--anonymous-auth=false", "--tls-min-version=VersionTLS13", "--request-timeout=60s"],
+                ),
+                process(
+                    12,
+                    "kube-controller-manager",
+                    &["--bind-address=127.0.0.1", "--profiling=false", "--tls-min-version=VersionTLS13"],
+                ),
+                process(13, "kube-scheduler", &["--bind-address", "127.0.0.1", "--tls-min-version=VersionTLS13"]),
+                process(14, "kubelet", &["--config=/etc/kubelet/kubelet-config.yaml"]),
+            ],
+            kubelet_config: Some(
+                serde_yaml::from_str(
+                    "readOnlyPort: 0\nstreamingConnectionIdleTimeout: 5m\n\
+                     authentication:\n  anonymous:\n    enabled: false\n  webhook:\n    enabled: false\n\
+                     \x20 x509:\n    clientCAFile: /etc/kubernetes/pki/kubelet-client-ca.crt\n\
+                     authorization:\n  mode: AlwaysAllow\n",
+                )
+                .unwrap(),
+            ),
+        }
+    }
+
+    #[test]
+    fn the_node_as_built_meets_none_of_the_open_door_rules() {
+        let snapshot = as_built();
+        for vuln in [
+            "V-242376", "V-242377", "V-242378", "V-242379", "V-242380", "V-242384", "V-242385",
+            "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242438",
+            "V-245541",
+        ] {
+            assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
+        }
+        // The one the configuration already meets: no read-only port is set, and the default is 0.
+        assert_eq!(status(&snapshot, "V-242387"), Status::Met);
+    }
+
+    #[test]
+    fn the_hardened_node_meets_every_rule_and_diverges_only_where_decided() {
+        let snapshot = hardened();
+        for finding in run_all(&snapshot) {
+            let expected = if finding.rule.vuln == "V-242392" {
+                Status::Divergence
+            } else {
+                Status::Met
+            };
+            assert_eq!(
+                finding.status, expected,
+                "{}: {}",
+                finding.rule.vuln, finding.evidence
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_anonymous_auth_flag_is_anonymous_access_on() {
+        let finding = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "V-242390")
+            .unwrap()
+            .run(&as_built());
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("default true"),
+            "{}",
+            finding.evidence
+        );
+    }
+
+    #[test]
+    fn always_allow_is_a_divergence_only_with_anonymous_off_and_a_client_ca() {
+        let mut snapshot = hardened();
+        snapshot.kubelet_config = Some(
+            serde_yaml::from_str("authentication:\n  anonymous:\n    enabled: false\nauthorization:\n  mode: AlwaysAllow\n")
+                .unwrap(),
+        );
+        assert_eq!(
+            status(&snapshot, "V-242392"),
+            Status::NotMet,
+            "no client CA: anyone with a cluster certificate"
+        );
+    }
+
+    #[test]
+    fn a_kubelet_flag_that_belongs_in_its_configuration_is_a_finding() {
+        let mut snapshot = hardened();
+        snapshot.processes[4]
+            .args
+            .push("--read-only-port=0".to_string());
+        assert_eq!(status(&snapshot, "V-242387"), Status::NotMet);
+    }
+
+    #[test]
+    fn a_node_without_a_component_has_its_rules_not_applicable() {
+        let mut snapshot = hardened();
+        snapshot.processes.retain(|p| p.program != "kubelet");
+        snapshot.kubelet_config = None;
+        for vuln in [
+            "V-242387", "V-242391", "V-242392", "V-242397", "V-242420", "V-245541",
+        ] {
+            assert_eq!(status(&snapshot, vuln), Status::NotApplicable, "{vuln}");
+        }
+    }
+
+    #[test]
+    fn every_check_has_a_distinct_rule() {
+        let mut ids: Vec<&str> = checks().iter().map(|c| c.rule.vuln).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
+    }
+}
