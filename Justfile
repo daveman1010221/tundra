@@ -122,6 +122,66 @@ kubeconfig: _check-running
         sed "s/{{NODE_NAME}}/127.0.0.1/g" /etc/kubernetes/admin.conf > kubeconfig
     @echo "export KUBECONFIG=$(pwd)/kubeconfig"
 
+# ── checks ────────────────────────────────────────────────────────────────────
+
+# Check a throwaway single node, built from this checkout, against DISA's Kubernetes STIG (checks/, u7s-check). The node
+# image is loaded under its own tag (never the node image's), started as `u7s-check` with no published port and no named
+# volume, initialised, checked natively through /proc, and removed (`just check keep` leaves it running). The findings
+# go to check-results/<time>.txt and .json; the recipe fails if any rule is not met.
+check keep="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name=u7s-check node=u7s-check-node tag=localhost/nix-usernetes-node:check
+    nix build .#node-image -o result-node-image-check
+    nix build .#u7s-check -o result-u7s-check
+    # podman's own storage, named: skopeo alone reads the system's storage.conf, which is root's.
+    store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
+    skopeo copy --quiet docker-archive:result-node-image-check "containers-storage:[$store]$tag"
+    podman rm -f -v $name >/dev/null 2>&1 || true
+    if [ -z "{{keep}}" ]; then trap "podman rm -f -v $name >/dev/null 2>&1" EXIT; fi
+    podman run -d \
+        --name $name \
+        --hostname $node \
+        --network slirp4netns:allow_host_loopback=true \
+        --dns 10.0.2.2 \
+        --dns-search=. \
+        --privileged \
+        --pids-limit -1 \
+        --cgroupns=private \
+        --ipc=host \
+        --security-opt seccomp=unconfined \
+        --security-opt apparmor=unconfined \
+        --tmpfs /run \
+        --tmpfs /run/lock \
+        --tmpfs /tmp \
+        --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
+        --volume /etc/kubernetes \
+        --volume /var/lib/etcd \
+        --volume /var/lib/kubelet \
+        --volume /var/lib/containerd \
+        --env NODE_NAME=$node \
+        $tag >/dev/null
+    just _gen-pki $name $node >/dev/null
+    just _gen-configs $name $node >/dev/null
+    pid=$(podman inspect -f '{{{{.State.Pid}}' $name)
+    echo "Waiting for the node's components to run..."
+    for i in $(seq 1 90); do
+        # u7s-check fails while any rule is not met, which is expected here: only its findings are read.
+        if { result-u7s-check/bin/u7s-check --pid "$pid" --format json || true; } \
+            | jq -e 'all(.[]; .evidence | test("this node runs no") | not)' >/dev/null 2>&1; then
+            break
+        fi
+        if [ "$i" -eq 90 ]; then echo "The node's components did not all start; see: podman logs $name"; exit 1; fi
+        sleep 2
+    done
+    mkdir -p check-results
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    status=0
+    result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp.json" || status=$?
+    result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp.txt" || true
+    echo "Findings: check-results/$stamp.txt and .json"
+    exit $status
+
 # ── private bootstrap steps ──────────────────────────────────────────────────
 
 _check-running container=CONTAINER:

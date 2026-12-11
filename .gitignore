@@ -4,3 +4,4 @@ kubeconfig
 kubeconfig-*
 .direnv/
 /target
+check-results/
