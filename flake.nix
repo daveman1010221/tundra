@@ -238,6 +238,9 @@
             --peer-key-file=/etc/kubernetes/pki/etcd/peer.key \
             --peer-client-cert-auth=true \
             --peer-trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt \
+            --auto-tls=false \
+            --peer-auto-tls=false \
+            --tls-min-version=TLS1.3 \
             --snapshot-count=10000
         '';
 
@@ -253,6 +256,7 @@
             --advertise-address="$NODE_IP" \
             --bind-address=0.0.0.0 \
             --allow-privileged=true \
+            --anonymous-auth=false \
             --authorization-mode=Node,RBAC \
             --client-ca-file=/etc/kubernetes/pki/ca.crt \
             --enable-admission-plugins=NodeRestriction \
@@ -276,7 +280,10 @@
             --service-account-key-file=/etc/kubernetes/pki/sa.pub \
             --service-account-signing-key-file=/etc/kubernetes/pki/sa.key \
             --service-cluster-ip-range=10.96.0.0/16 \
+            --profiling=false \
+            --request-timeout=60s \
             --tls-cert-file=/etc/kubernetes/pki/apiserver.crt \
+            --tls-min-version=VersionTLS13 \
             --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
         '';
 
@@ -287,16 +294,18 @@
           # allocated here: one allocated in the order nodes register would not be the range the node uses.
           exec ${kubernetes.controllerManager}/bin/kube-controller-manager \
             --allocate-node-cidrs=false \
+            --bind-address=127.0.0.1 \
             --cluster-cidr=${clusterCidr} \
             --cluster-name=kubernetes \
             --cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt \
             --cluster-signing-key-file=/etc/kubernetes/pki/ca.key \
-            --controllers=*,bootstrapsigner,tokencleaner \
             --kubeconfig=/etc/kubernetes/controller-manager.conf \
             --leader-elect=false \
+            --profiling=false \
             --root-ca-file=/etc/kubernetes/pki/ca.crt \
             --service-account-private-key-file=/etc/kubernetes/pki/sa.key \
             --service-cluster-ip-range=10.96.0.0/16 \
+            --tls-min-version=VersionTLS13 \
             --use-service-account-credentials=true
         '';
 
@@ -304,8 +313,11 @@
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/scheduler.conf"}
           exec ${kubernetes.scheduler}/bin/kube-scheduler \
+            --bind-address=127.0.0.1 \
             --kubeconfig=/etc/kubernetes/scheduler.conf \
-            --leader-elect=false
+            --leader-elect=false \
+            --profiling=false \
+            --tls-min-version=VersionTLS13
         '';
 
         # The kubelet waits for image-preload to have imported CoreDNS into containerd, before it reads the static pod
@@ -389,15 +401,25 @@
           imageGCHighThresholdPercent: 98
           imageGCLowThresholdPercent: 95
           containerRuntimeEndpoint: "unix:///run/containerd/containerd.sock"
-          staticPodPath: /etc/kubernetes/manifests
           clusterDNS:
             - 10.96.0.10
           clusterDomain: cluster.local
+          # No static pods (Kubernetes STIG V-242397), and no read-only port (V-242387), said rather than defaulted.
+          readOnlyPort: 0
+          # An idle exec, attach or port-forward stream is closed after five minutes (V-245541).
+          streamingConnectionIdleTimeout: 5m
+          # Callers are authenticated by client certificate alone, from a CA of the kubelet's own that issues one
+          # certificate, the API server's (`just init`): the API server is the only caller that can authenticate, and
+          # who may exec, read logs or port-forward is decided by RBAC there. No anonymous access (V-242391) and no
+          # webhook. Authorization stays AlwaysAllow: a written divergence from V-242392, which this CA is what makes
+          # safe; u7s-check verifies the CA is not the cluster's.
           authentication:
             anonymous:
-              enabled: true
+              enabled: false
             webhook:
               enabled: false
+            x509:
+              clientCAFile: /etc/kubernetes/pki/kubelet-client-ca.crt
           authorization:
             mode: AlwaysAllow
           logging:
@@ -578,85 +600,6 @@
               reload
               loadbalance
           }
-        '';
-        coreDNSCorefile = pkgs.writeText "Corefile"
-          (coreDNSCorefileText "kubeconfig /etc/kubernetes/coredns.conf kubernetes-admin@kubernetes");
-
-        # ── CoreDNS static pod manifest ───────────────────────────────────────
-        # kubelet watches /etc/kubernetes/manifests/ and manages this pod
-        # automatically. imagePullPolicy: Never — the image is preloaded into
-        # containerd by the image-preload service before kubelet starts.
-        # coredns.conf uses 127.0.0.1 as the apiserver address to avoid a
-        # chicken-and-egg problem where CoreDNS needs DNS to resolve u7s-node.
-        coreDNSManifest = pkgs.writeText "coredns.yaml" ''
-          apiVersion: v1
-          kind: Pod
-          metadata:
-            name: coredns
-            namespace: kube-system
-            labels:
-              k8s-app: kube-dns
-          spec:
-            priorityClassName: system-node-critical
-            tolerations:
-              - key: CriticalAddonsOnly
-                operator: Exists
-              - key: node-role.kubernetes.io/control-plane
-                effect: NoSchedule
-            containers:
-              - name: coredns
-                image: registry.k8s.io/coredns/coredns:v${coreDNSVersion}
-                imagePullPolicy: Never
-                args: [ "-conf", "/etc/coredns/Corefile" ]
-                volumeMounts:
-                  - name: config-volume
-                    mountPath: /etc/coredns
-                    readOnly: true
-                  - name: kubeconfig
-                    mountPath: /etc/kubernetes/coredns.conf
-                    readOnly: true
-                ports:
-                  - containerPort: 53
-                    name: dns
-                    protocol: UDP
-                  - containerPort: 53
-                    name: dns-tcp
-                    protocol: TCP
-                  - containerPort: 9153
-                    name: metrics
-                    protocol: TCP
-                livenessProbe:
-                  httpGet:
-                    path: /health
-                    port: 8080
-                    scheme: HTTP
-                  initialDelaySeconds: 60
-                  timeoutSeconds: 5
-                  successThreshold: 1
-                  failureThreshold: 5
-                readinessProbe:
-                  httpGet:
-                    path: /ready
-                    port: 8181
-                    scheme: HTTP
-                securityContext:
-                  allowPrivilegeEscalation: false
-                  capabilities:
-                    add:
-                      - NET_BIND_SERVICE
-                    drop:
-                      - ALL
-                  readOnlyRootFilesystem: true
-            volumes:
-              - name: config-volume
-                hostPath:
-                  path: /etc/coredns
-                  type: Directory
-              - name: kubeconfig
-                hostPath:
-                  path: /etc/kubernetes/coredns.conf
-                  type: File
-            dnsPolicy: Default
         '';
 
         # ── a cluster's CoreDNS ───────────────────────────────────────────────
@@ -967,10 +910,9 @@
             # volume mount doesn't shadow it
             mkdir -p etc/kubelet
             cp ${kubeletConfig} etc/kubelet/kubelet-config.yaml
-            mkdir -p etc/kubernetes/manifests
 
-            # The CoreDNS image, imported by the image-preload service: the single node's static pod runs it, and a
-            # cluster's Deployment on whichever worker it is scheduled
+            # The CoreDNS image, imported by the image-preload service, for the Deployment cluster-bootstrap applies:
+            # on the single node itself, or on whichever of a cluster's workers it is scheduled
             mkdir -p var/lib/preload-images
             cp ${coreDNSImage} var/lib/preload-images/coredns.tar
 
@@ -982,20 +924,15 @@
             mkdir -p var/lib/cluster-bootstrap var/lib/etcd
             cp ${kubeDNSServiceManifest} var/lib/cluster-bootstrap/kube-dns-service.yaml
             cp ${kubeNftpolicy}/share/kube-nftpolicy/rbac.yaml var/lib/cluster-bootstrap/kube-nftpolicy-rbac.yaml
+
+            # ── CoreDNS, a Deployment ──────────────────────────────────────────
+            # No static pod: a static pod is never seen by admission, and could hold no service account, so the single
+            # node's ran with the administrator's key (Kubernetes STIG V-242397, V-274883).
+            cp ${coreDNSClusterManifest} var/lib/cluster-bootstrap/coredns.json
           '' + pkgs.lib.optionalString (role == "single") ''
 
-            # ── CoreDNS, a static pod ──────────────────────────────────────────
-            # Corefile — mounted as hostPath by the CoreDNS static pod
-            mkdir -p etc/coredns
-            cp ${coreDNSCorefile} etc/coredns/Corefile
-            cp ${coreDNSManifest} etc/kubernetes/manifests/coredns.yaml
-
-            # its DNS, to the host's resolver (node.dhall's boot steps)
+            # CoreDNS's DNS, to the host's resolver (node.dhall's boot steps)
             cp ${hostDnsRules} etc/u7s/host-dns.nft
-          '' + pkgs.lib.optionalString (role == "control-plane") ''
-
-            # ── CoreDNS, a Deployment on a worker ──────────────────────────────
-            cp ${coreDNSClusterManifest} var/lib/cluster-bootstrap/coredns.json
           '' + ''
 
             touch etc/resolv.conf

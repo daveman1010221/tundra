@@ -72,7 +72,7 @@ start_hub() {
     # nothing, and its sleep, as PID 1, ignores SIGTERM: it is stopped with SIGKILL.
     podman run -d --rm --name "$HUB" \
         --network slirp4netns:allow_host_loopback=true,port_handler=slirp4netns \
-        --publish "$PORT:6443" \
+        --publish "127.0.0.1:$PORT:6443" \
         --stop-signal KILL \
         --entrypoint /bin/sleep "$CP_IMAGE" infinity >/dev/null
 }
@@ -272,6 +272,15 @@ join_worker() {
     write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet "$server"
 }
 
+# The kubelets' own CA certificate on a worker (pki/kubelet-client-ca.crt): the kubelet authenticates its callers by it
+# alone, and it has issued one certificate, the API server's (the Justfile's _gen-pki). Every worker is given it at each
+# init, apart from join_worker, so that a worker that joined before the CA existed gets it too.
+kubelet_client_ca() {
+    local w=$1
+    podman exec "$(ctr "$CP")" cat /etc/kubernetes/pki/kubelet-client-ca.crt \
+        | podman exec -i "$(ctr "$w")" sh -c 'cat > /etc/kubernetes/pki/kubelet-client-ca.crt'
+}
+
 # kube-nftpolicy's credentials on a worker: a client certificate for system:kube-nftpolicy, the user its rbac.yaml lets
 # read pods, namespaces and NetworkPolicies (applied by the control plane's cluster-bootstrap), kept on the control
 # plane's volume (pki/nodes/<name>) and written into the worker as kube-nftpolicy.conf. Apart from join_worker, so that a
@@ -329,6 +338,8 @@ cmd_init() {
     done
     just _gen-pki "$(ctr "$CP")" "$CP"
     just _gen-configs "$(ctr "$CP")" "$CP"
+    # The kubelets' CA first: a joining worker's kubelet starts as soon as join_worker writes its kubeconfig.
+    for n in "${WORKERS[@]}"; do kubelet_client_ca "$n"; done
     for n in "${WORKERS[@]}"; do join_worker "$n"; done
     for n in "${WORKERS[@]}"; do nftpolicy_credentials "$n"; done
     for n in "${WORKERS[@]}"; do just _prepull-images "$(ctr "$n")"; done

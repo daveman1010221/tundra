@@ -23,9 +23,9 @@ NODE_NAME    := "u7s-node"
 POD_SUBNET   := "10.244.0.0/16"
 SVC_SUBNET   := "10.96.0.0/16"
 
+# The apiserver is published on the host's loopback alone; etcd's and the kubelet's ports are not published at all
+# (Kubernetes STIG V-242410 to V-242413).
 PORT_APISERVER := "6443"
-PORT_ETCD      := "2379"
-PORT_KUBELET   := "10250"
 
 # ── core lifecycle ────────────────────────────────────────────────────────────
 
@@ -59,9 +59,7 @@ up:
         --tmpfs /run \
         --tmpfs /run/lock \
         --tmpfs /tmp \
-        --publish {{PORT_APISERVER}}:{{PORT_APISERVER}} \
-        --publish {{PORT_ETCD}}:{{PORT_ETCD}} \
-        --publish {{PORT_KUBELET}}:{{PORT_KUBELET}} \
+        --publish 127.0.0.1:{{PORT_APISERVER}}:{{PORT_APISERVER}} \
         --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
         --volume u7s-pki:/etc/kubernetes \
         --volume u7s-etcd:/var/lib/etcd \
@@ -180,6 +178,32 @@ check keep="":
     result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp.json" || status=$?
     result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp.txt" || true
     echo "Findings: check-results/$stamp.txt and .json"
+    # The node must still work, not only be configured: CoreDNS, a Deployment, becomes ready; a pod's logs come through
+    # the API server, so the API server reaches the kubelet with its certificate from the kubelets' own CA; and a
+    # request to the kubelet with no certificate is refused.
+    echo "Checking that the node works..."
+    just _prepull-images $name >/dev/null
+    k() { podman exec $name kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+    k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
+    works=0
+    for i in $(seq 1 60); do
+        k -n kube-system get deploy coredns >/dev/null 2>&1 && break
+        sleep 2
+    done
+    if ! k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null; then
+        echo "  CoreDNS did not become ready"; works=1
+    elif ! k -n kube-system logs deploy/coredns --tail=1 >/dev/null; then
+        echo "  the API server could not read a pod's logs from the kubelet"; works=1
+    else
+        echo "  CoreDNS is ready, and its logs come through the API server"
+    fi
+    answer=$(printf 'GET /pods HTTP/1.0\r\n\r\n' \
+        | podman exec -i $name openssl s_client -quiet -connect 127.0.0.1:10250 2>/dev/null | head -1 || true)
+    case "$answer" in
+        *" 401"*) echo "  an anonymous request to the kubelet is refused ($answer)" ;;
+        *) echo "  an anonymous request to the kubelet was not refused: ${answer:-no answer}"; works=1 ;;
+    esac
+    [ "$works" -eq 0 ] || status=1
     exit $status
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
@@ -239,14 +263,18 @@ _gen-pki container=CONTAINER node=NODE_NAME: (_check-running container)
         gen_ca /etc/kubernetes/pki ca
         gen_ca /etc/kubernetes/pki/etcd ca
         gen_ca /etc/kubernetes/pki front-proxy-ca
+        # The CA of the kubelets, for their callers: it issues one certificate, the one the API server presents, so the
+        # API server is the only caller a kubelet can authenticate (its clientCAFile; flake.nix, kubeletConfig). No
+        # apostrophes in this block: it is inside single quotes.
+        gen_ca /etc/kubernetes/pki kubelet-client-ca
 
         # ── apiserver cert ────────────────────────────────────────────
         gen_cert /etc/kubernetes/pki ca \
             /etc/kubernetes/pki apiserver kube-apiserver \
             "subjectAltName=DNS:localhost,DNS:${NODE_NAME},DNS:kubernetes,DNS:kubernetes.default,DNS:kubernetes.default.svc,DNS:kubernetes.default.svc.cluster.local,IP:127.0.0.1,IP:10.96.0.1,IP:${CONTAINER_IP}"
 
-        # ── apiserver→kubelet client cert ─────────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
+        # ── apiserver→kubelet client cert, from the CA of the kubelets ──
+        gen_cert /etc/kubernetes/pki kubelet-client-ca \
             /etc/kubernetes/pki apiserver-kubelet-client kube-apiserver-kubelet-client \
             "subjectAltName=DNS:${NODE_NAME}"
 
@@ -334,9 +362,6 @@ _gen-configs container=CONTAINER node=NODE_NAME: (_check-running container)
     }
     write_kubeconfig /etc/kubernetes/admin.conf \
         kubernetes-admin admin admin "https://{{node}}:{{PORT_APISERVER}}"
-    CONTAINER_IP=$(podman exec {{container}} u7s-node-ip)
-    write_kubeconfig /etc/kubernetes/coredns.conf \
-    kubernetes-admin admin admin "https://${CONTAINER_IP}:{{PORT_APISERVER}}"
     write_kubeconfig /etc/kubernetes/controller-manager.conf \
         system:kube-controller-manager controller-manager-client controller-manager-client "https://{{node}}:{{PORT_APISERVER}}"
     write_kubeconfig /etc/kubernetes/scheduler.conf \
