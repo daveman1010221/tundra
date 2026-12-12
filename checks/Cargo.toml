@@ -1,13 +1,13 @@
 [package]
-name = "u7s-check"
+name = "tundra-check"
 version = "0.1.0"
-description = "Checks a nix-usernetes node against DISA's Kubernetes STIG, reading its state natively"
+description = "Checks a tundra node against DISA's Kubernetes STIG, reading its state natively"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "u7s-check"
+name = "tundra-check"
 path = "src/main.rs"
 
 [dependencies]

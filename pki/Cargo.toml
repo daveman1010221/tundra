@@ -1,13 +1,13 @@
 [package]
-name = "u7s-pki"
+name = "tundra-pki"
 version = "0.1.0"
-description = "A nix-usernetes cluster's PKI: its CAs by trust domain, each component's certificate, and its kubeconfigs"
+description = "A tundra cluster's PKI: its CAs by trust domain, each component's certificate, and its kubeconfigs"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [[bin]]
-name = "u7s-pki"
+name = "tundra-pki"
 path = "src/main.rs"
 
 [dependencies]

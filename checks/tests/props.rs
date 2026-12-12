@@ -2,9 +2,9 @@
 //! and a check's finding follows its rule for every value, not only the examples.
 
 use proptest::prelude::*;
-use u7s_check::flags::Flags;
-use u7s_check::kubernetes::checks;
-use u7s_check::{PkiFile, Process, Snapshot, Status};
+use tundra_check::flags::Flags;
+use tundra_check::kubernetes::checks;
+use tundra_check::{PkiFile, Process, Snapshot, Status};
 
 fn flag_name() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{0,20}"
@@ -32,7 +32,7 @@ proptest! {
     fn durations_read_back_exactly(h in 0u64..1000, m in 0u64..60, s in 0u64..60) {
         let text = format!("{h}h{m}m{s}s");
         let expected = ((h * 3600 + m * 60 + s) as u128) * 1_000_000_000;
-        prop_assert_eq!(u7s_check::duration::parse(&text), Some(expected));
+        prop_assert_eq!(tundra_check::duration::parse(&text), Some(expected));
     }
 
     /// The API server's anonymous-access rule is met for exactly one value, `false`; any other value, and the flag's
@@ -86,7 +86,7 @@ proptest! {
             pki: vec![PkiFile {
                 path: "/etc/kubernetes/pki/x.crt".into(),
                 mode: 0o644,
-                certificates: lives.iter().map(|(start, life)| u7s_check::Certificate {
+                certificates: lives.iter().map(|(start, life)| tundra_check::Certificate {
                     common_name: "c".into(), issuer: "ca".into(), not_before: *start, not_after: start + life,
                     ..Default::default()
                 }).collect(),
@@ -94,7 +94,7 @@ proptest! {
             now,
             ..Default::default()
         };
-        let check = checks().iter().find(|c| c.rule.vuln == "U7S-005").unwrap();
+        let check = checks().iter().find(|c| c.rule.vuln == "TUNDRA-005").unwrap();
         let fresh = lives.iter().all(|(start, life)| now - start <= life / 2);
         prop_assert_eq!(check.run(&snapshot).status, if fresh { Status::Met } else { Status::NotMet });
     }
@@ -134,7 +134,7 @@ proptest! {
             items.push(serde_json::json!({"kind": "Pod", "metadata": {"namespace": "app", "name": format!("p{i}")},
                                           "spec": spec}));
         }
-        let cluster = u7s_check::cluster::parse(&serde_json::json!({"kind": "List", "items": items}).to_string()).unwrap();
+        let cluster = tundra_check::cluster::parse(&serde_json::json!({"kind": "List", "items": items}).to_string()).unwrap();
         let found: Vec<String> = cluster.pods.iter().flat_map(|p| p.env_secrets.clone()).collect();
         let mut found_sorted = found.clone();
         found_sorted.sort();

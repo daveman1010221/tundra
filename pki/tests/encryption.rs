@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use ::time::{Duration, OffsetDateTime};
 use proptest::prelude::*;
-use u7s_pki::{ENCRYPTION, ENCRYPTION_KEY_DAYS, Pki};
+use tundra_pki::{ENCRYPTION, ENCRYPTION_KEY_DAYS, Pki};
 
 fn config(pki: &Pki) -> serde_json::Value {
     serde_json::from_str(&fs::read_to_string(pki.root().join(ENCRYPTION)).unwrap()).unwrap()
@@ -140,7 +140,7 @@ fn a_rewrite_is_pending_until_marked_under_the_first_key() {
     );
     pki.mark_rewritten().unwrap();
     assert!(!pki.rewrite_pending().unwrap());
-    let marker = fs::read_to_string(pki.root().join(u7s_pki::ENCRYPTION_REWRITTEN)).unwrap();
+    let marker = fs::read_to_string(pki.root().join(tundra_pki::ENCRYPTION_REWRITTEN)).unwrap();
     assert!(
         marker.starts_with("key-") && marker.trim().len() < 32,
         "a name, never a key: {marker}"

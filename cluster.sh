@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# cluster.sh — a cluster of nix-usernetes nodes on this host, as cluster.dhall describes it. The Justfile's cluster-*
+# cluster.sh — a cluster of tundra nodes on this host, as cluster.dhall describes it. The Justfile's cluster-*
 # recipes run it: up, init, down, reset, kubeconfig, status.
 #
 # The network. Rootless podman's bridge networks need iptables extensions (xt_comment, xt_nat) or nftables' `inet`
@@ -23,8 +23,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TOPOLOGY=${TOPOLOGY:-cluster.dhall}
-CP_IMAGE=${CP_IMAGE:-localhost/nix-usernetes-control-plane:1.37.1}
-WORKER_IMAGE=${WORKER_IMAGE:-localhost/nix-usernetes-worker:1.37.1}
+CP_IMAGE=${CP_IMAGE:-localhost/tundra-control-plane:1.37.1}
+WORKER_IMAGE=${WORKER_IMAGE:-localhost/tundra-worker:1.37.1}
 
 BRIDGE_NET=10.77.0      # the hub is .1, the nodes .11, .12, ... in cluster.dhall's order
 POD_NET=10.244          # node i has 10.244.i.0/24
@@ -47,7 +47,7 @@ CP=${CPS[0]}
     || echo "$TOPOLOGY: every worker is tainted, so CoreDNS, and every pod that tolerates no taint, has nowhere to run" >&2
 
 HUB=$CLUSTER-hub
-NETNS_DIR=$XDG_RUNTIME_DIR/nix-usernetes/$CLUSTER/netns
+NETNS_DIR=$XDG_RUNTIME_DIR/tundra/$CLUSTER/netns
 KUBECONFIG_OUT=kubeconfig-$CLUSTER
 
 index_of() { local i; for i in "${!NODES[@]}"; do [ "${NODES[$i]}" = "$1" ] && { echo "$i"; return; }; done; return 1; }
@@ -123,9 +123,9 @@ while read -r name i ip cidr; do
     done <<<"$spec"
 done <<<"$spec"
 
-in_hub nft delete table ip u7s-hub 2>/dev/null || true
+in_hub nft delete table ip tundra-hub 2>/dev/null || true
 in_hub nft -f - <<NFT
-table ip u7s-hub {
+table ip tundra-hub {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
         iifname "tap0" tcp dport 6443 dnat to $cp_ip:6443
@@ -250,14 +250,14 @@ carry() {
         "umask 077; cat > /etc/kubernetes/pki/$3.partial && chmod $4 /etc/kubernetes/pki/$3.partial && mv /etc/kubernetes/pki/$3.partial /etc/kubernetes/pki/$3"
 }
 
-# A worker's certificates, made on the control plane by u7s-pki and kept on its volume (pki/nodes/<name>/): its
+# A worker's certificates, made on the control plane by tundra-pki and kept on its volume (pki/nodes/<name>/): its
 # kubelet's, as the node it is (system:node:<name> in system:nodes, which the Node authorizer and NodeRestriction hold
 # to that node) and as the server the API server verifies (from the kubelet-serving CA); kube-proxy's
 # (system:kube-proxy); and kube-nftpolicy's (system:kube-nftpolicy, which its rbac.yaml lets read pods, namespaces and
 # NetworkPolicies). The CAs a worker trusts are carried at every init; its certificates by refresh_worker.
 node_credentials() {
     local w=$1
-    podman exec "$(ctr "$CP")" u7s-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
+    podman exec "$(ctr "$CP")" tundra-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
 }
 
 # What a worker holds of its certificates and the CAs it trusts, as the control plane has them: a fingerprint of them,
@@ -302,7 +302,7 @@ refresh_worker() {
 # cluster does: `up` makes it again, `down` removes it, and a reboot, which stops the cluster too, leaves nothing behind.
 # The user's manager must linger (loginctl enable-linger) for it to run while the user is logged out, as the cluster's
 # containers do.
-RENEW_UNIT=nix-usernetes-renew-$CLUSTER
+RENEW_UNIT=tundra-renew-$CLUSTER
 
 unschedule_renewal() {
     systemctl --user stop "$RENEW_UNIT.timer" "$RENEW_UNIT.service" >/dev/null 2>&1 || true
@@ -329,9 +329,9 @@ cmd_renew() {
     [ "$(state "$(ctr "$CP")")" = running ] || { echo "The control plane is not running." >&2; return 1; }
     podman exec "$(ctr "$CP")" test -f /etc/kubernetes/pki/issued.json 2>/dev/null || { echo "No PKI yet: nothing to renew."; return 0; }
     if [ ${#force[@]} -gt 0 ] || [ "${1:-}" = --rotate-now ]; then
-        podman exec "$(ctr "$CP")" u7s-pki renew "${force[@]}" "$@" --restart | sed "s/^/  cp: /"
+        podman exec "$(ctr "$CP")" tundra-pki renew "${force[@]}" "$@" --restart | sed "s/^/  cp: /"
     fi
-    podman exec "$(ctr "$CP")" u7s-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
+    podman exec "$(ctr "$CP")" tundra-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
     # Joined workers only: joining one, with its labels and taints, is init's.
     for n in "${WORKERS[@]}"; do
         if [ "$(state "$(ctr "$n")")" != running ]; then
@@ -400,7 +400,7 @@ cmd_init() {
 
 cmd_kubeconfig() {
     # The administrator's, self-contained (the control plane's names its files by path, inside the node).
-    podman exec "$(ctr "$CP")" u7s-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
+    podman exec "$(ctr "$CP")" tundra-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
     chmod 600 "$KUBECONFIG_OUT"
     echo "export KUBECONFIG=$(pwd)/$KUBECONFIG_OUT"
 }

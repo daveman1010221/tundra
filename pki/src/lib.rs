@@ -1,4 +1,4 @@
-//! A nix-usernetes cluster's PKI: its certificate authorities, one per trust domain, each component's certificate, and
+//! A tundra cluster's PKI: its certificate authorities, one per trust domain, each component's certificate, and
 //! the kubeconfigs that use them.
 //!
 //! What is issued is a table ([`control_plane`], [`node`]), so that what a cluster holds can be held against one source.
@@ -20,11 +20,11 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 /// The group the cluster's administrator is in, bound to `cluster-admin` by the cluster's bootstrap.
-pub const ADMIN_GROUP: &str = "u7s:cluster-admins";
+pub const ADMIN_GROUP: &str = "tundra:cluster-admins";
 
-/// The group that may read the cluster's state for its checks (u7s-check), bound to `u7s:auditor` by the cluster's
+/// The group that may read the cluster's state for its checks (tundra-check), bound to `tundra:auditor` by the cluster's
 /// bootstrap: pods, workloads, Services and admission policy bindings, never a Secret.
-pub const AUDITOR_GROUP: &str = "u7s:auditors";
+pub const AUDITOR_GROUP: &str = "tundra:auditors";
 
 /// How long a CA's certificate lives: two years, its rotation begun once half of it has gone ([`Pki::rotate`]), the rule
 /// component certificates renew by.
@@ -256,21 +256,21 @@ pub fn control_plane(name: &str, ip: &str) -> Vec<Leaf> {
             Usage::Client,
             &[],
         ),
-        // What u7s-check's cluster checks are given is read with this, and nothing more (AUDITOR_GROUP).
+        // What tundra-check's cluster checks are given is read with this, and nothing more (AUDITOR_GROUP).
         leaf(
-            "u7s-check",
+            "tundra-check",
             CLUSTER,
-            "u7s:check",
+            "tundra:check",
             &[AUDITOR_GROUP],
             Usage::Client,
             &[],
         ),
         // The cluster's own bootstrap (cluster-bootstrap), an administrator by group but a name of its own: the one
-        // that may put the cluster's components into kube-system (the u7s-system-namespace-components policy).
+        // that may put the cluster's components into kube-system (the tundra-system-namespace-components policy).
         leaf(
             "cluster-bootstrap",
             CLUSTER,
-            "u7s:cluster-bootstrap",
+            "tundra:cluster-bootstrap",
             &[ADMIN_GROUP],
             Usage::Client,
             &[],
@@ -686,7 +686,7 @@ impl Pki {
         let leaf = leaf(
             "super-admin",
             CLUSTER,
-            "u7s-super-admin",
+            "tundra-super-admin",
             &["system:masters"],
             Usage::Client,
             &[],

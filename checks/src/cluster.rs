@@ -1,6 +1,6 @@
 //! The cluster's state, as the cluster's checks need it, from what its API answered: a `kubectl get … -o json` List of
-//! pods, workloads, Services and admission policy bindings. u7s-check is given it (`--cluster`) and never reads the API
-//! itself: whoever collects it does, with a read-only identity of its own (u7s-pki's `u7s:check`, in `u7s:auditors`), so
+//! pods, workloads, Services and admission policy bindings. tundra-check is given it (`--cluster`) and never reads the API
+//! itself: whoever collects it does, with a read-only identity of its own (tundra-pki's `tundra:check`, in `tundra:auditors`), so
 //! the checks hold no credential and judge only what they are given.
 
 use anyhow::{Context, Result};

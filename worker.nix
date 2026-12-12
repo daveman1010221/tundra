@@ -13,7 +13,7 @@
   ];
   mode = u:
     u.System;
-  name = "nix-usernetes-worker";
+  name = "tundra-worker";
   nix = {
     buildUserCount = u:
       u.Dynamic;
@@ -27,7 +27,7 @@
       u.Micro)
     (u:
       u.Custom {
-        name = "nix-usernetes-worker";
+        name = "tundra-worker";
         packages = [
           { attrPath = "bash"; flakeInput = null; }
           { attrPath = "curl"; flakeInput = null; }
@@ -55,7 +55,7 @@
   services = [
     {
       after = [];
-      command = "/bin/u7s-containerd";
+      command = "/bin/tundra-containerd";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -85,7 +85,7 @@
     }
     {
       after = [ "containerd" ];
-      command = "/bin/u7s-image-preload";
+      command = "/bin/tundra-image-preload";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -115,7 +115,7 @@
     }
     {
       after = [ "containerd" "image-preload" ];
-      command = "/bin/u7s-kubelet";
+      command = "/bin/tundra-kubelet";
       enabled = true;
       environment = [];
       killDelay = "20s";
@@ -145,7 +145,7 @@
     }
     {
       after = [];
-      command = "/bin/u7s-kube-proxy";
+      command = "/bin/tundra-kube-proxy";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -175,7 +175,7 @@
     }
     {
       after = [];
-      command = "/bin/u7s-kube-nftpolicy";
+      command = "/bin/tundra-kube-nftpolicy";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -205,7 +205,7 @@
     }
     {
       after = [ "kubelet" ];
-      command = "/bin/u7s-device-plugins";
+      command = "/bin/tundra-device-plugins";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -241,12 +241,12 @@
       (u:
         u.DelegateCgroups)
       (u:
-        u.Sysctls "/etc/sysctl.d/99-u7s.conf")
+        u.Sysctls "/etc/sysctl.d/99-tundra.conf")
       (u:
-        u.NftRuleset "/etc/u7s/masquerade.nft")
+        u.NftRuleset "/etc/tundra/masquerade.nft")
       (u:
         u.Script {
-          command = "/bin/u7s-prepare";
+          command = "/bin/tundra-prepare";
           name = "prepare";
           required = true;
         })

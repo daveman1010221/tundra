@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use ::time::OffsetDateTime;
 use proptest::prelude::*;
-use u7s_pki::{CAS, LEAF_DAYS, Leaf, Pki, Usage, control_plane, node, services_for};
+use tundra_pki::{CAS, LEAF_DAYS, Leaf, Pki, Usage, control_plane, node, services_for};
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::*;
 
@@ -194,7 +194,7 @@ fn a_renewed_certificate_is_its_record_s_again_for_seven_days() {
     let (_, pem) = parse_x509_pem(text.as_bytes()).unwrap();
     let cert = pem.parse_x509().unwrap();
     assert_eq!(cn(cert.subject()), "kubernetes-admin");
-    assert_eq!(orgs(cert.subject()), [u7s_pki::ADMIN_GROUP]);
+    assert_eq!(orgs(cert.subject()), [tundra_pki::ADMIN_GROUP]);
     let life = cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp();
     assert!(
         (7 * 86_400..=7 * 86_400 + 300).contains(&life),
@@ -208,7 +208,7 @@ fn every_certificate_but_the_administrator_s_names_what_must_restart() {
         .iter()
         .chain(node("n", "10.0.0.1", "").iter())
     {
-        if ["admin", "cluster-bootstrap", "u7s-check"].contains(&leaf.file.as_str()) {
+        if ["admin", "cluster-bootstrap", "tundra-check"].contains(&leaf.file.as_str()) {
             assert!(
                 services_for(&leaf.file).is_empty(),
                 "kubectl reads it at each use"

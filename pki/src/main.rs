@@ -1,10 +1,10 @@
-//! `u7s-pki`: a nix-usernetes cluster's PKI, made and kept inside its control plane (or single node), where its CAs are.
+//! `tundra-pki`: a tundra cluster's PKI, made and kept inside its control plane (or single node), where its CAs are.
 //!
-//!   u7s-pki init --role single|control-plane --node <name> --ip <address>   CAs, certificates and kubeconfigs
-//!   u7s-pki node --node <name> --ip <address>                               a worker's certificates, in pki/nodes/<name>/
-//!   u7s-pki super-admin --server <url> --out <file>                         a one-hour system:masters kubeconfig
-//!   u7s-pki kubeconfig --server <url>                                       the administrator's, self-contained
-//!   u7s-pki renew [--force] [--rotate-now] [--restart] [--scope own|nodes]  CAs rotated, what is past half its life
+//!   tundra-pki init --role single|control-plane --node <name> --ip <address>   CAs, certificates and kubeconfigs
+//!   tundra-pki node --node <name> --ip <address>                               a worker's certificates, in pki/nodes/<name>/
+//!   tundra-pki super-admin --server <url> --out <file>                         a one-hour system:masters kubeconfig
+//!   tundra-pki kubeconfig --server <url>                                       the administrator's, self-contained
+//!   tundra-pki renew [--force] [--rotate-now] [--restart] [--scope own|nodes]  CAs rotated, what is past half its life
 //!                                                                           issued again
 //!
 //! What exists is kept: run again, each command makes only what is missing (`--reissue` makes certificates anew).
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use time::OffsetDateTime;
-use u7s_pki::{
+use tundra_pki::{
     ADMIN_GROUP, CLUSTER, LEAF_DAYS, Pki, Step, control_plane, kubeconfig, kubeconfig_embedded,
     node, services_for, write,
 };
@@ -140,7 +140,7 @@ fn kubectl_as(dir: &std::path::Path, conf: &str, args: &[&str]) -> Result<String
 }
 
 /// The cluster's own bootstrap's kubeconfig: kube-system's workloads are changed by it alone (the
-/// u7s-system-namespace-components policy).
+/// tundra-system-namespace-components policy).
 const BOOTSTRAP: &str = "cluster-bootstrap.conf";
 
 /// The cluster's own workloads (kube-system's), started again and waited for: they read the cluster's CA bundle anew,
@@ -352,10 +352,10 @@ fn main() -> Result<()> {
                 ("admin", "kubernetes-admin".into(), "admin"),
                 (
                     "cluster-bootstrap",
-                    "u7s:cluster-bootstrap".into(),
+                    "tundra:cluster-bootstrap".into(),
                     "cluster-bootstrap",
                 ),
-                ("u7s-check", "u7s:check".into(), "u7s-check"),
+                ("tundra-check", "tundra:check".into(), "tundra-check"),
                 (
                     "controller-manager",
                     "system:kube-controller-manager".into(),
@@ -409,7 +409,7 @@ fn main() -> Result<()> {
             let ca = std::fs::read_to_string(pki.path(CLUSTER.file, "crt"))?;
             write(
                 &out,
-                &kubeconfig_embedded(&server, &ca, &cert, &key, "u7s-super-admin"),
+                &kubeconfig_embedded(&server, &ca, &cert, &key, "tundra-super-admin"),
                 0o600,
             )?;
             println!(

@@ -1,5 +1,5 @@
 {
-  description = "nix-usernetes — Nix-native rootless Kubernetes node image (kindest/node replacement)";
+  description = "tundra — Nix-native rootless Kubernetes node image (kindest/node replacement)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -32,8 +32,8 @@
         # Built with Go's CMVP-certified FIPS 140-3 module (GOFIPS140; Go lists it in lib/fips140/certified.txt), which
         # also makes FIPS mode their default (fips140=on): only approved algorithms, TLS 1.2 and 1.3 with AES-GCM.
         # Kubernetes's own build sets it below; nixpkgs's etcd, containerd and runc, built with the same Go, are
-        # replaced here, so that the images, the scripts and everything else name the one build. u7s-check reads it back
-        # from each running binary (U7S-007).
+        # replaced here, so that the images, the scripts and everything else name the one build. tundra-check reads it back
+        # from each running binary (TUNDRA-007).
         fipsModule = "v1.0.0-c2097c7c";
         fips = final: prev:
           let withFips = p: p.overrideAttrs (o: { env = (o.env or { }) // { GOFIPS140 = fipsModule; }; });
@@ -147,7 +147,7 @@
           KUBE_GIT_VERSION    = k8sTag;
           KUBE_GIT_MAJOR      = "1";
           KUBE_GIT_MINOR      = k8sMinor;
-          KUBE_GIT_COMMIT     = "nix-usernetes";
+          KUBE_GIT_COMMIT     = "tundra";
           KUBE_GIT_TREE_STATE = "clean";
 
           configurePhase = ''
@@ -177,12 +177,12 @@
                   -X k8s.io/client-go/pkg/version.gitVersion=${k8sTag}
                   -X k8s.io/client-go/pkg/version.gitMajor=1
                   -X k8s.io/client-go/pkg/version.gitMinor=${k8sMinor}
-                  -X k8s.io/client-go/pkg/version.gitCommit=nix-usernetes
+                  -X k8s.io/client-go/pkg/version.gitCommit=tundra
                   -X k8s.io/client-go/pkg/version.gitTreeState=clean
                   -X k8s.io/component-base/version.gitVersion=${k8sTag}
                   -X k8s.io/component-base/version.gitMajor=1
                   -X k8s.io/component-base/version.gitMinor=${k8sMinor}
-                  -X k8s.io/component-base/version.gitCommit=nix-usernetes
+                  -X k8s.io/component-base/version.gitCommit=tundra
                   -X k8s.io/component-base/version.gitTreeState=clean
                   -w -s
                 " \
@@ -238,7 +238,7 @@
         });
 
         # ── node services' scripts ────────────────────────────────────────────
-        # Each service in node.dhall runs one of these, as /bin/u7s-<service>. vigild starts a service once those it is
+        # Each service in node.dhall runs one of these, as /bin/tundra-<service>. vigild starts a service once those it is
         # ordered `after` are running, not once they have done anything, so what a service needs before it can start
         # (its certificates, its kubeconfig, the preloaded images) it waits for itself, here.
         servicePath = "/bin:/sbin:/usr/bin:/usr/sbin";
@@ -258,13 +258,13 @@
           if [ -z "''${NODE_IP:-}" ]; then echo "$0: no NODE_IP given, and tap0 has no IPv4 address" >&2; exit 1; fi
         '';
 
-        containerdRun = pkgs.writeShellScriptBin "u7s-containerd" ''
+        containerdRun = pkgs.writeShellScriptBin "tundra-containerd" ''
           export PATH=${servicePath}:${containerd}/bin:${runc}/bin:${cri-tools}/bin:${pkgs.rootlesskit}/bin:${pkgs.slirp4netns}/bin
           modprobe overlay 2>/dev/null || true
           exec ${containerd}/bin/containerd
         '';
 
-        etcdRun = pkgs.writeShellScriptBin "u7s-etcd" ''
+        etcdRun = pkgs.writeShellScriptBin "tundra-etcd" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/pki/etcd/server.crt"}
           exec ${etcd}/bin/etcd \
@@ -292,7 +292,7 @@
         # by hand) starts as it did. It reaches an aggregated API's or a webhook's Service at the address of a pod behind
         # it, not at its cluster IP (--enable-aggregator-routing): a cluster's control plane runs no kube-proxy, so no
         # cluster IP answers there, while every pod's address does (cluster.sh routes the pod ranges).
-        apiserverRun = pkgs.writeShellScriptBin "u7s-kube-apiserver" ''
+        apiserverRun = pkgs.writeShellScriptBin "tundra-kube-apiserver" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/pki/apiserver.crt"}
           ${waitFor "/etc/kubernetes/pki/encryption.yaml"}
@@ -311,8 +311,8 @@
             --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key \
             --etcd-servers=https://127.0.0.1:2379 \
             --encryption-provider-config=/etc/kubernetes/pki/encryption.yaml \
-            --admission-control-config-file=/etc/u7s/admission.yaml \
-            --audit-policy-file=/etc/u7s/audit-policy.yaml \
+            --admission-control-config-file=/etc/tundra/admission.yaml \
+            --audit-policy-file=/etc/tundra/audit-policy.yaml \
             --audit-log-path=/var/log/kubernetes/audit/audit.log \
             --audit-log-maxage=30 \
             --audit-log-maxbackup=10 \
@@ -341,10 +341,10 @@
             --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
         '';
 
-        controllerManagerRun = pkgs.writeShellScriptBin "u7s-kube-controller-manager" ''
+        controllerManagerRun = pkgs.writeShellScriptBin "tundra-kube-controller-manager" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/controller-manager.conf"}
-          # Each node's pod range is given to it (POD_CIDR, read by u7s-prepare into CNI's host-local IPAM), so none is
+          # Each node's pod range is given to it (POD_CIDR, read by tundra-prepare into CNI's host-local IPAM), so none is
           # allocated here: one allocated in the order nodes register would not be the range the node uses.
           exec ${kubernetes.controllerManager}/bin/kube-controller-manager \
             --allocate-node-cidrs=false \
@@ -362,7 +362,7 @@
             --use-service-account-credentials=true
         '';
 
-        schedulerRun = pkgs.writeShellScriptBin "u7s-kube-scheduler" ''
+        schedulerRun = pkgs.writeShellScriptBin "tundra-kube-scheduler" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/scheduler.conf"}
           exec ${kubernetes.scheduler}/bin/kube-scheduler \
@@ -377,10 +377,10 @@
         # The kubelet waits for image-preload to have imported CoreDNS into containerd, before it reads the static pod
         # manifest directory. A cluster's worker registers with its labels and taints (NODE_LABELS, NODE_TAINTS, from
         # cluster.dhall), so it is never Ready without them, and nothing is scheduled there that they would keep out.
-        kubeletRun = pkgs.writeShellScriptBin "u7s-kubelet" ''
+        kubeletRun = pkgs.writeShellScriptBin "tundra-kubelet" ''
           export PATH=${servicePath}:${kubernetes.kubelet}/bin:${containerd}/bin:${runc}/bin:${cri-tools}/bin
           ${waitFor "/etc/kubernetes/kubelet.conf"}
-          ${waitFor "/run/u7s/images-preloaded"}
+          ${waitFor "/run/tundra/images-preloaded"}
           ${nodeIp}
           set --
           [ -n "''${NODE_LABELS:-}" ] && set -- "$@" --node-labels="$NODE_LABELS"
@@ -395,7 +395,7 @@
 
         # A worker has its own kubeconfig (kube-proxy.conf, written by `just cluster-init`); the control plane uses the
         # admin's, as the single node always has.
-        kubeProxyRun = pkgs.writeShellScriptBin "u7s-kube-proxy" ''
+        kubeProxyRun = pkgs.writeShellScriptBin "tundra-kube-proxy" ''
           export PATH=${servicePath}:${kubernetes.proxy}/bin:${pkgs.nftables}/bin
           until [ -e /etc/kubernetes/kube-proxy.conf ] || [ -e /etc/kubernetes/admin.conf ]; do sleep 2; done
           config=/etc/kubernetes/admin.conf
@@ -410,10 +410,10 @@
         # NetworkPolicy, enforced on the node by kube-nftpolicy (its own flake), for the node's pods, in an nftables table
         # of the `ip` family. A worker has its own kubeconfig (kube-nftpolicy.conf, written by `just cluster-init`),
         # whose user reads pods, namespaces and NetworkPolicies (its rbac.yaml, applied by cluster-bootstrap); the
-        # single node uses the admin's. Its pod range is the node's (POD_CIDR, as u7s-prepare reads it), so that a new pod
+        # single node uses the admin's. Its pod range is the node's (POD_CIDR, as tundra-prepare reads it), so that a new pod
         # is isolated before the API reports its address.
         kubeNftpolicy = kube-nftpolicy.packages.${system}.default;
-        kubeNftpolicyRun = pkgs.writeShellScriptBin "u7s-kube-nftpolicy" ''
+        kubeNftpolicyRun = pkgs.writeShellScriptBin "tundra-kube-nftpolicy" ''
           export PATH=${servicePath}
           until [ -e /etc/kubernetes/kube-nftpolicy.conf ] || [ -e /etc/kubernetes/admin.conf ]; do sleep 2; done
           config=/etc/kubernetes/admin.conf
@@ -473,7 +473,7 @@
           # certificate, the API server's (`just init`): the API server is the only caller that can authenticate, and
           # who may exec, read logs or port-forward is decided by RBAC there. No anonymous access (V-242391) and no
           # webhook. Authorization stays AlwaysAllow: a written divergence from V-242392, which this CA is what makes
-          # safe; u7s-check verifies the CA is not the cluster's.
+          # safe; tundra-check verifies the CA is not the cluster's.
           authentication:
             anonymous:
               enabled: false
@@ -483,7 +483,7 @@
               clientCAFile: /etc/kubernetes/pki/kubelet-client-ca.crt
           authorization:
             mode: AlwaysAllow
-          # The kubelet serves with a certificate from the kubelet-serving CA (`u7s-pki`), naming the node and its
+          # The kubelet serves with a certificate from the kubelet-serving CA (`tundra-pki`), naming the node and its
           # address, which the API server verifies (Kubernetes STIG V-242424, V-242425): the single node's is made in its
           # PKI, a worker's on the control plane and carried to it (cluster.sh).
           tlsCertFile: /etc/kubernetes/pki/kubelet-serving.crt
@@ -533,7 +533,7 @@
         # nftables mode serves NodePorts on the node's addresses but not on
         # 127.0.0.1 (iptables mode did, through route_localnet), so containerd
         # sends those pulls to the same NodePort on the node's own address.
-        # A template: u7s-prepare writes it with the node's address at every start.
+        # A template: tundra-prepare writes it with the node's address at every start.
         inClusterRegistryHostsToml = pkgs.writeText "hosts.toml.in" ''
           server = "http://@NODE_IP@:30500"
 
@@ -541,7 +541,7 @@
             capabilities = ["pull", "resolve"]
         '';
 
-        sysctlConfig = pkgs.writeText "99-u7s.conf" ''
+        sysctlConfig = pkgs.writeText "99-tundra.conf" ''
           net.ipv4.conf.default.arp_notify=1
           net.ipv4.conf.default.arp_accept=1
           net.ipv4.conf.all.arp_ignore=0
@@ -563,15 +563,15 @@
         clusterCidr = "10.244.0.0/16";
 
         # The seccomp profile Polar's build runner runs under, as a Localhost profile (seccomp/polar-runner.py): the
-        # runtime's default and the calls that build a build action's namespaces. u7s-prepare puts it in the kubelet's
+        # runtime's default and the calls that build a build action's namespaces. tundra-prepare puts it in the kubelet's
         # seccomp directory at every start, since /var/lib/kubelet is a volume.
         polarRunnerSeccomp = pkgs.runCommand "polar-runner-seccomp.json" { nativeBuildInputs = [ pkgs.python3 ]; } ''
           python3 ${./seccomp/polar-runner.py} \
             ${pkgs.docker.moby-src}/vendor/github.com/moby/profiles/seccomp/default.json $out
         '';
 
-        masqueradeRules = pkgs.writeText "u7s-masquerade.nft" ''
-          table ip u7s-masquerade {
+        masqueradeRules = pkgs.writeText "tundra-masquerade.nft" ''
+          table ip tundra-masquerade {
             chain postrouting {
               type nat hook postrouting priority srcnat; policy accept;
               ip saddr ${clusterCidr} ip daddr != { ${clusterCidr}, 224.0.0.0/4 } masquerade
@@ -586,8 +586,8 @@
         # behind a VPN the host's other servers are blocked as leaks, while glibc tries only the first three, so with
         # Mullvad connected the node resolved nothing (2026-10-26). A cluster's nodes reach the same resolver through
         # the hub (cluster.sh).
-        hostDnsRules = pkgs.writeText "u7s-host-dns.nft" ''
-          table ip u7s-host-dns {
+        hostDnsRules = pkgs.writeText "tundra-host-dns.nft" ''
+          table ip tundra-host-dns {
             chain output {
               type nat hook output priority dstnat; policy accept;
               ip daddr 10.0.2.2 udp dport 53 dnat to 10.0.2.2:5300
@@ -601,11 +601,11 @@
           }
         '';
 
-        # A template: u7s-prepare writes it with the node's pod range at every start.
+        # A template: tundra-prepare writes it with the node's pod range at every start.
         # The API server's audit policy (V-242403, V-242461): every request recorded with its request and response bodies,
         # but Secrets, service-account tokens and token reviews at Metadata (who, what, when, the result), since their
         # bodies would carry the secret into the record: a written divergence from the STIG's one RequestResponse rule.
-        # Carried in /etc/u7s, outside the /etc/kubernetes volume, so a new image's policy is the one read.
+        # Carried in /etc/tundra, outside the /etc/kubernetes volume, so a new image's policy is the one read.
         auditPolicy = pkgs.writeText "audit-policy.yaml" ''
           apiVersion: audit.k8s.io/v1
           kind: Policy
@@ -644,7 +644,7 @@
         '';
 
         # Named extras: in a namespace lowered to Pod Security's privileged, a pod gets baseline and no more, but for the
-        # extras kube-system's u7s-pod-security-extras names for its namespace and ServiceAccount
+        # extras kube-system's tundra-pod-security-extras names for its namespace and ServiceAccount
         # (`<namespace>.<serviceaccount>.capabilities` and `.hostPaths`, comma-separated). A ValidatingAdmissionPolicy:
         # CEL in the API server, no webhook. Only those who may write kube-system's ConfigMaps grant an extra; a namespace
         # lowered without any is baseline. Every control baseline holds is held here, the capabilities and host paths
@@ -652,11 +652,11 @@
         podSecurityExtras = pkgs.writeText "pod-security-extras.yaml" ''
           apiVersion: v1
           kind: ConfigMap
-          metadata: { name: u7s-pod-security-extras, namespace: kube-system }
+          metadata: { name: tundra-pod-security-extras, namespace: kube-system }
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicy
-          metadata: { name: u7s-named-extras }
+          metadata: { name: tundra-named-extras }
           spec:
             failurePolicy: Fail
             paramKind: { apiVersion: v1, kind: ConfigMap }
@@ -739,12 +739,12 @@
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: u7s-named-extras }
+          metadata: { name: tundra-named-extras }
           spec:
-            policyName: u7s-named-extras
+            policyName: tundra-named-extras
             validationActions: [Deny]
             paramRef:
-              name: u7s-pod-security-extras
+              name: tundra-pod-security-extras
               namespace: kube-system
               parameterNotFoundAction: Deny
             matchResources:
@@ -756,14 +756,14 @@
         # - no Secret through a container's environment, in any namespace (V-242415): a Secret is mounted as a file;
         # - nothing of the user's in default, kube-public or kube-node-lease (V-242383), but the API server's own
         #   kubernetes Service;
-        # - only the cluster's own bootstrap (u7s:cluster-bootstrap) and controllers (kube-system's service accounts,
+        # - only the cluster's own bootstrap (tundra:cluster-bootstrap) and controllers (kube-system's service accounts,
         #   the controller manager acting as each) create or change workloads in kube-system (V-242417).
         # A privileged host port (V-242414) needs no policy of its own: Pod Security refuses every host port, restricted
         # and the named extras alike.
         systemNamespacesPolicies = pkgs.writeText "system-namespaces.yaml" ''
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicy
-          metadata: { name: u7s-no-secrets-in-env }
+          metadata: { name: tundra-no-secrets-in-env }
           spec:
             failurePolicy: Fail
             matchConstraints:
@@ -779,16 +779,16 @@
                   object.spec.containers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
                   && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
                   && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
-                message: "u7s-no-secrets-in-env: a Secret through a container's environment is refused (Kubernetes STIG V-242415); mount it as a file"
+                message: "tundra-no-secrets-in-env: a Secret through a container's environment is refused (Kubernetes STIG V-242415); mount it as a file"
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: u7s-no-secrets-in-env }
-          spec: { policyName: u7s-no-secrets-in-env, validationActions: [Deny] }
+          metadata: { name: tundra-no-secrets-in-env }
+          spec: { policyName: tundra-no-secrets-in-env, validationActions: [Deny] }
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicy
-          metadata: { name: u7s-system-namespaces-empty }
+          metadata: { name: tundra-system-namespaces-empty }
           spec:
             failurePolicy: Fail
             matchConstraints:
@@ -803,17 +803,17 @@
             validations:
               - expression: "request.namespace == 'default' && request.kind.kind == 'Service' && object.metadata.name == 'kubernetes'"
                 messageExpression: >-
-                  'u7s-system-namespaces-empty: nothing of the user\'s in ' + request.namespace
+                  'tundra-system-namespaces-empty: nothing of the user\'s in ' + request.namespace
                   + ' (Kubernetes STIG V-242383); give it a namespace of its own'
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: u7s-system-namespaces-empty }
-          spec: { policyName: u7s-system-namespaces-empty, validationActions: [Deny] }
+          metadata: { name: tundra-system-namespaces-empty }
+          spec: { policyName: tundra-system-namespaces-empty, validationActions: [Deny] }
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicy
-          metadata: { name: u7s-system-namespace-components }
+          metadata: { name: tundra-system-namespace-components }
           spec:
             failurePolicy: Fail
             matchConstraints:
@@ -826,22 +826,22 @@
                 - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [jobs, cronjobs] }
             validations:
               - expression: >-
-                  request.userInfo.username == 'u7s:cluster-bootstrap'
+                  request.userInfo.username == 'tundra:cluster-bootstrap'
                   || request.userInfo.username.startsWith('system:serviceaccount:kube-system:')
                 messageExpression: >-
-                  'u7s-system-namespace-components: only the cluster\'s own components go into kube-system (Kubernetes STIG
+                  'tundra-system-namespace-components: only the cluster\'s own components go into kube-system (Kubernetes STIG
                   V-242417), not ' + request.userInfo.username + '\'s'
           ---
           apiVersion: admissionregistration.k8s.io/v1
           kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: u7s-system-namespace-components }
-          spec: { policyName: u7s-system-namespace-components, validationActions: [Deny] }
+          metadata: { name: tundra-system-namespace-components }
+          spec: { policyName: tundra-system-namespace-components, validationActions: [Deny] }
         '';
 
-        cniConfig = pkgs.writeText "10-u7s.conflist.in" ''
+        cniConfig = pkgs.writeText "10-tundra.conflist.in" ''
           {
             "cniVersion": "1.0.0",
-            "name": "u7s",
+            "name": "tundra",
             "plugins": [
               {
                 "type": "ptp",
@@ -1033,12 +1033,12 @@
         # ── image preload ─────────────────────────────────────────────────────
         # A one-shot service: once containerd answers, it imports every OCI tarball in /var/lib/preload-images/ into
         # containerd's k8s.io namespace, so static pod images are there without any network access at cluster init,
-        # and leaves /run/u7s/images-preloaded for the kubelet, which waits for it.
-        imagePreloadRun = pkgs.writeShellScriptBin "u7s-image-preload" ''
+        # and leaves /run/tundra/images-preloaded for the kubelet, which waits for it.
+        imagePreloadRun = pkgs.writeShellScriptBin "tundra-image-preload" ''
           export PATH=${servicePath}:${containerd}/bin
           until ctr version >/dev/null 2>&1; do sleep 1; done
           sh ${imagePreloadScript}
-          touch /run/u7s/images-preloaded
+          touch /run/tundra/images-preloaded
         '';
 
         imagePreloadScript = pkgs.writeText "preload-images.sh" ''
@@ -1064,25 +1064,25 @@
         # A one-shot service: it waits for /etc/kubernetes/admin.conf (written by just init's _gen-configs step) and a
         # live apiserver, then applies what the image carries in /var/lib/cluster-bootstrap: the kube-dns Service,
         # kube-nftpolicy's read access, and a cluster's control plane also its CoreDNS. It runs at every start; kubectl apply is idempotent.
-        # The node renews its own certificates (u7s-pki renew): at start, so that one left off past their life comes back
+        # The node renews its own certificates (tundra-pki renew): at start, so that one left off past their life comes back
         # with new ones, and then hourly, each once half its seven days have gone, restarting the services that hold
         # them. A cluster's workers' are renewed and carried to them by `cluster.sh renew`.
-        pkiRenewRun = pkgs.writeShellScriptBin "u7s-pki-renew" ''
-          export PATH=${servicePath}:${u7sPki}/bin
+        pkiRenewRun = pkgs.writeShellScriptBin "tundra-pki-renew" ''
+          export PATH=${servicePath}:${tundraPki}/bin
           ${waitFor "/etc/kubernetes/pki/issued.json"}
           while true; do
-            u7s-pki renew --restart || echo "u7s-pki-renew: the renewal failed; it is tried again in an hour"
+            tundra-pki renew --restart || echo "tundra-pki-renew: the renewal failed; it is tried again in an hour"
             sleep 3600
           done
         '';
 
         # The administrators' group, bound to cluster-admin: the one binding that needs system:masters to make, made with
-        # a kubeconfig u7s-pki issues for an hour, kept in /run and removed after.
+        # a kubeconfig tundra-pki issues for an hour, kept in /run and removed after.
         clusterAdminsBinding = pkgs.writeText "cluster-admins.yaml" ''
           apiVersion: rbac.authorization.k8s.io/v1
           kind: ClusterRoleBinding
           metadata:
-            name: u7s:cluster-admins
+            name: tundra:cluster-admins
           roleRef:
             apiGroup: rbac.authorization.k8s.io
             kind: ClusterRole
@@ -1090,14 +1090,14 @@
           subjects:
             - apiGroup: rbac.authorization.k8s.io
               kind: Group
-              name: u7s:cluster-admins
+              name: tundra:cluster-admins
         '';
-        # Who may read the cluster's state for its checks (u7s-pki's u7s:check, in u7s:auditors): pods, workloads,
+        # Who may read the cluster's state for its checks (tundra-pki's tundra:check, in tundra:auditors): pods, workloads,
         # Services and admission policies, never a Secret.
         auditorRole = pkgs.writeText "auditor.yaml" ''
           apiVersion: rbac.authorization.k8s.io/v1
           kind: ClusterRole
-          metadata: { name: "u7s:auditor" }
+          metadata: { name: "tundra:auditor" }
           rules:
             - apiGroups: [""]
               resources: [pods, services, replicationcontrollers, namespaces]
@@ -1117,18 +1117,18 @@
           ---
           apiVersion: rbac.authorization.k8s.io/v1
           kind: ClusterRoleBinding
-          metadata: { name: "u7s:auditors" }
-          roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "u7s:auditor" }
+          metadata: { name: "tundra:auditors" }
+          roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "tundra:auditor" }
           subjects:
-            - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "u7s:auditors" }
+            - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "tundra:auditors" }
         '';
 
-        clusterBootstrapRun = pkgs.writeShellScriptBin "u7s-cluster-bootstrap" ''
-          export PATH=${servicePath}:${kubernetes}/bin:${u7sPki}/bin
+        clusterBootstrapRun = pkgs.writeShellScriptBin "tundra-cluster-bootstrap" ''
+          export PATH=${servicePath}:${kubernetes}/bin:${tundraPki}/bin
           ${waitFor "/etc/kubernetes/admin.conf"}
-          super=/run/u7s/super-admin.conf
+          super=/run/tundra/super-admin.conf
           trap 'rm -f "$super"' EXIT
-          u7s-pki super-admin --server https://127.0.0.1:6443 --out "$super" --hours 1
+          tundra-pki super-admin --server https://127.0.0.1:6443 --out "$super" --hours 1
           until kubectl --kubeconfig "$super" get --raw /readyz >/dev/null 2>&1; do
             echo "cluster-bootstrap: waiting for apiserver..."
             sleep 3
@@ -1147,32 +1147,32 @@
         # node's address and pod range are written from their templates, on a node that runs pods (a cluster's control
         # plane has neither). /run (a tmpfs) holds what the services hand each other.
         # The group a pod is given to use the host's graphics card through Polar's device plugin, without root: it may
-        # write the kubelet's device-plugin directory and its socket on the gpu pool's node (u7s-device-plugins). Fixed,
+        # write the kubelet's device-plugin directory and its socket on the gpu pool's node (tundra-device-plugins). Fixed,
         # so a target's configuration can name it; inside the range the node's user namespace maps.
         gpuGid = "2810";
 
-        nodePrepare = pkgs.writeShellScriptBin "u7s-prepare" ''
+        nodePrepare = pkgs.writeShellScriptBin "tundra-prepare" ''
           export PATH=${servicePath}
           set -eu
           name=''${NODE_NAME:-u7s-node}
           grep -qw "$name" /etc/hosts || echo "127.0.0.1 $name" >> /etc/hosts
           grep -q '^gpu:' /etc/group || echo "gpu:x:${gpuGid}:" >> /etc/group
           ${nodeIp}
-          if [ -e /etc/u7s/10-u7s.conflist.in ]; then
-            sed "s|@POD_CIDR@|''${POD_CIDR:-10.244.0.0/24}|" /etc/u7s/10-u7s.conflist.in > /etc/cni/net.d/10-u7s.conflist
-            sed "s|@NODE_IP@|$NODE_IP|" /etc/u7s/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
+          if [ -e /etc/tundra/10-tundra.conflist.in ]; then
+            sed "s|@POD_CIDR@|''${POD_CIDR:-10.244.0.0/24}|" /etc/tundra/10-tundra.conflist.in > /etc/cni/net.d/10-tundra.conflist
+            sed "s|@NODE_IP@|$NODE_IP|" /etc/tundra/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
           fi
-          mkdir -p /run/u7s
+          mkdir -p /run/tundra
           # Polar's runner profile, for the kubelet: only a node that runs pods carries it (a cluster's control plane
           # has no kubelet, and failed this step when the copy was unconditional).
-          if [ -e /etc/u7s/seccomp/polar-runner.json ]; then
+          if [ -e /etc/tundra/seccomp/polar-runner.json ]; then
             mkdir -p /var/lib/kubelet/seccomp/polar
-            cp /etc/u7s/seccomp/polar-runner.json /var/lib/kubelet/seccomp/polar/runner.json
+            cp /etc/tundra/seccomp/polar-runner.json /var/lib/kubelet/seccomp/polar/runner.json
           fi
         '';
 
         # The node's address, for `just` (the apiserver's certificate).
-        nodeIpRun = pkgs.writeShellScriptBin "u7s-node-ip" ''
+        nodeIpRun = pkgs.writeShellScriptBin "tundra-node-ip" ''
           export PATH=${servicePath}
           ${nodeIp}
           echo "$NODE_IP"
@@ -1186,7 +1186,7 @@
         # writing it). The kubelet empties
         # the directory and makes its socket again at every start, so this keeps them so, every two seconds. On any other
         # node it does nothing, and stays up so it is not restarted.
-        devicePluginsRun = pkgs.writeShellScriptBin "u7s-device-plugins" ''
+        devicePluginsRun = pkgs.writeShellScriptBin "tundra-device-plugins" ''
           export PATH=${servicePath}
           set -u
           case ",''${NODE_LABELS:-}," in
@@ -1206,7 +1206,7 @@
 
         commonScripts       = [ nodeIpRun nodePrepare ];
         podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
-        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun u7sPki pkiRenewRun ];
+        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun tundraPki pkiRenewRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────
         # nix-container-lib System containers, one per role, from node.dhall, control-plane.dhall and worker.dhall
@@ -1231,7 +1231,7 @@
 
           extraDerivations =
             [ (pkgs.symlinkJoin {
-                name  = "u7s-${role}-scripts";
+                name  = "tundra-${role}-scripts";
                 paths = commonScripts
                   ++ pkgs.lib.optionals runsPods podScripts
                   ++ pkgs.lib.optionals runsControlPlane controlPlaneScripts;
@@ -1248,7 +1248,7 @@
               kubernetes.out kubernetes.apiserver kubernetes.controllerManager kubernetes.scheduler
             ];
 
-          # Files the node carries as files: a volume mounted over one of these directories (u7s-pki over
+          # Files the node carries as files: a volume mounted over one of these directories (tundra-pki over
           # /etc/kubernetes) is filled from the image when it is created, and keeps what it was filled with.
           extraCommands = ''
             # tools that look in /sbin find them in /bin (every package here has its sbin tools in bin too)
@@ -1263,17 +1263,17 @@
             cp ${containerdConfig} etc/containerd/config.toml
             mkdir -p etc/containerd/certs.d/10.0.2.2:5000
             cp ${localRegistryHostsToml} etc/containerd/certs.d/10.0.2.2:5000/hosts.toml
-            # written by u7s-prepare from the template, with the node's address
+            # written by tundra-prepare from the template, with the node's address
             mkdir -p etc/containerd/certs.d/localhost:30500
 
             # boot steps' files (node-common.dhall)
-            mkdir -p etc/sysctl.d etc/u7s
-            cp ${sysctlConfig} etc/sysctl.d/99-u7s.conf
-            cp ${masqueradeRules} etc/u7s/masquerade.nft
-            cp ${inClusterRegistryHostsToml} etc/u7s/registry-hosts.toml.in
-            # copied into the kubelet's seccomp directory by u7s-prepare
-            mkdir -p etc/u7s/seccomp
-            cp ${polarRunnerSeccomp} etc/u7s/seccomp/polar-runner.json
+            mkdir -p etc/sysctl.d etc/tundra
+            cp ${sysctlConfig} etc/sysctl.d/99-tundra.conf
+            cp ${masqueradeRules} etc/tundra/masquerade.nft
+            cp ${inClusterRegistryHostsToml} etc/tundra/registry-hosts.toml.in
+            # copied into the kubelet's seccomp directory by tundra-prepare
+            mkdir -p etc/tundra/seccomp
+            cp ${polarRunnerSeccomp} etc/tundra/seccomp/polar-runner.json
 
             # CNI binaries
             mkdir -p opt/cni/bin
@@ -1281,11 +1281,11 @@
               ln -sf "$f" opt/cni/bin/$(basename "$f")
             done
 
-            # CNI config: written by u7s-prepare from the template, with the node's pod range
+            # CNI config: written by tundra-prepare from the template, with the node's pod range
             mkdir -p etc/cni/net.d
-            cp ${cniConfig} etc/u7s/10-u7s.conflist.in
+            cp ${cniConfig} etc/tundra/10-tundra.conflist.in
 
-            # kubelet config — kept outside /etc/kubernetes so the u7s-pki
+            # kubelet config — kept outside /etc/kubernetes so the tundra-pki
             # volume mount doesn't shadow it
             mkdir -p etc/kubelet
             cp ${kubeletConfig} etc/kubelet/kubelet-config.yaml
@@ -1298,9 +1298,9 @@
             mkdir -p var/lib/kubelet run/containerd run/kubernetes lib/modules
           '' + pkgs.lib.optionalString runsControlPlane ''
             # the API server's audit policy (auditPolicy) and admission configuration (admissionConfig)
-            mkdir -p etc/u7s
-            cp ${auditPolicy} etc/u7s/audit-policy.yaml
-            cp ${admissionConfig} etc/u7s/admission.yaml
+            mkdir -p etc/tundra
+            cp ${auditPolicy} etc/tundra/audit-policy.yaml
+            cp ${admissionConfig} etc/tundra/admission.yaml
 
             # ── Cluster bootstrap resources ────────────────────────────────────
             # Applied by the cluster-bootstrap service after apiserver is ready.
@@ -1318,7 +1318,7 @@
           '' + pkgs.lib.optionalString (role == "single") ''
 
             # CoreDNS's DNS, to the host's resolver (node.dhall's boot steps)
-            cp ${hostDnsRules} etc/u7s/host-dns.nft
+            cp ${hostDnsRules} etc/tundra/host-dns.nft
           '' + ''
 
             touch etc/resolv.conf
@@ -1352,9 +1352,9 @@
         workerImage       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        }).image;
 
         debugScript = pkgs.writeTextFile {
-          name = "u7s-debug";
+          name = "tundra-debug";
           executable = true;
-          destination = "/usr/local/bin/u7s-debug";
+          destination = "/usr/local/bin/tundra-debug";
           text = ''
             #!/usr/bin/env nu
 
@@ -1382,7 +1382,7 @@
               nft list table ip kube-proxy
 
               section "nftables pod masquerade table"
-              nft list table ip u7s-masquerade
+              nft list table ip tundra-masquerade
 
               section "nftables ruleset (nat table)"
               nft list table ip nat
@@ -1422,7 +1422,7 @@
         # The image the node's works-tests run their pods from (tests/works.sh): a shell, socat to serve and connect,
         # getent to resolve names, and nothing else. Loaded into the node's containerd by `just check`, so no test pulls.
         testImage = pkgs.dockerTools.buildLayeredImage {
-          name = "nix-usernetes-test";
+          name = "tundra-test";
           tag  = "latest";
           contents = [ bash pkgs.coreutils socat pkgs.getent ];
           extraCommands = ''
@@ -1433,7 +1433,7 @@
         };
 
         debugImage = pkgs.dockerTools.buildLayeredImage {
-          name = "nix-usernetes-debug";
+          name = "tundra-debug";
           tag  = "latest";
           contents = pkgs.lib.flatten [
             bash
@@ -1455,7 +1455,7 @@
           ];
           extraCommands = ''
             mkdir -p usr/local/bin etc root
-            cp ${debugScript}/usr/local/bin/u7s-debug usr/local/bin/u7s-debug
+            cp ${debugScript}/usr/local/bin/tundra-debug usr/local/bin/tundra-debug
             mkdir -p etc/ssl/certs
             ln -sf ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt etc/ssl/certs/ca-certificates.crt
             # Replace absolute symlinks with relative ones to work around containerd 2.2.x bug
@@ -1470,7 +1470,7 @@
             done
           '';
           config = {
-            Cmd = [ "/usr/local/bin/u7s-debug" ];
+            Cmd = [ "/usr/local/bin/tundra-debug" ];
             Entrypoint = [ "${pkgs.nushell}/bin/nu" ];
             Env = [
               "SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt"
@@ -1485,36 +1485,36 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ./pki ];
         };
-        u7sCheck = pkgs.rustPlatform.buildRustPackage {
-          pname = "u7s-check";
+        tundraCheck = pkgs.rustPlatform.buildRustPackage {
+          pname = "tundra-check";
           version = "0.1.0";
           src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "u7s-check" ];
-          cargoTestFlags = [ "-p" "u7s-check" ];
-          meta.mainProgram = "u7s-check";
+          cargoBuildFlags = [ "-p" "tundra-check" ];
+          cargoTestFlags = [ "-p" "tundra-check" ];
+          meta.mainProgram = "tundra-check";
         };
         # The cluster's PKI (pki/): its CAs, one per trust domain, each component's certificate (none in
         # system:masters), and the kubeconfigs that name them. Run in the control plane, where its CAs are.
-        u7sPki = pkgs.rustPlatform.buildRustPackage {
-          pname = "u7s-pki";
+        tundraPki = pkgs.rustPlatform.buildRustPackage {
+          pname = "tundra-pki";
           version = "0.1.0";
           src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "u7s-pki" ];
-          cargoTestFlags = [ "-p" "u7s-pki" ];
-          meta.mainProgram = "u7s-pki";
+          cargoBuildFlags = [ "-p" "tundra-pki" ];
+          cargoTestFlags = [ "-p" "tundra-pki" ];
+          meta.mainProgram = "tundra-pki";
         };
 
       in {
-        checks.u7s-check = u7sCheck;
-        checks.u7s-pki = u7sPki;
+        checks.tundra-check = tundraCheck;
+        checks.tundra-pki = tundraPki;
 
         packages = {
           kubernetes  = kubernetes;
           e2e-test    = e2eTest;
-          u7s-check   = u7sCheck;
-          u7s-pki     = u7sPki;
+          tundra-check   = tundraCheck;
+          tundra-pki     = tundraPki;
           node-image          = nodeImage;
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
@@ -1524,7 +1524,7 @@
         };
 
         devShells.default = pkgs.mkShell {
-          name = "nix-usernetes-dev";
+          name = "tundra-dev";
           packages = [
             go
             # the Rust tools (checks/)
@@ -1551,7 +1551,7 @@
             util-linux
           ];
           shellHook = ''
-            echo "nix-usernetes dev shell"
+            echo "tundra dev shell"
             echo ""
             echo "  nix build .#node-image -o result-node-image   — build the single node's image"
             echo "  just load-node-image                          — load image into podman"

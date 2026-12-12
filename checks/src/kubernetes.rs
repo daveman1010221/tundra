@@ -446,7 +446,7 @@ static CHECKS: &[Check] = &[
             title: "The Kubernetes kubelet must enable explicit authorization.",
             ccis: &["CCI-000213"],
         },
-        // The divergence decided for nix-usernetes: no webhook. The kubelet authenticates callers by client certificate
+        // The divergence decided for tundra: no webhook. The kubelet authenticates callers by client certificate
         // alone, from a CA that issues only the API server's certificate, so the API server is its only caller and
         // decides, by RBAC, who may reach a kubelet; the kubelet's own authorization stays AlwaysAllow. This check
         // verifies what the divergence rests on in the kubelet's configuration; that the CA issues nothing else is the
@@ -1290,16 +1290,16 @@ static CHECKS: &[Check] = &[
             if !cluster
                 .bound_policies
                 .iter()
-                .any(|p| p == "u7s-system-namespace-components")
+                .any(|p| p == "tundra-system-namespace-components")
             {
-                faults.push("u7s-system-namespace-components is not bound: nothing holds who puts workloads into kube-system".to_string());
+                faults.push("tundra-system-namespace-components is not bound: nothing holds who puts workloads into kube-system".to_string());
             }
             if faults.is_empty() {
                 (
                     Status::Met,
                     format!(
                         "kube-system holds {} pods, each a controller's, and only the cluster's own bootstrap and controllers \
-                         may put workloads there (u7s-system-namespace-components)",
+                         may put workloads there (tundra-system-namespace-components)",
                         system.len()
                     ),
                 )
@@ -1310,9 +1310,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-001",
-            rule: "U7S-001",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-001",
+            rule: "TUNDRA-001",
+            stig_id: "tundra policy",
             severity: Severity::CatI,
             title: "No certificate in a node's PKI is in system:masters, which no RBAC can limit or revoke.",
             ccis: &["CCI-002476", "CCI-000213"],
@@ -1350,9 +1350,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-002",
-            rule: "U7S-002",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-002",
+            rule: "TUNDRA-002",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "The API server verifies the certificate each kubelet serves with.",
             ccis: &["CCI-002448"],
@@ -1369,9 +1369,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-003",
-            rule: "U7S-003",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-003",
+            rule: "TUNDRA-003",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "A kubelet serves with a certificate from the kubelet-serving CA, not one it signed itself.",
             ccis: &["CCI-002448", "CCI-001184"],
@@ -1412,9 +1412,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-004",
-            rule: "U7S-004",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-004",
+            rule: "TUNDRA-004",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "Every component's certificate lives seven days at most: a short life is the revocation client certificates lack.",
             ccis: &["CCI-000185", "CCI-002450"],
@@ -1450,9 +1450,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-005",
-            rule: "U7S-005",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-005",
+            rule: "TUNDRA-005",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "No component's certificate is past half its life: renewal keeps up.",
             ccis: &["CCI-000185"],
@@ -1494,9 +1494,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-006",
-            rule: "U7S-006",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-006",
+            rule: "TUNDRA-006",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "Every CA past half its life has its successor in place: rotation keeps up.",
             ccis: &["CCI-000185"],
@@ -1542,9 +1542,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-007",
-            rule: "U7S-007",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-007",
+            rule: "TUNDRA-007",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "Every Go program the node runs is built with a CMVP-certified Go FIPS module, in FIPS mode by default.",
             ccis: &["CCI-002450", "CCI-000803"],
@@ -1601,9 +1601,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-008",
-            rule: "U7S-008",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-008",
+            rule: "TUNDRA-008",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "The API server encrypts Secrets at rest with AES-GCM or KMS, from an owner-only configuration.",
             ccis: &["CCI-001199", "CCI-002475"],
@@ -1664,9 +1664,9 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
-            vuln: "U7S-009",
-            rule: "U7S-009",
-            stig_id: "nix-usernetes policy",
+            vuln: "TUNDRA-009",
+            rule: "TUNDRA-009",
+            stig_id: "tundra policy",
             severity: Severity::CatII,
             title: "etcd listens on loopback only: its link to the API server never leaves the node, which is what lets it negotiate X25519MLKEM768 (a written divergence).",
             ccis: &["CCI-001184", "CCI-002418"],
@@ -1733,8 +1733,8 @@ mod tests {
             "volumeMounts": [{"name": "creds", "mountPath": "/run/creds"}]}]}},
         {"kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"}},
         {"kind": "Service", "metadata": {"namespace": "kube-system", "name": "kube-dns"}},
-        {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "u7s-system-namespace-components"},
-         "spec": {"policyName": "u7s-system-namespace-components"}}
+        {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "tundra-system-namespace-components"},
+         "spec": {"policyName": "tundra-system-namespace-components"}}
     ]}"#;
 
     /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
@@ -1811,7 +1811,7 @@ mod tests {
         check.run(snapshot).status
     }
 
-    /// nix-usernetes's single node as it is configured today (flake.nix's scripts and kubelet-config.yaml).
+    /// tundra's single node as it is configured today (flake.nix's scripts and kubelet-config.yaml).
     fn as_built() -> Snapshot {
         Snapshot {
             processes: vec![
@@ -1861,12 +1861,12 @@ mod tests {
                         "--request-timeout=60s",
                         "--kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt",
                         "--encryption-provider-config=/etc/kubernetes/pki/encryption.yaml",
-                        "--audit-policy-file=/etc/u7s/audit-policy.yaml",
+                        "--audit-policy-file=/etc/tundra/audit-policy.yaml",
                         "--audit-log-path=/var/log/kubernetes/audit/audit.log",
                         "--audit-log-maxage=30",
                         "--audit-log-maxbackup=10",
                         "--audit-log-maxsize=100",
-                        "--admission-control-config-file=/etc/u7s/admission.yaml",
+                        "--admission-control-config-file=/etc/tundra/admission.yaml",
                     ],
                 ),
                 process(
@@ -1893,7 +1893,7 @@ mod tests {
             pki: vec![
                 file("/etc/kubernetes/pki/ca.crt", 0o644, vec![cert("ca", &[], "ca")]),
                 file("/etc/kubernetes/pki/ca.key", 0o600, vec![]),
-                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert("kubernetes-admin", &["u7s:cluster-admins"], "ca")]),
+                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert("kubernetes-admin", &["tundra:cluster-admins"], "ca")]),
                 file("/etc/kubernetes/pki/kubelet-serving.crt", 0o644, vec![cert("node", &[], KUBELET_SERVING_CA)]),
             ],
             kubelet_serving: Some(cert("node", &[], KUBELET_SERVING_CA)),
@@ -1932,10 +1932,34 @@ mod tests {
     fn the_node_as_built_meets_none_of_the_open_door_rules() {
         let snapshot = as_built();
         for vuln in [
-            "V-242376", "V-242377", "V-242378", "V-242379", "V-242380", "V-242384", "V-242385",
-            "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242424",
-            "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003", "U7S-004",
-            "V-242402", "V-242403", "V-242461", "V-242462", "V-242463", "V-242464", "V-242465",
+            "V-242376",
+            "V-242377",
+            "V-242378",
+            "V-242379",
+            "V-242380",
+            "V-242384",
+            "V-242385",
+            "V-242390",
+            "V-242391",
+            "V-242392",
+            "V-242397",
+            "V-242409",
+            "V-242420",
+            "V-242424",
+            "V-242425",
+            "V-242438",
+            "V-245541",
+            "TUNDRA-001",
+            "TUNDRA-002",
+            "TUNDRA-003",
+            "TUNDRA-004",
+            "V-242402",
+            "V-242403",
+            "V-242461",
+            "V-242462",
+            "V-242463",
+            "V-242464",
+            "V-242465",
             "V-254800",
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
@@ -2020,10 +2044,14 @@ mod tests {
     fn a_self_signed_or_foreign_serving_certificate_is_not_met() {
         let mut snapshot = hardened();
         snapshot.kubelet_serving = Some(cert("node", &[], "node"));
-        assert_eq!(status(&snapshot, "U7S-003"), Status::NotMet, "self-signed");
+        assert_eq!(
+            status(&snapshot, "TUNDRA-003"),
+            Status::NotMet,
+            "self-signed"
+        );
         snapshot.kubelet_serving = Some(cert("node", &[], "ca"));
         assert_eq!(
-            status(&snapshot, "U7S-003"),
+            status(&snapshot, "TUNDRA-003"),
             Status::NotMet,
             "issued by the cluster CA"
         );
@@ -2056,7 +2084,7 @@ mod tests {
         snapshot.now = 4 * 86_400;
         let finding = checks()
             .iter()
-            .find(|c| c.rule.vuln == "U7S-005")
+            .find(|c| c.rule.vuln == "TUNDRA-005")
             .unwrap()
             .run(&snapshot);
         assert_eq!(finding.status, Status::NotMet);
@@ -2068,7 +2096,7 @@ mod tests {
         snapshot.now = 8 * 86_400;
         let finding = checks()
             .iter()
-            .find(|c| c.rule.vuln == "U7S-005")
+            .find(|c| c.rule.vuln == "TUNDRA-005")
             .unwrap()
             .run(&snapshot);
         assert!(finding.evidence.contains("lapsed"), "{}", finding.evidence);
@@ -2077,7 +2105,10 @@ mod tests {
     #[test]
     fn a_ca_past_half_its_life_is_met_only_with_its_successor_beside_it() {
         let mut snapshot = hardened();
-        let check = checks().iter().find(|c| c.rule.vuln == "U7S-006").unwrap();
+        let check = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "TUNDRA-006")
+            .unwrap();
         assert_eq!(check.run(&snapshot).status, Status::Met);
         snapshot.now = 2000 * 86_400;
         let finding = check.run(&snapshot);
@@ -2093,7 +2124,10 @@ mod tests {
     #[test]
     fn a_go_program_built_without_the_certified_module_or_fips_mode_is_named() {
         let mut snapshot = hardened();
-        let check = checks().iter().find(|c| c.rule.vuln == "U7S-007").unwrap();
+        let check = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "TUNDRA-007")
+            .unwrap();
         assert_eq!(check.run(&snapshot).status, Status::Met);
         snapshot.processes[0].go_build = Some(crate::gobuild::GoBuild {
             go_version: "go1.26.10".into(),
@@ -2126,7 +2160,10 @@ mod tests {
     #[test]
     fn secrets_written_unencrypted_by_secretbox_or_from_a_readable_file_are_named() {
         let mut snapshot = hardened();
-        let check = checks().iter().find(|c| c.rule.vuln == "U7S-008").unwrap();
+        let check = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "TUNDRA-008")
+            .unwrap();
         assert_eq!(check.run(&snapshot).status, Status::Met);
         snapshot.encryption = Some(crate::snapshot::Encryption {
             mode: 0o644,
@@ -2148,7 +2185,10 @@ mod tests {
     #[test]
     fn etcd_listening_beyond_the_node_is_named() {
         let mut snapshot = hardened();
-        let check = checks().iter().find(|c| c.rule.vuln == "U7S-009").unwrap();
+        let check = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "TUNDRA-009")
+            .unwrap();
         assert_eq!(check.run(&snapshot).status, Status::Met);
         let etcd = snapshot
             .processes

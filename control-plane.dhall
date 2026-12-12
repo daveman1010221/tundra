@@ -15,7 +15,7 @@ let p = Node.packages
 let s = Node.services
 
 in      Node.base
-          "nix-usernetes-control-plane"
+          "tundra-control-plane"
           (p.common # p.controlPlane)
           Node.boot.controlPlane
     //  { services =

@@ -16,7 +16,7 @@ use crate::snapshot::{
     AuditPolicy, AuditRule, Encryption, PkiFile, PodSecurityDefaults, Process, Snapshot,
 };
 
-/// Where nix-usernetes keeps the cluster's CA certificate, in every node.
+/// Where tundra keeps the cluster's CA certificate, in every node.
 pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
 
 /// The node's PKI directory: its CAs, certificates and keys.

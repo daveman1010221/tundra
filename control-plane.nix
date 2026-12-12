@@ -13,7 +13,7 @@
   ];
   mode = u:
     u.System;
-  name = "nix-usernetes-control-plane";
+  name = "tundra-control-plane";
   nix = {
     buildUserCount = u:
       u.Dynamic;
@@ -27,7 +27,7 @@
       u.Micro)
     (u:
       u.Custom {
-        name = "nix-usernetes-control-plane";
+        name = "tundra-control-plane";
         packages = [
           { attrPath = "bash"; flakeInput = null; }
           { attrPath = "curl"; flakeInput = null; }
@@ -48,7 +48,7 @@
   services = [
     {
       after = [];
-      command = "/bin/u7s-etcd";
+      command = "/bin/tundra-etcd";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -78,7 +78,7 @@
     }
     {
       after = [ "etcd" ];
-      command = "/bin/u7s-kube-apiserver";
+      command = "/bin/tundra-kube-apiserver";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -108,7 +108,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-controller-manager";
+      command = "/bin/tundra-kube-controller-manager";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -138,7 +138,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-scheduler";
+      command = "/bin/tundra-kube-scheduler";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -168,7 +168,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-cluster-bootstrap";
+      command = "/bin/tundra-cluster-bootstrap";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -198,7 +198,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-pki-renew";
+      command = "/bin/tundra-pki-renew";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -233,7 +233,7 @@
     boot = [
       (u:
         u.Script {
-          command = "/bin/u7s-prepare";
+          command = "/bin/tundra-prepare";
           name = "prepare";
           required = true;
         })

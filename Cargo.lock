@@ -868,7 +868,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "u7s-check"
+name = "tundra-check"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -882,7 +882,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "u7s-pki"
+name = "tundra-pki"
 version = "0.1.0"
 dependencies = [
  "anyhow",

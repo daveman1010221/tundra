@@ -1,4 +1,4 @@
-//! `u7s-check`: a running nix-usernetes node, checked against DISA's Kubernetes STIG.
+//! `tundra-check`: a running tundra node, checked against DISA's Kubernetes STIG.
 //!
 //! Give it the host PID of any process in the node (`podman inspect -f '{{.State.Pid}}' u7s`); it reads the node's
 //! state through `/proc` as the host user, runs nothing in the node, and changes nothing.
@@ -24,28 +24,28 @@ struct Args {
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
     /// The cluster's state, for the cluster's checks: a `kubectl get … -o json` List of pods, workloads, Services and
-    /// admission policy bindings, read with a read-only identity (u7s-pki's u7s:check). Without it they are not
-    /// applicable: u7s-check holds no credential and reads no API.
+    /// admission policy bindings, read with a read-only identity (tundra-pki's tundra:check). Without it they are not
+    /// applicable: tundra-check holds no credential and reads no API.
     #[arg(long)]
     cluster: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
-    let mut snapshot = u7s_check::host::snapshot(args.pid)?;
+    let mut snapshot = tundra_check::host::snapshot(args.pid)?;
     if let Some(path) = &args.cluster {
         let json = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
-        snapshot.cluster = Some(u7s_check::cluster::parse(&json)?);
+        snapshot.cluster = Some(tundra_check::cluster::parse(&json)?);
     }
-    let findings = u7s_check::kubernetes::run_all(&snapshot);
+    let findings = tundra_check::kubernetes::run_all(&snapshot);
     match args.format {
-        Format::Text => print!("{}", u7s_check::report::text(&findings)),
-        Format::Json => println!("{}", u7s_check::report::json(&findings)?),
+        Format::Text => print!("{}", tundra_check::report::text(&findings)),
+        Format::Json => println!("{}", tundra_check::report::json(&findings)?),
     }
     let unmet = findings
         .iter()
-        .any(|f| f.status == u7s_check::Status::NotMet);
+        .any(|f| f.status == tundra_check::Status::NotMet);
     Ok(if unmet {
         ExitCode::from(1)
     } else {

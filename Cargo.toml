@@ -1,4 +1,4 @@
-# The Rust tools of nix-usernetes: what checks a node against its STIGs (checks/), and later what keeps its PKI.
+# The Rust tools of tundra: what checks a node against its STIGs (checks/), and later what keeps its PKI.
 [workspace]
 resolver = "3"
 members = ["checks", "pki"]
@@ -6,7 +6,7 @@ members = ["checks", "pki"]
 [workspace.package]
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/daveman1010221/nix-usernetes"
+repository = "https://github.com/daveman1010221/tundra"
 
 [profile.release]
 lto = true

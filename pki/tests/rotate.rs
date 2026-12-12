@@ -7,7 +7,7 @@ use std::fs;
 use ::time::{Duration, OffsetDateTime};
 use proptest::prelude::*;
 use rcgen::KeyPair;
-use u7s_pki::{CAS, CLUSTER, Ca, LEAF_DAYS, Pki, Step, control_plane, node};
+use tundra_pki::{CAS, CLUSTER, Ca, LEAF_DAYS, Pki, Step, control_plane, node};
 use x509_parser::pem::Pem;
 
 /// A control plane's PKI with a worker's certificates beside it, made at `now`.

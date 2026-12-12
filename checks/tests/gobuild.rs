@@ -3,7 +3,7 @@
 use std::io::Write;
 
 use proptest::prelude::*;
-use u7s_check::gobuild::{
+use tundra_check::gobuild::{
     GoBuild, HEADER, INLINE, MAGIC, MODINFO_END, MODINFO_START, parse_section, read,
 };
 

@@ -1,4 +1,4 @@
-# nix-usernetes Justfile
+# tundra Justfile
 # Single-node rootless Kubernetes for a developer workstation.
 # Start it when you need it. Stop it when you don't.
 #
@@ -17,7 +17,7 @@
 
 # ── configuration ─────────────────────────────────────────────────────────────
 
-IMAGE        := "localhost/nix-usernetes-node:1.37.1"
+IMAGE        := "localhost/tundra-node:1.37.1"
 CONTAINER    := "u7s"
 NODE_NAME    := "u7s-node"
 POD_SUBNET   := "10.244.0.0/16"
@@ -117,22 +117,22 @@ init: _gen-pki _untaint _prepull-images
 
 # The administrator's kubeconfig, self-contained, for the host (the node's own names its files by path).
 kubeconfig: _check-running
-    podman exec {{CONTAINER}} u7s-pki kubeconfig --server https://127.0.0.1:{{PORT_APISERVER}} > kubeconfig
+    podman exec {{CONTAINER}} tundra-pki kubeconfig --server https://127.0.0.1:{{PORT_APISERVER}} > kubeconfig
     chmod 600 kubeconfig
     @echo "export KUBECONFIG=$(pwd)/kubeconfig"
 
 # ── checks ────────────────────────────────────────────────────────────────────
 
-# Check a throwaway single node, built from this checkout, against DISA's Kubernetes STIG (checks/, u7s-check). The node
-# image is loaded under its own tag (never the node image's), started as `u7s-check` with no published port and no named
+# Check a throwaway single node, built from this checkout, against DISA's Kubernetes STIG (checks/, tundra-check). The node
+# image is loaded under its own tag (never the node image's), started as `tundra-check` with no published port and no named
 # volume, initialised, checked natively through /proc, and removed (`just check keep` leaves it running). The findings
 # go to check-results/<time>.txt and .json; the recipe fails if any rule is not met.
 check keep="":
     #!/usr/bin/env bash
     set -euo pipefail
-    name=u7s-check node=u7s-check-node tag=localhost/nix-usernetes-node:check
+    name=u7s-check node=u7s-check-node tag=localhost/tundra-node:check
     nix build .#node-image -o result-node-image-check
-    nix build .#u7s-check -o result-u7s-check
+    nix build .#tundra-check -o result-tundra-check
     nix build .#test-image -o result-test-image
     # podman's own storage, named: skopeo alone reads the system's storage.conf, which is root's.
     store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
@@ -166,8 +166,8 @@ check keep="":
     pid=$(podman inspect -f '{{{{.State.Pid}}' $name)
     echo "Waiting for the node's components to run..."
     for i in $(seq 1 90); do
-        # u7s-check fails while any rule is not met, which is expected here: only its findings are read.
-        if { result-u7s-check/bin/u7s-check --pid "$pid" --format json || true; } \
+        # tundra-check fails while any rule is not met, which is expected here: only its findings are read.
+        if { result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
             | jq -e 'all(.[]; .evidence | test("this node runs no") | not)' >/dev/null 2>&1; then
             break
         fi
@@ -179,8 +179,8 @@ check keep="":
     status=0
     just _cluster-state $name "check-results/$stamp-cluster.json"
     cluster=(--cluster "check-results/$stamp-cluster.json")
-    result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp.json" || status=$?
-    result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp.txt" || true
+    result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp.json" || status=$?
+    result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp.txt" || true
     echo "Findings: check-results/$stamp.txt and .json"
     # The node must still work, not only be configured (tests/works.sh): its pods run, from the test image loaded here.
     echo "Checking that the node works..."
@@ -193,13 +193,13 @@ check keep="":
     tests/works.sh $name || status=1
     # Renewal must leave the node working: every certificate renewed, its services restarted, and the tests again.
     echo "Renewing every certificate, then checking that the node works again..."
-    podman exec $name u7s-pki renew --force --restart | tail -1 | sed 's/^/  /'
+    podman exec $name tundra-pki renew --force --restart | tail -1 | sed 's/^/  /'
     just _settle $name $name
     tests/works.sh $name || status=1
     # And a rotation of every CA (trust, sign, drop, each step at once), and the tests again.
     echo "Rotating every CA and the encryption key, then checking that the node works again..."
     for step in trust sign drop; do
-        podman exec $name u7s-pki renew --rotate-now --restart | grep '^rotated ca:' | sed 's/^/  /'
+        podman exec $name tundra-pki renew --rotate-now --restart | grep '^rotated ca:' | sed 's/^/  /'
         just _settle $name $name
     done
     tests/works.sh $name || status=1
@@ -216,11 +216,11 @@ check-cluster keep="":
     # of the name before anything runs.
     name=$(dhall-to-json --file $topology | jq -r .name)
     [ "$name" = u7t ] || { echo "tests/cluster.dhall names '$name', not u7t: refusing"; exit 1; }
-    cp_image=localhost/nix-usernetes-control-plane:check worker_image=localhost/nix-usernetes-worker:check
+    cp_image=localhost/tundra-control-plane:check worker_image=localhost/tundra-worker:check
     c() { TOPOLOGY=$topology CP_IMAGE=$cp_image WORKER_IMAGE=$worker_image ./cluster.sh "$@"; }
     nix build .#control-plane-image -o result-control-plane-image-check
     nix build .#worker-image -o result-worker-image-check
-    nix build .#u7s-check -o result-u7s-check
+    nix build .#tundra-check -o result-tundra-check
     nix build .#test-image -o result-test-image
     store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
     skopeo copy --quiet docker-archive:result-control-plane-image-check "containers-storage:[$store]$cp_image"
@@ -228,7 +228,7 @@ check-cluster keep="":
     c reset >/dev/null 2>&1 || true
     if [ -z "{{keep}}" ]; then trap "TOPOLOGY=$topology ./cluster.sh reset >/dev/null 2>&1" EXIT; fi
     c up >/dev/null
-    timer=nix-usernetes-renew-$name
+    timer=tundra-renew-$name
     systemctl --user is-active --quiet $timer.timer || { echo "cluster-up scheduled no renewal ($timer.timer)"; exit 1; }
     c init >/dev/null
     mkdir -p check-results
@@ -239,7 +239,7 @@ check-cluster keep="":
         pid=$(podman inspect -f '{{{{.State.Pid}}' $name-$n)
         rule=V-242391; [ $n = cp ] && rule=V-242390
         for i in $(seq 1 90); do
-            if { result-u7s-check/bin/u7s-check --pid "$pid" --format json || true; } \
+            if { result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
                 | jq -e --arg r $rule '.[] | select(.vuln == $r) | .evidence | test("this node runs no") | not' >/dev/null 2>&1; then
                 break
             fi
@@ -247,14 +247,14 @@ check-cluster keep="":
             sleep 2
         done
         echo "== $name-$n"
-        # The cluster's checks once, with the control plane's: what its API answers, read as u7s:check.
+        # The cluster's checks once, with the control plane's: what its API answers, read as tundra:check.
         cluster=()
         if [ $n = cp ]; then
             just _cluster-state $name-cp "check-results/$stamp-cluster.json"
             cluster=(--cluster "check-results/$stamp-cluster.json")
         fi
-        result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp-$n.json" || status=1
-        result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp-$n.txt" | tail -1 || true
+        result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp-$n.json" || status=1
+        result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp-$n.txt" | tail -1 || true
     done
     echo "Findings: check-results/$stamp-{cp,w1,w2}.txt and .json"
     echo "Checking that the cluster works..."
@@ -336,16 +336,16 @@ _settle control +nodes:
     done
     echo "  {{control}} did not settle in three minutes; still waiting for: $(IFS=';'; echo "${waiting[*]}")"; exit 1
 
-# The cluster's state for u7s-check's cluster checks (--cluster), read on <container> as u7s:check, the read-only
-# identity u7s-pki issues (pods, workloads, Services and admission policy bindings, never a Secret), once the bootstrap
+# The cluster's state for tundra-check's cluster checks (--cluster), read on <container> as tundra:check, the read-only
+# identity tundra-pki issues (pods, workloads, Services and admission policy bindings, never a Secret), once the bootstrap
 # has bound its policies and CoreDNS runs. Two minutes at most.
 _cluster-state container out:
     #!/usr/bin/env bash
     set -euo pipefail
-    k() { podman exec {{container}} kubectl --kubeconfig /etc/kubernetes/u7s-check.conf "$@"; }
+    k() { podman exec {{container}} kubectl --kubeconfig /etc/kubernetes/tundra-check.conf "$@"; }
     # Judged once the cluster runs what it is made to: its policies bound and its own workload, CoreDNS, running.
     for i in $(seq 1 60); do
-        k get validatingadmissionpolicybinding u7s-system-namespace-components >/dev/null 2>&1 \
+        k get validatingadmissionpolicybinding tundra-system-namespace-components >/dev/null 2>&1 \
             && [ -n "$(k -n kube-system get pods -l k8s-app=kube-dns --field-selector=status.phase=Running -o name 2>/dev/null)" ] \
             && break
         [ "$i" = 60 ] && { echo "  {{container}}: the cluster's policies were not bound, or CoreDNS not running, within two minutes"; exit 1; }
@@ -361,15 +361,15 @@ _check-running container=CONTAINER:
         | grep -q true \
         || (echo "Container '{{container}}' is not running. Run 'just up' first." && exit 1)
 
-# The cluster's PKI and its components' kubeconfigs, made in the node by u7s-pki: the CAs, one per trust domain; each
-# component's certificate, none in system:masters (the administrator is in u7s:cluster-admins, which cluster-bootstrap
+# The cluster's PKI and its components' kubeconfigs, made in the node by tundra-pki: the CAs, one per trust domain; each
+# component's certificate, none in system:masters (the administrator is in tundra:cluster-admins, which cluster-bootstrap
 # binds to cluster-admin); and kubeconfigs that name them by path. For u7s (role single: the control plane and a
 # kubelet) or a cluster's control plane (cluster.sh, role control-plane). What exists is kept.
 _gen-pki container=CONTAINER node=NODE_NAME role="single": (_check-running container)
     #!/usr/bin/env bash
     set -euo pipefail
-    ip=$(podman exec {{container}} u7s-node-ip)
-    podman exec {{container}} u7s-pki init --role {{role}} --node {{node}} --ip "$ip"
+    ip=$(podman exec {{container}} tundra-node-ip)
+    podman exec {{container}} tundra-pki init --role {{role}} --node {{node}} --ip "$ip"
 
 # Wait for apiserver and remove the control-plane taint so pods schedule on this node.
 _untaint: _check-running
@@ -430,23 +430,23 @@ debug-image: _check-running
 debug-deploy: _check-running
     #!/usr/bin/env bash
     set -euo pipefail
-    if KUBECONFIG={{_u7s_kubeconf}} kubectl get pod u7s-debug &>/dev/null; then
+    if KUBECONFIG={{_u7s_kubeconf}} kubectl get pod tundra-debug &>/dev/null; then
         echo "Debug pod already exists, skipping."
         exit 0
     fi
-    KUBECONFIG={{_u7s_kubeconf}} kubectl run u7s-debug \
-        --image=docker.io/library/nix-usernetes-debug:latest \
+    KUBECONFIG={{_u7s_kubeconf}} kubectl run tundra-debug \
+        --image=docker.io/library/tundra-debug:latest \
         --image-pull-policy=Never \
         --restart=Never \
         --command -- sleep infinity
 
 # Run debug script in node context.
 debug-run: _check-running
-    KUBECONFIG={{_u7s_kubeconf}} kubectl exec u7s-debug -- /usr/local/bin/u7s-debug
+    KUBECONFIG={{_u7s_kubeconf}} kubectl exec tundra-debug -- /usr/local/bin/tundra-debug
 
 # Drop into a debug shell.
 debug-shell: _check-running
-    KUBECONFIG={{_u7s_kubeconf}} kubectl exec -it u7s-debug -- nu
+    KUBECONFIG={{_u7s_kubeconf}} kubectl exec -it tundra-debug -- nu
 
 # Run debug script in a specific pod's netns.
 # Usage: just debug-pod polar/cassini-xxxxx
@@ -457,7 +457,7 @@ debug-pod pod: _check-running
     NAME=$(echo "{{pod}}" | cut -d/ -f2)
     NETNS=$(podman exec {{CONTAINER}} sh -c "crictl --runtime-endpoint unix:///run/containerd/containerd.sock pods --namespace $NS --name $NAME -q 2>/dev/null | xargs -I{} crictl --runtime-endpoint unix:///run/containerd/containerd.sock inspectp {} 2>/dev/null | jq -r '.info.runtimeSpec.linux.namespaces[] | select(.type==\"network\") | .path'")
     echo "Pod netns: $NETNS"
-    KUBECONFIG={{_u7s_kubeconf}} kubectl exec u7s-debug -- nsenter --net=$NETNS /usr/local/bin/u7s-debug
+    KUBECONFIG={{_u7s_kubeconf}} kubectl exec tundra-debug -- nsenter --net=$NETNS /usr/local/bin/tundra-debug
 
 # Load the node image into podman after a `nix build`.
 # Run this after every `nix build .#node-image -o result-node-image`.
@@ -502,7 +502,7 @@ cluster-init:
 
 # The workers' certificates renewed (each at half its life) and carried to them, their services restarted; the control
 # plane renews its own by itself. Run by `cluster-up`, and hourly while the cluster is up by the user timer that
-# `cluster-up` starts and `cluster-down` stops (nix-usernetes-renew-<cluster>; `force`: every certificate now, the
+# `cluster-up` starts and `cluster-down` stops (tundra-renew-<cluster>; `force`: every certificate now, the
 # control plane's too).
 cluster-renew force="":
     ./cluster.sh renew {{ if force == "" { "" } else { "--force" } }}

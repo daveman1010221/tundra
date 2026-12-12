@@ -13,7 +13,7 @@
   ];
   mode = u:
     u.System;
-  name = "nix-usernetes-node";
+  name = "tundra-node";
   nix = {
     buildUserCount = u:
       u.Dynamic;
@@ -27,7 +27,7 @@
       u.Micro)
     (u:
       u.Custom {
-        name = "nix-usernetes-node";
+        name = "tundra-node";
         packages = [
           { attrPath = "bash"; flakeInput = null; }
           { attrPath = "curl"; flakeInput = null; }
@@ -57,7 +57,7 @@
   services = [
     {
       after = [];
-      command = "/bin/u7s-containerd";
+      command = "/bin/tundra-containerd";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -87,7 +87,7 @@
     }
     {
       after = [ "containerd" ];
-      command = "/bin/u7s-image-preload";
+      command = "/bin/tundra-image-preload";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -117,7 +117,7 @@
     }
     {
       after = [];
-      command = "/bin/u7s-etcd";
+      command = "/bin/tundra-etcd";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -147,7 +147,7 @@
     }
     {
       after = [ "etcd" ];
-      command = "/bin/u7s-kube-apiserver";
+      command = "/bin/tundra-kube-apiserver";
       enabled = true;
       environment = [];
       killDelay = "10s";
@@ -177,7 +177,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-controller-manager";
+      command = "/bin/tundra-kube-controller-manager";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -207,7 +207,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-scheduler";
+      command = "/bin/tundra-kube-scheduler";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -237,7 +237,7 @@
     }
     {
       after = [ "containerd" "image-preload" ];
-      command = "/bin/u7s-kubelet";
+      command = "/bin/tundra-kubelet";
       enabled = true;
       environment = [];
       killDelay = "20s";
@@ -267,7 +267,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-proxy";
+      command = "/bin/tundra-kube-proxy";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -297,7 +297,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-kube-nftpolicy";
+      command = "/bin/tundra-kube-nftpolicy";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -327,7 +327,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-cluster-bootstrap";
+      command = "/bin/tundra-cluster-bootstrap";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -357,7 +357,7 @@
     }
     {
       after = [ "kube-apiserver" ];
-      command = "/bin/u7s-pki-renew";
+      command = "/bin/tundra-pki-renew";
       enabled = true;
       environment = [];
       killDelay = null;
@@ -393,17 +393,17 @@
       (u:
         u.DelegateCgroups)
       (u:
-        u.Sysctls "/etc/sysctl.d/99-u7s.conf")
+        u.Sysctls "/etc/sysctl.d/99-tundra.conf")
       (u:
-        u.NftRuleset "/etc/u7s/masquerade.nft")
+        u.NftRuleset "/etc/tundra/masquerade.nft")
       (u:
         u.Script {
-          command = "/bin/u7s-prepare";
+          command = "/bin/tundra-prepare";
           name = "prepare";
           required = true;
         })
       (u:
-        u.NftRuleset "/etc/u7s/host-dns.nft")
+        u.NftRuleset "/etc/tundra/host-dns.nft")
     ];
     launch = u:
       u.System;

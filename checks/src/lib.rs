@@ -1,4 +1,4 @@
-//! Checks a nix-usernetes node against DISA's Kubernetes STIG.
+//! Checks a tundra node against DISA's Kubernetes STIG.
 //!
 //! Every check reads the node's state natively, never by running a command: a component's flags from its process's
 //! command line, the kubelet's configuration from the file its `--config` names (through `/proc/<pid>/root`), and later

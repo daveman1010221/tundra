@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Whether a nix-usernetes node works, not only how it is configured: each test does something a working node must do,
+# Whether a tundra node works, not only how it is configured: each test does something a working node must do,
 # through the API server, as a user of the cluster would. Run by `just check` against its throwaway node, after the
 # test image (`nix build .#test-image`) is loaded into the node's containerd.
 #
@@ -9,14 +9,14 @@
 # a worker: its kubelet is probed, and it is the node restarted. SERVER_HOST and CLIENT_HOST (node names) put the server
 # and the client pod on given nodes, so that on a cluster their traffic crosses from one node to another.
 #
-# Prints PASS or FAIL for each test and exits non-zero if any failed. It leaves the namespace u7s-test behind only if a
+# Prints PASS or FAIL for each test and exits non-zero if any failed. It leaves the namespace tundra-test behind only if a
 # test failed, for a look.
 set -uo pipefail
 
 control=$1
 node=${2:-$1}
-ns=u7s-test
-image=docker.io/library/nix-usernetes-test:latest
+ns=tundra-test
+image=docker.io/library/tundra-test:latest
 failed=0
 
 k() { podman exec "$control" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
@@ -250,10 +250,10 @@ test_key_exchange() {
 }
 
 # Pod Security, as the cluster enforces it: restricted by default; in a namespace lowered to privileged, baseline plus
-# the extras named for a ServiceAccount (the u7s-named-extras policy, its extras in kube-system's
-# u7s-pod-security-extras), and nothing else. Every pod is a server-side dry run: judged by admission, never created.
+# the extras named for a ServiceAccount (the tundra-named-extras policy, its extras in kube-system's
+# tundra-pod-security-extras), and nothing else. Every pod is a server-side dry run: judged by admission, never created.
 test_pod_security() {
-    local x=u7s-test-extras problems=""
+    local x=tundra-test-extras problems=""
     admits() { # admits <namespace> <serviceaccount> <container securityContext> [hostPath]
         local vol="" mount=""
         [ -n "${4:-}" ] && vol="  volumes: [ { name: h, hostPath: { path: $4 } } ]" && mount="      volumeMounts: [ { name: h, mountPath: /h } ]"
@@ -280,7 +280,7 @@ EOF
     k label namespace "$x" --overwrite pod-security.kubernetes.io/enforce=privileged \
         pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted >/dev/null
     k -n "$x" create serviceaccount locker >/dev/null 2>&1
-    k -n kube-system patch configmap u7s-pod-security-extras --type merge \
+    k -n kube-system patch configmap tundra-pod-security-extras --type merge \
         -p "{\"data\":{\"$x.locker.capabilities\":\"IPC_LOCK\"}}" >/dev/null
     admits "$x" locker "$lock" || problems+="IPC_LOCK refused for $x's locker, which names it; "
     admits "$x" default "$lock" && problems+="IPC_LOCK admitted for $x's default, which does not name it; "
@@ -288,7 +288,7 @@ EOF
     admits "$x" locker '{ privileged: true }' && problems+="a privileged pod admitted in $x; "
     admits "$x" locker '{}' /etc && problems+="a host path admitted in $x; "
     admits "$x" locker '{}' || problems+="a plain pod refused in $x; "
-    k -n kube-system patch configmap u7s-pod-security-extras --type json \
+    k -n kube-system patch configmap tundra-pod-security-extras --type json \
         -p "[{\"op\":\"remove\",\"path\":\"/data/$x.locker.capabilities\"}]" >/dev/null 2>&1
     k delete namespace "$x" --wait=false >/dev/null 2>&1
     if [ -z "$problems" ]; then
@@ -299,9 +299,9 @@ EOF
 }
 
 # The cluster's other admission policies, each refusal named by the policy that made it (server-side dry runs): no
-# Secret through a container's environment (u7s-no-secrets-in-env, V-242415); nothing of the user's in default,
-# kube-public or kube-node-lease (u7s-system-namespaces-empty, V-242383); only the cluster's own bootstrap and
-# controllers put workloads into kube-system (u7s-system-namespace-components, V-242417); and no privileged host port
+# Secret through a container's environment (tundra-no-secrets-in-env, V-242415); nothing of the user's in default,
+# kube-public or kube-node-lease (tundra-system-namespaces-empty, V-242383); only the cluster's own bootstrap and
+# controllers put workloads into kube-system (tundra-system-namespace-components, V-242417); and no privileged host port
 # (V-242414, refused by Pod Security).
 test_admission_policies() {
     local problems="" said
@@ -315,17 +315,17 @@ test_admission_policies() {
         printf 'apiVersion: v1\nkind: Pod\nmetadata: { name: probe, namespace: %s }\nspec:\n  securityContext: %s\n  containers:\n    - { name: c, image: %s, imagePullPolicy: Never, command: [sleep, infinity], securityContext: %s%s }\n' \
             "$1" "$podsc" "$image" "$sc" "${2:+, $2}"
     }
-    refused_by u7s-no-secrets-in-env "$ns" "$(pod "$ns" 'env: [ { name: T, valueFrom: { secretKeyRef: { name: t-secret, key: token } } } ]')" \
-        || problems+="a Secret through env not refused by u7s-no-secrets-in-env ($said); "
-    refused_by u7s-no-secrets-in-env "$ns" "$(pod "$ns" 'envFrom: [ { secretRef: { name: t-secret } } ]')" \
+    refused_by tundra-no-secrets-in-env "$ns" "$(pod "$ns" 'env: [ { name: T, valueFrom: { secretKeyRef: { name: t-secret, key: token } } } ]')" \
+        || problems+="a Secret through env not refused by tundra-no-secrets-in-env ($said); "
+    refused_by tundra-no-secrets-in-env "$ns" "$(pod "$ns" 'envFrom: [ { secretRef: { name: t-secret } } ]')" \
         || problems+="a Secret through envFrom not refused ($said); "
-    refused_by u7s-system-namespaces-empty default "$(pod default)" \
-        || problems+="a pod in default not refused by u7s-system-namespaces-empty ($said); "
-    refused_by u7s-system-namespaces-empty kube-public \
+    refused_by tundra-system-namespaces-empty default "$(pod default)" \
+        || problems+="a pod in default not refused by tundra-system-namespaces-empty ($said); "
+    refused_by tundra-system-namespaces-empty kube-public \
         "$(printf 'apiVersion: v1\nkind: Service\nmetadata: { name: probe, namespace: kube-public }\nspec: { ports: [ { port: 80 } ] }\n')" \
         || problems+="a Service in kube-public not refused ($said); "
-    refused_by u7s-system-namespace-components kube-system "$(pod kube-system)" \
-        || problems+="the administrator's pod in kube-system not refused by u7s-system-namespace-components ($said); "
+    refused_by tundra-system-namespace-components kube-system "$(pod kube-system)" \
+        || problems+="the administrator's pod in kube-system not refused by tundra-system-namespace-components ($said); "
     refused_by "hostPort" "$ns" "$(pod "$ns" 'ports: [ { containerPort: 80, hostPort: 80 } ]')" \
         || problems+="a host port below 1024 not refused ($said); "
     # Every policy type-checks: a warning is an expression the API server could not check, though it may still run.

@@ -8,7 +8,7 @@
 --
 -- What lives where:
 --   here       — what a node runs: its packages, what it does once at each start, its services and their order
---   flake.nix  — what those are made of: Kubernetes built from source, each service's script (/bin/u7s-*), and the
+--   flake.nix  — what those are made of: Kubernetes built from source, each service's script (/bin/tundra-*), and the
 --                files the image carries (containerd's, the kubelet's and CNI's configuration, CoreDNS)
 
 let Lib =
@@ -74,15 +74,15 @@ let boot =
         -- `inet` family.
         pods =
         [ Lib.BootStep.DelegateCgroups
-        , Lib.BootStep.Sysctls "/etc/sysctl.d/99-u7s.conf"
-        , Lib.BootStep.NftRuleset "/etc/u7s/masquerade.nft"
+        , Lib.BootStep.Sysctls "/etc/sysctl.d/99-tundra.conf"
+        , Lib.BootStep.NftRuleset "/etc/tundra/masquerade.nft"
         , Lib.BootStep.Script
-            { name = "prepare", command = "/bin/u7s-prepare", required = True }
+            { name = "prepare", command = "/bin/tundra-prepare", required = True }
         ]
       , -- The control plane alone: its name, which its kubeconfigs use, resolves to itself.
         controlPlane =
         [ Lib.BootStep.Script
-            { name = "prepare", command = "/bin/u7s-prepare", required = True }
+            { name = "prepare", command = "/bin/tundra-prepare", required = True }
         ]
       }
 
@@ -110,23 +110,23 @@ let base =
 -- (its certificates, its kubeconfig, the preloaded images), its script waits for. Ordering only, as systemd's Wants=
 -- was: a service that fails is restarted on its own until what it needs answers.
 let services =
-      { containerd = service // quiet // { name = "containerd", summary = "containerd container runtime", command = "/bin/u7s-containerd", killDelay = Some "10s" }
-      , imagePreload = service // quiet // oneShot // { name = "image-preload", summary = "import the bundled images into containerd", command = "/bin/u7s-image-preload", after = [ "containerd" ] }
-      , etcd = service // quiet // { name = "etcd", summary = "etcd key-value store", command = "/bin/u7s-etcd", killDelay = Some "10s" }
-      , kubeApiserver = service // quiet // { name = "kube-apiserver", summary = "Kubernetes API server", command = "/bin/u7s-kube-apiserver", after = [ "etcd" ], killDelay = Some "10s" }
-      , kubeControllerManager = service // quiet // { name = "kube-controller-manager", summary = "Kubernetes controller manager", command = "/bin/u7s-kube-controller-manager", after = [ "kube-apiserver" ] }
-      , kubeScheduler = service // quiet // { name = "kube-scheduler", summary = "Kubernetes scheduler", command = "/bin/u7s-kube-scheduler", after = [ "kube-apiserver" ] }
-      , kubelet = service // quiet // { name = "kubelet", summary = "kubelet", command = "/bin/u7s-kubelet", after = [ "containerd", "image-preload" ], killDelay = Some "20s" }
+      { containerd = service // quiet // { name = "containerd", summary = "containerd container runtime", command = "/bin/tundra-containerd", killDelay = Some "10s" }
+      , imagePreload = service // quiet // oneShot // { name = "image-preload", summary = "import the bundled images into containerd", command = "/bin/tundra-image-preload", after = [ "containerd" ] }
+      , etcd = service // quiet // { name = "etcd", summary = "etcd key-value store", command = "/bin/tundra-etcd", killDelay = Some "10s" }
+      , kubeApiserver = service // quiet // { name = "kube-apiserver", summary = "Kubernetes API server", command = "/bin/tundra-kube-apiserver", after = [ "etcd" ], killDelay = Some "10s" }
+      , kubeControllerManager = service // quiet // { name = "kube-controller-manager", summary = "Kubernetes controller manager", command = "/bin/tundra-kube-controller-manager", after = [ "kube-apiserver" ] }
+      , kubeScheduler = service // quiet // { name = "kube-scheduler", summary = "Kubernetes scheduler", command = "/bin/tundra-kube-scheduler", after = [ "kube-apiserver" ] }
+      , kubelet = service // quiet // { name = "kubelet", summary = "kubelet", command = "/bin/tundra-kubelet", after = [ "containerd", "image-preload" ], killDelay = Some "20s" }
       -- After the apiserver where the node runs one (node.dhall); on a worker, its script waits for its kubeconfig.
-      , kubeProxy = service // quiet // { name = "kube-proxy", summary = "kube-proxy", command = "/bin/u7s-kube-proxy" }
+      , kubeProxy = service // quiet // { name = "kube-proxy", summary = "kube-proxy", command = "/bin/tundra-kube-proxy" }
       -- NetworkPolicy for the node's pods (kube-nftpolicy); its script waits for its kubeconfig, as kube-proxy's does.
-      , kubeNftpolicy = service // quiet // { name = "kube-nftpolicy", summary = "NetworkPolicy, enforced in nftables", command = "/bin/u7s-kube-nftpolicy" }
+      , kubeNftpolicy = service // quiet // { name = "kube-nftpolicy", summary = "NetworkPolicy, enforced in nftables", command = "/bin/tundra-kube-nftpolicy" }
       -- The gpu pool's node: the kubelet's device-plugin directory and socket kept writable by the gpu group, so Polar's
-      -- device plugin runs without root (flake.nix, u7s-device-plugins); on any other node it does nothing.
-      , devicePlugins = service // quiet // { name = "device-plugins", summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node", command = "/bin/u7s-device-plugins", after = [ "kubelet" ] }
-      -- The node's own certificates renewed at start and hourly, each once half its life has gone (u7s-pki).
-      , pkiRenew = service // quiet // { name = "pki-renew", summary = "renew the node's certificates at half their life", command = "/bin/u7s-pki-renew", after = [ "kube-apiserver" ] }
-      , clusterBootstrap = service // quiet // oneShot // { name = "cluster-bootstrap", summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)", command = "/bin/u7s-cluster-bootstrap", after = [ "kube-apiserver" ] }
+      -- device plugin runs without root (flake.nix, tundra-device-plugins); on any other node it does nothing.
+      , devicePlugins = service // quiet // { name = "device-plugins", summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node", command = "/bin/tundra-device-plugins", after = [ "kubelet" ] }
+      -- The node's own certificates renewed at start and hourly, each once half its life has gone (tundra-pki).
+      , pkiRenew = service // quiet // { name = "pki-renew", summary = "renew the node's certificates at half their life", command = "/bin/tundra-pki-renew", after = [ "kube-apiserver" ] }
+      , clusterBootstrap = service // quiet // oneShot // { name = "cluster-bootstrap", summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)", command = "/bin/tundra-cluster-bootstrap", after = [ "kube-apiserver" ] }
       }
 
 in  { Lib, packages, boot, base, services }

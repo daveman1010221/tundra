@@ -1,6 +1,6 @@
 -- cluster.dhall
 --
--- A cluster of nix-usernetes nodes on this host: one control plane and any number of workers, each its own container.
+-- A cluster of tundra nodes on this host: one control plane and any number of workers, each its own container.
 --   just cluster-up      — the hub, the nodes' network, the nodes
 --   just cluster-init    — the control plane's PKI, the workers joined, labels and taints applied (once, and again
 --                          after adding a node)
@@ -68,7 +68,7 @@ in  { -- the containers are <name>-<node> (and <name>-hub), the volumes <name>-<
         -- it (the resident search of intent) runs here. Every worker sees the card's render device, as they run
         -- privileged; one node advertising it keeps two pods on different nodes from sharing the card unknowingly. The
         -- plugin runs without root, in the group gpu (gid 2810), for which this node keeps the kubelet's device-plugin
-        -- directory and socket writable (flake.nix, u7s-device-plugins).
+        -- directory and socket writable (flake.nix, tundra-device-plugins).
         dedicatedPool "gpu"
       ]
     }
