@@ -116,6 +116,20 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// Whether a listen URL's host is the loopback (`127.0.0.0/8`, `::1`, `localhost`).
+fn loopback_url(url: &str) -> bool {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => authority
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(authority),
+    };
+    host == "localhost" || host == "::1" || host.starts_with("127.")
+}
+
 /// The Go FIPS 140-3 modules certified by NIST's CMVP that Go can be built with (GOFIPS140): Go's own list
 /// (lib/fips140/certified.txt in Go 1.26.10).
 pub const CERTIFIED_FIPS_MODULES: &[&str] = &["v1.0.0-c2097c7c"];
@@ -1020,6 +1034,48 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-009",
+            rule: "U7S-009",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "etcd listens on loopback only: its link to the API server never leaves the node, which is what lets it negotiate X25519MLKEM768 (a written divergence).",
+            ccis: &["CCI-001184", "CCI-002418"],
+        },
+        judge: |s| {
+            let Some(etcd) = s.component(ETCD) else {
+                return (Status::NotApplicable, "this node runs no etcd".to_string());
+            };
+            let flags = etcd.flags();
+            let mut exposed = Vec::new();
+            // etcd's own defaults are loopback (http://localhost:2379, :2380): a flag left out exposes nothing.
+            for flag in [
+                "listen-client-urls",
+                "listen-peer-urls",
+                "listen-metrics-urls",
+            ] {
+                for url in flags
+                    .get(flag)
+                    .unwrap_or("")
+                    .split(',')
+                    .filter(|u| !u.is_empty())
+                {
+                    if !loopback_url(url) {
+                        exposed.push(format!("--{flag}={url}"));
+                    }
+                }
+            }
+            if exposed.is_empty() {
+                (Status::Met, "etcd listens on loopback only".to_string())
+            } else {
+                (
+                    Status::NotMet,
+                    format!("etcd listens beyond the node: {}", exposed.join(", ")),
+                )
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -1119,7 +1175,16 @@ mod tests {
     fn hardened() -> Snapshot {
         Snapshot {
             processes: vec![
-                process(10, "etcd", &["--auto-tls=false", "--peer-auto-tls=false"]),
+                process(
+                    10,
+                    "etcd",
+                    &[
+                        "--auto-tls=false",
+                        "--peer-auto-tls=false",
+                        "--listen-client-urls=https://127.0.0.1:2379",
+                        "--listen-peer-urls=https://127.0.0.1:2380",
+                    ],
+                ),
                 process(
                     11,
                     "kube-apiserver",
@@ -1392,6 +1457,42 @@ mod tests {
         }
         snapshot.encryption = None;
         assert_eq!(check.run(&snapshot).status, Status::NotMet);
+    }
+
+    #[test]
+    fn etcd_listening_beyond_the_node_is_named() {
+        let mut snapshot = hardened();
+        let check = checks().iter().find(|c| c.rule.vuln == "U7S-009").unwrap();
+        assert_eq!(check.run(&snapshot).status, Status::Met);
+        let etcd = snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "etcd")
+            .unwrap();
+        etcd.args
+            .push("--listen-client-urls=https://127.0.0.1:2379,https://10.77.0.11:2379".into());
+        let finding = check.run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("https://10.77.0.11:2379"),
+            "{}",
+            finding.evidence
+        );
+        assert!(
+            !finding.evidence.contains("127.0.0.1"),
+            "{}",
+            finding.evidence
+        );
+        for (url, loopback) in [
+            ("https://127.0.0.1:2379", true),
+            ("http://localhost:2379", true),
+            ("https://[::1]:2379", true),
+            ("https://0.0.0.0:2379", false),
+            ("https://[::]:2380", false),
+            ("https://10.77.0.11:2380", false),
+        ] {
+            assert_eq!(loopback_url(url), loopback, "{url}");
+        }
     }
 
     #[test]
