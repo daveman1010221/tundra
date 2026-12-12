@@ -1,0 +1,172 @@
+//! The PKI as issued into a directory: each certificate from its own CA, with its subject and use, no certificate in
+//! system:masters, keys owner-only, and nothing remade that exists.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+
+use ::time::OffsetDateTime;
+use proptest::prelude::*;
+use u7s_pki::{CAS, LEAF_DAYS, Leaf, Pki, Usage, control_plane, node};
+use x509_parser::pem::parse_x509_pem;
+use x509_parser::prelude::*;
+
+fn cn(name: &X509Name) -> String {
+    name.iter_common_name()
+        .filter_map(|a| a.as_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn orgs(name: &X509Name) -> Vec<String> {
+    name.iter_organization()
+        .filter_map(|a| a.as_str().ok().map(str::to_string))
+        .collect()
+}
+
+/// A PKI made in a fresh directory: the CAs and the single node's certificates.
+fn issued() -> (tempfile::TempDir, Pki, Vec<Leaf>) {
+    let dir = tempfile::tempdir().unwrap();
+    let pki = Pki::new(dir.path());
+    let now = OffsetDateTime::now_utc();
+    pki.ensure_cas(now).unwrap();
+    pki.ensure_service_account_key().unwrap();
+    let mut leaves = control_plane("u7s-node", "10.0.2.100");
+    leaves.extend(node("u7s-node", "10.0.2.100", ""));
+    for leaf in &leaves {
+        assert!(pki.issue(leaf, now, LEAF_DAYS, false).unwrap());
+    }
+    (dir, pki, leaves)
+}
+
+#[test]
+fn each_certificate_is_its_own_ca_s_with_its_subject_and_use_and_verifies_under_it() {
+    let (_dir, pki, leaves) = issued();
+    for leaf in &leaves {
+        let text = fs::read_to_string(pki.path(&leaf.file, "crt")).unwrap();
+        let (_, pem) = parse_x509_pem(text.as_bytes()).unwrap();
+        let cert = pem.parse_x509().unwrap();
+        assert_eq!(cn(cert.subject()), leaf.common_name, "{}", leaf.file);
+        assert_eq!(orgs(cert.subject()), leaf.groups, "{}", leaf.file);
+        assert_eq!(cn(cert.issuer()), leaf.ca.common_name, "{}", leaf.file);
+        let ca_text = fs::read_to_string(pki.path(leaf.ca.file, "crt")).unwrap();
+        let (_, ca_pem) = parse_x509_pem(ca_text.as_bytes()).unwrap();
+        let ca = ca_pem.parse_x509().unwrap();
+        cert.verify_signature(Some(ca.public_key()))
+            .unwrap_or_else(|e| panic!("{}: {e}", leaf.file));
+        let eku = cert.extended_key_usage().unwrap().unwrap().value;
+        assert_eq!(
+            eku.server_auth,
+            leaf.usage != Usage::Client,
+            "{}",
+            leaf.file
+        );
+        assert_eq!(
+            eku.client_auth,
+            leaf.usage != Usage::Server,
+            "{}",
+            leaf.file
+        );
+    }
+}
+
+#[test]
+fn no_certificate_in_the_pki_is_in_system_masters_and_the_super_admin_is_only_returned() {
+    let (dir, pki, _) = issued();
+    let before: Vec<_> = walk(dir.path());
+    for path in &before {
+        if path.extension().is_some_and(|e| e == "crt") {
+            let text = fs::read_to_string(path).unwrap();
+            let (_, pem) = parse_x509_pem(text.as_bytes()).unwrap();
+            assert!(
+                !orgs(pem.parse_x509().unwrap().subject())
+                    .iter()
+                    .any(|o| o == "system:masters"),
+                "{}",
+                path.display()
+            );
+        }
+    }
+    let (cert, _key) = pki.super_admin(OffsetDateTime::now_utc(), 1).unwrap();
+    let (_, pem) = parse_x509_pem(cert.as_bytes()).unwrap();
+    let cert = pem.parse_x509().unwrap();
+    assert_eq!(orgs(cert.subject()), ["system:masters"]);
+    let life = cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp();
+    assert!(
+        life <= 3600 + 300,
+        "an hour, give or take the five minutes' allowance for skew: {life} s"
+    );
+    assert_eq!(walk(dir.path()), before, "nothing written beside the PKI");
+}
+
+#[test]
+fn keys_are_owner_only_and_certificates_readable() {
+    let (dir, _, _) = issued();
+    for path in walk(dir.path()) {
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("key") => assert_eq!(mode, 0o600, "{}", path.display()),
+            Some("crt") | Some("pub") => assert_eq!(mode, 0o644, "{}", path.display()),
+            other => panic!("an unexpected file {} ({other:?})", path.display()),
+        }
+    }
+}
+
+#[test]
+fn what_exists_is_kept_unless_reissued() {
+    let (_dir, pki, leaves) = issued();
+    let now = OffsetDateTime::now_utc();
+    let before = fs::read_to_string(pki.path("apiserver", "crt")).unwrap();
+    let ca_before = fs::read_to_string(pki.path("ca", "crt")).unwrap();
+    pki.ensure_cas(now).unwrap();
+    assert!(!pki.issue(&leaves[0], now, LEAF_DAYS, false).unwrap());
+    assert_eq!(
+        fs::read_to_string(pki.path("apiserver", "crt")).unwrap(),
+        before
+    );
+    assert!(pki.issue(&leaves[0], now, LEAF_DAYS, true).unwrap());
+    assert_ne!(
+        fs::read_to_string(pki.path("apiserver", "crt")).unwrap(),
+        before
+    );
+    assert_eq!(
+        fs::read_to_string(pki.path("ca", "crt")).unwrap(),
+        ca_before,
+        "a reissue keeps the CA"
+    );
+}
+
+fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(walk(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
+proptest! {
+    /// Whatever the node's name and address, every certificate is issued by one of the CAs, none is in
+    /// system:masters, the kubelet's serving certificate names the node and its address, and no two share a file.
+    #[test]
+    fn the_table_holds_for_any_node(name in "[a-z][a-z0-9-]{0,20}", ip in (1u8..255, 0u8..255, 0u8..255, 1u8..255)) {
+        let ip = format!("{}.{}.{}.{}", ip.0, ip.1, ip.2, ip.3);
+        let mut leaves = control_plane(&name, &ip);
+        leaves.extend(node(&name, &ip, &format!("nodes/{name}/")));
+        for leaf in &leaves {
+            prop_assert!(CAS.contains(&leaf.ca));
+            prop_assert!(!leaf.groups.iter().any(|g| g == "system:masters"));
+        }
+        let serving = leaves.iter().find(|l| l.file.ends_with("kubelet-serving")).unwrap();
+        prop_assert!(serving.names.contains(&name) && serving.names.contains(&ip));
+        let mut files: Vec<_> = leaves.iter().map(|l| l.file.clone()).collect();
+        let n = files.len();
+        files.sort();
+        files.dedup();
+        prop_assert_eq!(files.len(), n);
+    }
+}

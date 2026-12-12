@@ -2,7 +2,7 @@
 # Single-node rootless Kubernetes for a developer workstation.
 # Start it when you need it. Stop it when you don't.
 #
-# Prerequisites: podman, just, openssl, jq
+# Prerequisites: podman, just, jq
 #
 # Quickstart:
 #   nix build .#node-image -o result-node-image
@@ -106,7 +106,7 @@ status:
 
 # Generate PKI, configs, and static pod manifests. Safe to re-run.
 # CoreDNS starts automatically via static pod — no manual DNS setup needed.
-init: _gen-pki _gen-configs _untaint _prepull-images
+init: _gen-pki _untaint _prepull-images
     @echo ""
     @echo "✓ Cluster initialised. Run 'just kubeconfig' then:"
     @echo "  export KUBECONFIG=$(pwd)/kubeconfig"
@@ -114,10 +114,10 @@ init: _gen-pki _gen-configs _untaint _prepull-images
     @echo ""
     @echo "CoreDNS will start automatically as a static pod."
 
-# Extract kubeconfig (replaces node name with 127.0.0.1 for local access).
+# The administrator's kubeconfig, self-contained, for the host (the node's own names its files by path).
 kubeconfig: _check-running
-    podman exec {{CONTAINER}} \
-        sed "s/{{NODE_NAME}}/127.0.0.1/g" /etc/kubernetes/admin.conf > kubeconfig
+    podman exec {{CONTAINER}} u7s-pki kubeconfig --server https://127.0.0.1:{{PORT_APISERVER}} > kubeconfig
+    chmod 600 kubeconfig
     @echo "export KUBECONFIG=$(pwd)/kubeconfig"
 
 # ── checks ────────────────────────────────────────────────────────────────────
@@ -161,7 +161,6 @@ check keep="":
         --env NODE_NAME=$node \
         $tag >/dev/null
     just _gen-pki $name $node >/dev/null
-    just _gen-configs $name $node >/dev/null
     pid=$(podman inspect -f '{{{{.State.Pid}}' $name)
     echo "Waiting for the node's components to run..."
     for i in $(seq 1 90); do
@@ -252,162 +251,15 @@ _check-running container=CONTAINER:
         | grep -q true \
         || (echo "Container '{{container}}' is not running. Run 'just up' first." && exit 1)
 
-# Generate all PKI certificates into the node's pki volume (/etc/kubernetes/pki): u7s's, or a cluster's control plane's
-# (cluster.sh).
-_gen-pki container=CONTAINER node=NODE_NAME: (_check-running container)
+# The cluster's PKI and its components' kubeconfigs, made in the node by u7s-pki: the CAs, one per trust domain; each
+# component's certificate, none in system:masters (the administrator is in u7s:cluster-admins, which cluster-bootstrap
+# binds to cluster-admin); and kubeconfigs that name them by path. For u7s (role single: the control plane and a
+# kubelet) or a cluster's control plane (cluster.sh, role control-plane). What exists is kept.
+_gen-pki container=CONTAINER node=NODE_NAME role="single": (_check-running container)
     #!/usr/bin/env bash
     set -euo pipefail
-    if podman exec {{container}} test -f /etc/kubernetes/pki/ca.crt 2>/dev/null; then
-        echo "PKI already exists, skipping."
-        exit 0
-    fi
-    CONTAINER_IP=$(podman exec {{container}} u7s-node-ip)
-    echo "Generating PKI..."
-    podman exec --env CONTAINER_IP="$CONTAINER_IP" --env NODE_NAME={{node}} {{container}} bash -euc '
-        set -euo pipefail
-        mkdir -p /etc/kubernetes/pki/etcd
-
-        CONTAINER_IP="$CONTAINER_IP"
-        NODE_NAME="$NODE_NAME"
-        APISERVER_PORT="{{PORT_APISERVER}}"
-
-        gen_ca() {
-            local dir="$1" name="$2"
-            openssl genrsa -out "${dir}/${name}.key" 4096
-            openssl req -x509 -new -nodes \
-                -key "${dir}/${name}.key" \
-                -subj "/CN=${name}" \
-                -days 3650 \
-                -out "${dir}/${name}.crt"
-        }
-
-        gen_cert() {
-            local ca_dir="$1" ca_name="$2" dir="$3" name="$4" cn="$5" san="$6"
-            openssl genrsa -out "${dir}/${name}.key" 2048
-            openssl req -new \
-                -key "${dir}/${name}.key" \
-                -subj "/CN=${cn}/O=system:masters" \
-                -out "${dir}/${name}.csr"
-            openssl x509 -req -in "${dir}/${name}.csr" \
-                -CA "${ca_dir}/${ca_name}.crt" \
-                -CAkey "${ca_dir}/${ca_name}.key" \
-                -CAcreateserial \
-                -days 3650 \
-                -extfile <(printf "%s" "${san}") \
-                -out "${dir}/${name}.crt"
-            rm -f "${dir}/${name}.csr"
-        }
-
-        # ── CA certs ──────────────────────────────────────────────────
-        gen_ca /etc/kubernetes/pki ca
-        gen_ca /etc/kubernetes/pki/etcd ca
-        gen_ca /etc/kubernetes/pki front-proxy-ca
-        # The CA of the kubelets, for their callers: it issues one certificate, the one the API server presents, so the
-        # API server is the only caller a kubelet can authenticate (its clientCAFile; flake.nix, kubeletConfig). No
-        # apostrophes in this block: it is inside single quotes.
-        gen_ca /etc/kubernetes/pki kubelet-client-ca
-
-        # ── apiserver cert ────────────────────────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
-            /etc/kubernetes/pki apiserver kube-apiserver \
-            "subjectAltName=DNS:localhost,DNS:${NODE_NAME},DNS:kubernetes,DNS:kubernetes.default,DNS:kubernetes.default.svc,DNS:kubernetes.default.svc.cluster.local,IP:127.0.0.1,IP:10.96.0.1,IP:${CONTAINER_IP}"
-
-        # ── apiserver→kubelet client cert, from the CA of the kubelets ──
-        gen_cert /etc/kubernetes/pki kubelet-client-ca \
-            /etc/kubernetes/pki apiserver-kubelet-client kube-apiserver-kubelet-client \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── front-proxy client cert ───────────────────────────────────
-        gen_cert /etc/kubernetes/pki front-proxy-ca \
-            /etc/kubernetes/pki front-proxy-client front-proxy-client \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── etcd certs ────────────────────────────────────────────────
-        gen_cert /etc/kubernetes/pki/etcd ca \
-            /etc/kubernetes/pki/etcd server etcd-server \
-            "subjectAltName=DNS:localhost,DNS:${NODE_NAME},IP:127.0.0.1"
-
-        gen_cert /etc/kubernetes/pki/etcd ca \
-            /etc/kubernetes/pki/etcd peer etcd-peer \
-            "subjectAltName=DNS:localhost,DNS:${NODE_NAME},IP:127.0.0.1"
-
-        gen_cert /etc/kubernetes/pki/etcd ca \
-            /etc/kubernetes/pki apiserver-etcd-client apiserver-etcd-client \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── service account key pair ──────────────────────────────────
-        openssl genrsa -out /etc/kubernetes/pki/sa.key 2048
-        openssl rsa -in /etc/kubernetes/pki/sa.key \
-            -pubout -out /etc/kubernetes/pki/sa.pub
-
-        # ── admin client cert (for kubeconfig) ────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
-            /etc/kubernetes/pki admin kubernetes-admin \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── controller-manager client cert ────────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
-            /etc/kubernetes/pki controller-manager-client system:kube-controller-manager \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── scheduler client cert ─────────────────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
-            /etc/kubernetes/pki scheduler-client system:kube-scheduler \
-            "subjectAltName=DNS:${NODE_NAME}"
-
-        # ── kubelet client cert ───────────────────────────────────────
-        gen_cert /etc/kubernetes/pki ca \
-            /etc/kubernetes/pki kubelet-client "system:node:${NODE_NAME}" \
-            "subjectAltName=DNS:${NODE_NAME},IP:127.0.0.1"
-
-        echo "PKI generation complete."
-    '
-
-# Generate kubeconfig files for each component.
-_gen-configs container=CONTAINER node=NODE_NAME: (_check-running container)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    if podman exec {{container}} test -f /etc/kubernetes/admin.conf 2>/dev/null; then
-        echo "Kubeconfigs already exist, skipping."
-        exit 0
-    fi
-    echo "Generating kubeconfigs..."
-    write_kubeconfig() {
-        local dest="$1" user="$2" cert="$3" key="$4" server="$5"
-        local ca cert_data key_data
-        ca=$(podman exec {{container}} base64 -w0 /etc/kubernetes/pki/ca.crt)
-        cert_data=$(podman exec {{container}} base64 -w0 /etc/kubernetes/pki/${cert}.crt)
-        key_data=$(podman exec {{container}} base64 -w0 /etc/kubernetes/pki/${key}.key)
-        local yaml
-        yaml="apiVersion: v1"$'\n'
-        yaml+="kind: Config"$'\n'
-        yaml+="clusters:"$'\n'
-        yaml+="- cluster:"$'\n'
-        yaml+="    certificate-authority-data: ${ca}"$'\n'
-        yaml+="    server: ${server}"$'\n'
-        yaml+="  name: kubernetes"$'\n'
-        yaml+="contexts:"$'\n'
-        yaml+="- context:"$'\n'
-        yaml+="    cluster: kubernetes"$'\n'
-        yaml+="    user: ${user}"$'\n'
-        yaml+="  name: ${user}@kubernetes"$'\n'
-        yaml+="current-context: ${user}@kubernetes"$'\n'
-        yaml+="users:"$'\n'
-        yaml+="- name: ${user}"$'\n'
-        yaml+="  user:"$'\n'
-        yaml+="    client-certificate-data: ${cert_data}"$'\n'
-        yaml+="    client-key-data: ${key_data}"$'\n'
-        printf '%s' "$yaml" | podman exec -i {{container}} bash -c "cat > ${dest}"
-    }
-    write_kubeconfig /etc/kubernetes/admin.conf \
-        kubernetes-admin admin admin "https://{{node}}:{{PORT_APISERVER}}"
-    write_kubeconfig /etc/kubernetes/controller-manager.conf \
-        system:kube-controller-manager controller-manager-client controller-manager-client "https://{{node}}:{{PORT_APISERVER}}"
-    write_kubeconfig /etc/kubernetes/scheduler.conf \
-        system:kube-scheduler scheduler-client scheduler-client "https://{{node}}:{{PORT_APISERVER}}"
-    write_kubeconfig /etc/kubernetes/kubelet.conf \
-        "system:node:{{node}}" kubelet-client kubelet-client "https://{{node}}:{{PORT_APISERVER}}"
-    echo "Kubeconfigs written."
+    ip=$(podman exec {{container}} u7s-node-ip)
+    podman exec {{container}} u7s-pki init --role {{role}} --node {{node}} --ip "$ip"
 
 # Wait for apiserver and remove the control-plane taint so pods schedule on this node.
 _untaint: _check-running

@@ -1,7 +1,7 @@
 # The Rust tools of nix-usernetes: what checks a node against its STIGs (checks/), and later what keeps its PKI.
 [workspace]
 resolver = "3"
-members = ["checks"]
+members = ["checks", "pki"]
 
 [workspace.package]
 edition = "2024"

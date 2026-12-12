@@ -241,9 +241,31 @@ users:
 YAML
 }
 
-# A worker's credentials: the kubelet's, as the node it is (system:node:<name>, which the Node authorizer and
-# NodeRestriction hold to that node), and kube-proxy's (system:kube-proxy). Signed by the control plane's CA, kept on
-# its volume (pki/nodes/<name>), and written into the worker as kubeconfigs that reach the apiserver at its address.
+# A worker's certificates, made on the control plane by u7s-pki and kept on its volume (pki/nodes/<name>/): its
+# kubelet's, as the node it is (system:node:<name> in system:nodes, which the Node authorizer and NodeRestriction hold
+# to that node) and as the server the API server verifies (from the kubelet-serving CA); kube-proxy's
+# (system:kube-proxy); and kube-nftpolicy's (system:kube-nftpolicy, which its rbac.yaml lets read pods, namespaces and
+# NetworkPolicies). What a worker needs before its kubelet starts is carried at every init, so that a worker that joined
+# earlier gets what it lacks: the CAs it trusts, its serving certificate and key, and kube-nftpolicy's kubeconfig.
+node_credentials() {
+    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1
+    c=$(ctr "$w")
+    podman exec "$(ctr "$CP")" u7s-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
+    # carry <file in the control plane's PKI> <file in the worker's> <mode>, replacing it whole
+    carry() {
+        podman exec "$(ctr "$CP")" cat "/etc/kubernetes/pki/$1" | podman exec -i "$c" sh -c \
+            "umask 077; cat > /etc/kubernetes/pki/$2.partial && chmod $3 /etc/kubernetes/pki/$2.partial && mv /etc/kubernetes/pki/$2.partial /etc/kubernetes/pki/$2"
+    }
+    carry ca.crt ca.crt 644
+    carry kubelet-client-ca.crt kubelet-client-ca.crt 644
+    carry "nodes/$w/kubelet-serving.crt" kubelet-serving.crt 644
+    carry "nodes/$w/kubelet-serving.key" kubelet-serving.key 600
+    podman exec "$c" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null \
+        || write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy \
+            "https://$(node_ip "$CP"):6443"
+}
+
+# A worker joins once its kubeconfigs are written: kube-proxy's, then the kubelet's, which its kubelet waits for.
 join_worker() {
     local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server
     c=$(ctr "$w")
@@ -253,53 +275,9 @@ join_worker() {
         return
     fi
     echo "Joining $w."
-    podman exec "$(ctr "$CP")" bash -euc '
-        dir=$1 node=$2
-        mkdir -p "$dir"
-        issue() {
-            openssl genrsa -out "$dir/$1.key" 2048 2>/dev/null
-            openssl req -new -key "$dir/$1.key" -subj "/CN=$2/O=$3" -out "$dir/$1.csr"
-            openssl x509 -req -in "$dir/$1.csr" -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key \
-                -CAcreateserial -days 3650 -extfile <(printf "extendedKeyUsage=clientAuth") -out "$dir/$1.crt" 2>/dev/null
-            rm -f "$dir/$1.csr"
-        }
-        issue kubelet "system:node:$node" system:nodes
-        issue kube-proxy system:kube-proxy system:node-proxier
-    ' _ "$dir" "$w"
-    podman exec "$(ctr "$CP")" cat /etc/kubernetes/pki/ca.crt | podman exec -i "$c" sh -c 'cat > /etc/kubernetes/pki/ca.crt'
     write_kubeconfig "$c" /etc/kubernetes/kube-proxy.conf system:kube-proxy "$dir" kube-proxy "$server"
     # Last: the kubelet waits for this file, and its being there is what makes this worker joined.
-    write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet "$server"
-}
-
-# The kubelets' own CA certificate on a worker (pki/kubelet-client-ca.crt): the kubelet authenticates its callers by it
-# alone, and it has issued one certificate, the API server's (the Justfile's _gen-pki). Every worker is given it at each
-# init, apart from join_worker, so that a worker that joined before the CA existed gets it too.
-kubelet_client_ca() {
-    local w=$1
-    podman exec "$(ctr "$CP")" cat /etc/kubernetes/pki/kubelet-client-ca.crt \
-        | podman exec -i "$(ctr "$w")" sh -c 'cat > /etc/kubernetes/pki/kubelet-client-ca.crt'
-}
-
-# kube-nftpolicy's credentials on a worker: a client certificate for system:kube-nftpolicy, the user its rbac.yaml lets
-# read pods, namespaces and NetworkPolicies (applied by the control plane's cluster-bootstrap), kept on the control
-# plane's volume (pki/nodes/<name>) and written into the worker as kube-nftpolicy.conf. Apart from join_worker, so that a
-# worker that joined before kube-nftpolicy gets them on the next init too.
-nftpolicy_credentials() {
-    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1
-    c=$(ctr "$w")
-    podman exec "$c" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null && return
-    echo "kube-nftpolicy credentials for $w."
-    podman exec "$(ctr "$CP")" bash -euc '
-        dir=$1
-        mkdir -p "$dir"
-        openssl genrsa -out "$dir/kube-nftpolicy.key" 2048 2>/dev/null
-        openssl req -new -key "$dir/kube-nftpolicy.key" -subj "/CN=system:kube-nftpolicy" -out "$dir/kube-nftpolicy.csr"
-        openssl x509 -req -in "$dir/kube-nftpolicy.csr" -CA /etc/kubernetes/pki/ca.crt -CAkey /etc/kubernetes/pki/ca.key \
-            -CAcreateserial -days 3650 -extfile <(printf "extendedKeyUsage=clientAuth") -out "$dir/kube-nftpolicy.crt" 2>/dev/null
-        rm -f "$dir/kube-nftpolicy.csr"
-    ' _ "$dir"
-    write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy "https://$(node_ip "$CP"):6443"
+    write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet-client "$server"
 }
 
 # The node-role label kubectl shows, and cluster.dhall's labels and taints, on every worker (the control plane is no
@@ -336,12 +314,10 @@ cmd_init() {
     for n in "${NODES[@]}"; do
         [ "$(state "$(ctr "$n")")" = running ] || { echo "Node $(ctr "$n") is not running. Run 'just cluster-up' first." >&2; exit 1; }
     done
-    just _gen-pki "$(ctr "$CP")" "$CP"
-    just _gen-configs "$(ctr "$CP")" "$CP"
-    # The kubelets' CA first: a joining worker's kubelet starts as soon as join_worker writes its kubeconfig.
-    for n in "${WORKERS[@]}"; do kubelet_client_ca "$n"; done
+    just _gen-pki "$(ctr "$CP")" "$CP" control-plane
+    # Each worker's credentials first: a joining worker's kubelet starts as soon as join_worker writes its kubeconfig.
+    for n in "${WORKERS[@]}"; do node_credentials "$n"; done
     for n in "${WORKERS[@]}"; do join_worker "$n"; done
-    for n in "${WORKERS[@]}"; do nftpolicy_credentials "$n"; done
     for n in "${WORKERS[@]}"; do just _prepull-images "$(ctr "$n")"; done
     wait_for_nodes
     apply_topology
@@ -358,8 +334,9 @@ cmd_init() {
 # ── the rest ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 cmd_kubeconfig() {
-    podman exec "$(ctr "$CP")" cat /etc/kubernetes/admin.conf \
-        | sed "s|https://$CP:6443|https://127.0.0.1:$PORT|" > "$KUBECONFIG_OUT"
+    # The administrator's, self-contained (the control plane's names its files by path, inside the node).
+    podman exec "$(ctr "$CP")" u7s-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
+    chmod 600 "$KUBECONFIG_OUT"
     echo "export KUBECONFIG=$(pwd)/$KUBECONFIG_OUT"
 }
 

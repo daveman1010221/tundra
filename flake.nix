@@ -265,6 +265,7 @@
             --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt \
             --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key \
             --etcd-servers=https://127.0.0.1:2379 \
+            --kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt \
             --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt \
             --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key \
             --kubelet-preferred-address-types=InternalIP,ExternalIP,Hostname \
@@ -422,6 +423,11 @@
               clientCAFile: /etc/kubernetes/pki/kubelet-client-ca.crt
           authorization:
             mode: AlwaysAllow
+          # The kubelet serves with a certificate from the kubelet-serving CA (`u7s-pki`), naming the node and its
+          # address, which the API server verifies (Kubernetes STIG V-242424, V-242425): the single node's is made in its
+          # PKI, a worker's on the control plane and carried to it (cluster.sh).
+          tlsCertFile: /etc/kubernetes/pki/kubelet-serving.crt
+          tlsPrivateKeyFile: /etc/kubernetes/pki/kubelet-serving.key
           logging:
             verbosity: 2
         '';
@@ -755,14 +761,35 @@
         # A one-shot service: it waits for /etc/kubernetes/admin.conf (written by just init's _gen-configs step) and a
         # live apiserver, then applies what the image carries in /var/lib/cluster-bootstrap: the kube-dns Service,
         # kube-nftpolicy's read access, and a cluster's control plane also its CoreDNS. It runs at every start; kubectl apply is idempotent.
+        # The administrators' group, bound to cluster-admin: the one binding that needs system:masters to make, made with
+        # a kubeconfig u7s-pki issues for an hour, kept in /run and removed after.
+        clusterAdminsBinding = pkgs.writeText "cluster-admins.yaml" ''
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata:
+            name: u7s:cluster-admins
+          roleRef:
+            apiGroup: rbac.authorization.k8s.io
+            kind: ClusterRole
+            name: cluster-admin
+          subjects:
+            - apiGroup: rbac.authorization.k8s.io
+              kind: Group
+              name: u7s:cluster-admins
+        '';
         clusterBootstrapRun = pkgs.writeShellScriptBin "u7s-cluster-bootstrap" ''
-          export PATH=${servicePath}:${kubernetes}/bin
+          export PATH=${servicePath}:${kubernetes}/bin:${u7sPki}/bin
           ${waitFor "/etc/kubernetes/admin.conf"}
-          until kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz >/dev/null 2>&1; do
+          super=/run/u7s/super-admin.conf
+          trap 'rm -f "$super"' EXIT
+          u7s-pki super-admin --server https://127.0.0.1:6443 --out "$super" --hours 1
+          until kubectl --kubeconfig "$super" get --raw /readyz >/dev/null 2>&1; do
             echo "cluster-bootstrap: waiting for apiserver..."
             sleep 3
           done
-          exec kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /var/lib/cluster-bootstrap/
+          kubectl --kubeconfig "$super" apply -f ${clusterAdminsBinding}
+          rm -f "$super"
+          kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /var/lib/cluster-bootstrap/
         '';
 
         # ── boot step: prepare ────────────────────────────────────────────────
@@ -831,13 +858,13 @@
 
         commonScripts       = [ nodeIpRun nodePrepare ];
         podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
-        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun ];
+        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun u7sPki ];
 
         # ── OCI images ────────────────────────────────────────────────────────
         # nix-container-lib System containers, one per role, from node.dhall, control-plane.dhall and worker.dhall
         # (rendered to .nix). The library makes start.nu, which runs the boot steps, writes vigild's layer from the
         # services, and execs vigild as PID 1; this adds what a node is made of:
-        #   single        — u7s: the control plane and the pods, CoreDNS as a static pod
+        #   single        — u7s: the control plane and the pods
         #   control-plane — a cluster's: etcd and the control plane, CoreDNS as a Deployment it applies; no kubelet
         #   worker        — a cluster's: containerd, the kubelet and kube-proxy, and the CoreDNS image
         mkNode = { configNixPath, role }:
@@ -1097,25 +1124,39 @@
 
         # The checks of a node against DISA's Kubernetes STIG (checks/): they read a running node's state through /proc,
         # run nothing in it, and change nothing. Its tests run as part of the build.
+        rustSrc = pkgs.lib.fileset.toSource {
+          root = ./.;
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ./pki ];
+        };
         u7sCheck = pkgs.rustPlatform.buildRustPackage {
           pname = "u7s-check";
           version = "0.1.0";
-          src = pkgs.lib.fileset.toSource {
-            root = ./.;
-            fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ];
-          };
+          src = rustSrc;
           cargoLock.lockFile = ./Cargo.lock;
           cargoBuildFlags = [ "-p" "u7s-check" ];
           cargoTestFlags = [ "-p" "u7s-check" ];
           meta.mainProgram = "u7s-check";
         };
+        # The cluster's PKI (pki/): its CAs, one per trust domain, each component's certificate (none in
+        # system:masters), and the kubeconfigs that name them. Run in the control plane, where its CAs are.
+        u7sPki = pkgs.rustPlatform.buildRustPackage {
+          pname = "u7s-pki";
+          version = "0.1.0";
+          src = rustSrc;
+          cargoLock.lockFile = ./Cargo.lock;
+          cargoBuildFlags = [ "-p" "u7s-pki" ];
+          cargoTestFlags = [ "-p" "u7s-pki" ];
+          meta.mainProgram = "u7s-pki";
+        };
 
       in {
         checks.u7s-check = u7sCheck;
+        checks.u7s-pki = u7sPki;
 
         packages = {
           kubernetes  = kubernetes;
           u7s-check   = u7sCheck;
+          u7s-pki     = u7sPki;
           node-image          = nodeImage;
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
