@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# Whether a nix-usernetes node works, not only how it is configured: each test does something a working node must do,
+# through the API server, as a user of the cluster would. Run by `just check` against its throwaway node, after the
+# test image (`nix build .#test-image`) is loaded into the node's containerd.
+#
+#   tests/works.sh <node container>
+#
+# Prints PASS or FAIL for each test and exits non-zero if any failed. It leaves the namespace u7s-test behind only if a
+# test failed, for a look.
+set -uo pipefail
+
+node=$1
+ns=u7s-test
+image=docker.io/library/nix-usernetes-test:latest
+failed=0
+
+k() { podman exec "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+kin() { podman exec -i "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+pass() { echo "  PASS  $1"; }
+fail() { echo "  FAIL  $1: $2"; failed=1; }
+
+# Run a command in the client pod; prints its output.
+in_client() { k -n "$ns" exec t-client -- "$@" 2>&1; }
+
+# The server answers "ok" to every connection on 8080; the client only waits; a third pod prints what it was given.
+setup() {
+    k delete namespace "$ns" --ignore-not-found --wait=true >/dev/null 2>&1
+    k create namespace "$ns" >/dev/null
+    kin apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: t-server, namespace: $ns, labels: { app: server } }
+spec:
+  containers:
+    - name: server
+      image: $image
+      imagePullPolicy: Never
+      command: [socat, "TCP-LISTEN:8080,fork,reuseaddr", "SYSTEM:echo ok"]
+      ports: [ { containerPort: 8080 } ]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: server, namespace: $ns }
+spec:
+  selector: { app: server }
+  ports: [ { port: 80, targetPort: 8080 } ]
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: t-client, namespace: $ns, labels: { app: client } }
+spec:
+  containers:
+    - name: client
+      image: $image
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: t-config, namespace: $ns }
+data: { greeting: hello-from-configmap }
+---
+apiVersion: v1
+kind: Secret
+metadata: { name: t-secret, namespace: $ns }
+stringData: { token: hello-from-secret }
+---
+apiVersion: v1
+kind: Pod
+metadata: { name: t-files, namespace: $ns }
+spec:
+  containers:
+    - name: files
+      image: $image
+      imagePullPolicy: Never
+      command: [bash, -c, "for f in /config/greeting /secret/token; do cat \$f; echo; done; sleep infinity"]
+      volumeMounts:
+        - { name: config, mountPath: /config, readOnly: true }
+        - { name: secret, mountPath: /secret, readOnly: true }
+  volumes:
+    - { name: config, configMap: { name: t-config } }
+    - { name: secret, secret: { secretName: t-secret } }
+EOF
+}
+
+ready() { k -n "$ns" wait --for=condition=Ready pod/t-server pod/t-client pod/t-files --timeout=180s >/dev/null 2>&1; }
+
+# A connection from the client to host:port gets "ok" within 5 s; one that cannot connect fails in 5 s, rather than
+# waiting out the kernel's connect timeout.
+reaches() { [ "$(in_client socat -T5 - "TCP:$1,connect-timeout=5" </dev/null)" = "ok" ]; }
+
+test_pods_run() {
+    if ready; then pass "pods schedule, pull from the node, and run"; else fail "pods run" "not Ready in 180 s"; fi
+}
+
+test_dns() {
+    local api svc
+    api=$(in_client getent hosts kubernetes.default.svc.cluster.local | cut -d' ' -f1)
+    svc=$(in_client getent hosts "server.$ns.svc.cluster.local" | cut -d' ' -f1)
+    if [ "$api" = "10.96.0.1" ] && [ -n "$svc" ]; then
+        pass "cluster DNS resolves the API server's and a Service's names"
+    else
+        fail "cluster DNS" "kubernetes.default -> '${api}', server.$ns -> '${svc}'"
+    fi
+}
+
+test_pod_network() {
+    local ip
+    ip=$(k -n "$ns" get pod t-server -o jsonpath='{.status.podIP}')
+    if reaches "$ip:8080"; then pass "a pod reaches another pod by its address"; else fail "pod network" "no answer from $ip:8080"; fi
+}
+
+test_service() {
+    if reaches "server.$ns:80"; then pass "a Service reaches its pod (kube-proxy)"; else fail "Service" "no answer from server.$ns:80"; fi
+}
+
+test_network_policy() {
+    kin apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: deny-all, namespace: $ns }
+spec: { podSelector: {}, policyTypes: [Ingress] }
+EOF
+    local denied=no allowed=no
+    for _ in 1 2 3 4 5; do sleep 2; reaches "server.$ns:80" || { denied=yes; break; }; done
+    kin apply -f - >/dev/null <<EOF
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: { name: allow-client, namespace: $ns }
+spec:
+  podSelector: { matchLabels: { app: server } }
+  policyTypes: [Ingress]
+  ingress: [ { from: [ { podSelector: { matchLabels: { app: client } } } ] } ]
+EOF
+    for _ in 1 2 3 4 5; do sleep 2; reaches "server.$ns:80" && { allowed=yes; break; }; done
+    k -n "$ns" delete networkpolicy deny-all allow-client >/dev/null 2>&1
+    if [ "$denied" = yes ] && [ "$allowed" = yes ]; then
+        pass "a NetworkPolicy denies, and another allows again (kube-nftpolicy)"
+    else
+        fail "NetworkPolicy" "denied: $denied, allowed again: $allowed"
+    fi
+}
+
+test_exec_and_logs() {
+    local out logs
+    out=$(in_client echo exec-works)
+    logs=$(k -n "$ns" logs t-files 2>&1)
+    if [ "$out" = "exec-works" ] && [[ "$logs" == *hello-from-configmap*hello-from-secret* ]]; then
+        pass "exec and logs through the API server; a ConfigMap and a Secret mount"
+    else
+        fail "exec, logs and mounts" "exec '$out', logs '$logs'"
+    fi
+}
+
+test_port_forward() {
+    local out
+    out=$(podman exec "$node" bash -c "
+        kubectl --kubeconfig /etc/kubernetes/admin.conf -n $ns port-forward pod/t-server 18080:8080 >/dev/null 2>&1 &
+        pf=\$!
+        for _ in \$(seq 1 20); do
+            if { exec 3<>/dev/tcp/127.0.0.1/18080; } 2>/dev/null; then head -1 <&3; break; fi
+            sleep 0.5
+        done
+        kill \$pf 2>/dev/null")
+    if [ "$out" = "ok" ]; then pass "port-forward through the API server"; else fail "port-forward" "got '${out}'"; fi
+}
+
+test_kubelet_refuses_anonymous() {
+    local answer
+    answer=$(printf 'GET /pods HTTP/1.0\r\n\r\n' \
+        | podman exec -i "$node" openssl s_client -quiet -connect 127.0.0.1:10250 2>/dev/null | head -1)
+    case "$answer" in
+        *" 401"*) pass "the kubelet refuses a request with no certificate ($answer)" ;;
+        *) fail "kubelet anonymous access" "answered '${answer:-nothing}'" ;;
+    esac
+}
+
+test_restart() {
+    podman restart --time 30 "$node" >/dev/null
+    local up=no
+    for _ in $(seq 1 90); do
+        if k get --raw /readyz >/dev/null 2>&1 && ready; then up=yes; break; fi
+        sleep 2
+    done
+    # The pods come back with new addresses, and the Service's endpoints and rules follow them shortly after.
+    local served=no
+    if [ "$up" = yes ]; then
+        for _ in $(seq 1 30); do reaches "server.$ns:80" && { served=yes; break; }; sleep 2; done
+    fi
+    if [ "$served" = yes ]; then
+        pass "the node restarts with its state, and its pods and Services work again"
+    else
+        fail "restart" "API server ready and pods Ready: $up; the Service answers again within a minute: $served"
+    fi
+}
+
+setup
+test_pods_run
+test_dns
+test_pod_network
+test_service
+test_network_policy
+test_exec_and_logs
+test_port_forward
+test_kubelet_refuses_anonymous
+test_restart
+[ "$failed" -eq 0 ] && k delete namespace "$ns" --wait=false >/dev/null 2>&1
+exit "$failed"

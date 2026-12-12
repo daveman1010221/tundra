@@ -132,6 +132,7 @@ check keep="":
     name=u7s-check node=u7s-check-node tag=localhost/nix-usernetes-node:check
     nix build .#node-image -o result-node-image-check
     nix build .#u7s-check -o result-u7s-check
+    nix build .#test-image -o result-test-image
     # podman's own storage, named: skopeo alone reads the system's storage.conf, which is root's.
     store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
     skopeo copy --quiet docker-archive:result-node-image-check "containers-storage:[$store]$tag"
@@ -178,32 +179,15 @@ check keep="":
     result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp.json" || status=$?
     result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp.txt" || true
     echo "Findings: check-results/$stamp.txt and .json"
-    # The node must still work, not only be configured: CoreDNS, a Deployment, becomes ready; a pod's logs come through
-    # the API server, so the API server reaches the kubelet with its certificate from the kubelets' own CA; and a
-    # request to the kubelet with no certificate is refused.
+    # The node must still work, not only be configured (tests/works.sh): its pods run, from the test image loaded here.
     echo "Checking that the node works..."
     just _prepull-images $name >/dev/null
+    podman exec -i $name ctr -n k8s.io images import - < result-test-image >/dev/null
     k() { podman exec $name kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
     k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
-    works=0
-    for i in $(seq 1 60); do
-        k -n kube-system get deploy coredns >/dev/null 2>&1 && break
-        sleep 2
-    done
-    if ! k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null; then
-        echo "  CoreDNS did not become ready"; works=1
-    elif ! k -n kube-system logs deploy/coredns --tail=1 >/dev/null; then
-        echo "  the API server could not read a pod's logs from the kubelet"; works=1
-    else
-        echo "  CoreDNS is ready, and its logs come through the API server"
-    fi
-    answer=$(printf 'GET /pods HTTP/1.0\r\n\r\n' \
-        | podman exec -i $name openssl s_client -quiet -connect 127.0.0.1:10250 2>/dev/null | head -1 || true)
-    case "$answer" in
-        *" 401"*) echo "  an anonymous request to the kubelet is refused ($answer)" ;;
-        *) echo "  an anonymous request to the kubelet was not refused: ${answer:-no answer}"; works=1 ;;
-    esac
-    [ "$works" -eq 0 ] || status=1
+    for i in $(seq 1 60); do k -n kube-system get deploy coredns >/dev/null 2>&1 && break; sleep 2; done
+    k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || echo "  CoreDNS is not ready"
+    tests/works.sh $name || status=1
     exit $status
 
 # ── private bootstrap steps ──────────────────────────────────────────────────

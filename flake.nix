@@ -1031,6 +1031,19 @@
           mkdir -p $out/root
         '';
 
+        # The image the node's works-tests run their pods from (tests/works.sh): a shell, socat to serve and connect,
+        # getent to resolve names, and nothing else. Loaded into the node's containerd by `just check`, so no test pulls.
+        testImage = pkgs.dockerTools.buildLayeredImage {
+          name = "nix-usernetes-test";
+          tag  = "latest";
+          contents = [ bash pkgs.coreutils socat pkgs.getent ];
+          extraCommands = ''
+            mkdir -p bin
+            ln -sf ${bash}/bin/bash bin/sh
+          '';
+          config.Entrypoint = [ "${bash}/bin/bash" ];
+        };
+
         debugImage = pkgs.dockerTools.buildLayeredImage {
           name = "nix-usernetes-debug";
           tag  = "latest";
@@ -1103,6 +1116,7 @@
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
           debug-image  = debugImage;
+          test-image   = testImage;
           default     = nodeImage;
         };
 
