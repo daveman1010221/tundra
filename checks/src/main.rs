@@ -23,11 +23,21 @@ struct Args {
     /// How to write the findings.
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
+    /// The cluster's state, for the cluster's checks: a `kubectl get … -o json` List of pods, workloads, Services and
+    /// admission policy bindings, read with a read-only identity (u7s-pki's u7s:check). Without it they are not
+    /// applicable: u7s-check holds no credential and reads no API.
+    #[arg(long)]
+    cluster: Option<std::path::PathBuf>,
 }
 
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
-    let snapshot = u7s_check::host::snapshot(args.pid)?;
+    let mut snapshot = u7s_check::host::snapshot(args.pid)?;
+    if let Some(path) = &args.cluster {
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        snapshot.cluster = Some(u7s_check::cluster::parse(&json)?);
+    }
     let findings = u7s_check::kubernetes::run_all(&snapshot);
     match args.format {
         Format::Text => print!("{}", u7s_check::report::text(&findings)),

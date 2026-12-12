@@ -355,6 +355,7 @@ fn main() -> Result<()> {
                     "u7s:cluster-bootstrap".into(),
                     "cluster-bootstrap",
                 ),
+                ("u7s-check", "u7s:check".into(), "u7s-check"),
                 (
                     "controller-manager",
                     "system:kube-controller-manager".into(),

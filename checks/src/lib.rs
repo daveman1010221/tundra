@@ -9,6 +9,7 @@
 //! [`host::snapshot`] is how one is taken from a running node.
 
 pub mod certificate;
+pub mod cluster;
 pub mod duration;
 pub mod flags;
 pub mod gobuild;

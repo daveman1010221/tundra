@@ -151,6 +151,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         audit_policy,
         audit_log_dir,
         pod_security,
+        // Given by whoever collected it (main's --cluster), never read here.
+        cluster: None,
     })
 }
 

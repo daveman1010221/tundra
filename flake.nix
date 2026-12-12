@@ -1092,6 +1092,37 @@
               kind: Group
               name: u7s:cluster-admins
         '';
+        # Who may read the cluster's state for its checks (u7s-pki's u7s:check, in u7s:auditors): pods, workloads,
+        # Services and admission policies, never a Secret.
+        auditorRole = pkgs.writeText "auditor.yaml" ''
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRole
+          metadata: { name: "u7s:auditor" }
+          rules:
+            - apiGroups: [""]
+              resources: [pods, services, replicationcontrollers, namespaces]
+              verbs: [get, list]
+            - apiGroups: [apps]
+              resources: [deployments, daemonsets, statefulsets, replicasets]
+              verbs: [get, list]
+            - apiGroups: [batch]
+              resources: [jobs, cronjobs]
+              verbs: [get, list]
+            - apiGroups: [autoscaling]
+              resources: [horizontalpodautoscalers]
+              verbs: [get, list]
+            - apiGroups: [admissionregistration.k8s.io]
+              resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
+              verbs: [get, list]
+          ---
+          apiVersion: rbac.authorization.k8s.io/v1
+          kind: ClusterRoleBinding
+          metadata: { name: "u7s:auditors" }
+          roleRef: { apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "u7s:auditor" }
+          subjects:
+            - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "u7s:auditors" }
+        '';
+
         clusterBootstrapRun = pkgs.writeShellScriptBin "u7s-cluster-bootstrap" ''
           export PATH=${servicePath}:${kubernetes}/bin:${u7sPki}/bin
           ${waitFor "/etc/kubernetes/admin.conf"}
@@ -1277,6 +1308,7 @@
             cp ${kubeDNSServiceManifest} var/lib/cluster-bootstrap/kube-dns-service.yaml
             cp ${podSecurityExtras} var/lib/cluster-bootstrap/pod-security-extras.yaml
             cp ${systemNamespacesPolicies} var/lib/cluster-bootstrap/system-namespaces.yaml
+            cp ${auditorRole} var/lib/cluster-bootstrap/auditor.yaml
             cp ${kubeNftpolicy}/share/kube-nftpolicy/rbac.yaml var/lib/cluster-bootstrap/kube-nftpolicy-rbac.yaml
 
             # ── CoreDNS, a Deployment ──────────────────────────────────────────

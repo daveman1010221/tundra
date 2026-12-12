@@ -208,7 +208,7 @@ fn every_certificate_but_the_administrator_s_names_what_must_restart() {
         .iter()
         .chain(node("n", "10.0.0.1", "").iter())
     {
-        if ["admin", "cluster-bootstrap"].contains(&leaf.file.as_str()) {
+        if ["admin", "cluster-bootstrap", "u7s-check"].contains(&leaf.file.as_str()) {
             assert!(
                 services_for(&leaf.file).is_empty(),
                 "kubectl reads it at each use"

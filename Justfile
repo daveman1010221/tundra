@@ -177,8 +177,10 @@ check keep="":
     mkdir -p check-results
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     status=0
-    result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp.json" || status=$?
-    result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp.txt" || true
+    just _cluster-state $name "check-results/$stamp-cluster.json"
+    cluster=(--cluster "check-results/$stamp-cluster.json")
+    result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp.json" || status=$?
+    result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp.txt" || true
     echo "Findings: check-results/$stamp.txt and .json"
     # The node must still work, not only be configured (tests/works.sh): its pods run, from the test image loaded here.
     echo "Checking that the node works..."
@@ -245,8 +247,14 @@ check-cluster keep="":
             sleep 2
         done
         echo "== $name-$n"
-        result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp-$n.json" || status=1
-        result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp-$n.txt" | tail -1 || true
+        # The cluster's checks once, with the control plane's: what its API answers, read as u7s:check.
+        cluster=()
+        if [ $n = cp ]; then
+            just _cluster-state $name-cp "check-results/$stamp-cluster.json"
+            cluster=(--cluster "check-results/$stamp-cluster.json")
+        fi
+        result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp-$n.json" || status=1
+        result-u7s-check/bin/u7s-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp-$n.txt" | tail -1 || true
     done
     echo "Findings: check-results/$stamp-{cp,w1,w2}.txt and .json"
     echo "Checking that the cluster works..."
@@ -327,6 +335,24 @@ _settle control +nodes:
         sleep 2
     done
     echo "  {{control}} did not settle in three minutes; still waiting for: $(IFS=';'; echo "${waiting[*]}")"; exit 1
+
+# The cluster's state for u7s-check's cluster checks (--cluster), read on <container> as u7s:check, the read-only
+# identity u7s-pki issues (pods, workloads, Services and admission policy bindings, never a Secret), once the bootstrap
+# has bound its policies and CoreDNS runs. Two minutes at most.
+_cluster-state container out:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    k() { podman exec {{container}} kubectl --kubeconfig /etc/kubernetes/u7s-check.conf "$@"; }
+    # Judged once the cluster runs what it is made to: its policies bound and its own workload, CoreDNS, running.
+    for i in $(seq 1 60); do
+        k get validatingadmissionpolicybinding u7s-system-namespace-components >/dev/null 2>&1 \
+            && [ -n "$(k -n kube-system get pods -l k8s-app=kube-dns --field-selector=status.phase=Running -o name 2>/dev/null)" ] \
+            && break
+        [ "$i" = 60 ] && { echo "  {{container}}: the cluster's policies were not bound, or CoreDNS not running, within two minutes"; exit 1; }
+        sleep 2
+    done
+    k get pods,services,replicationcontrollers,deployments,daemonsets,statefulsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,validatingadmissionpolicybindings \
+        --all-namespaces -o json > {{out}}
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
 

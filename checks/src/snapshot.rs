@@ -53,6 +53,8 @@ pub struct Snapshot {
     /// The Pod Security defaults from the API server's `--admission-control-config-file`; `None` when it names none, or
     /// the file configures no PodSecurity plugin.
     pub pod_security: Option<PodSecurityDefaults>,
+    /// The cluster's state, when the checks are given it (`--cluster`): its API's answer, read by whoever collected it.
+    pub cluster: Option<crate::cluster::Cluster>,
 }
 
 /// The PodSecurity admission plugin's configuration, as the checks need it.

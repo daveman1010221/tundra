@@ -22,6 +22,10 @@ use time::{Duration, OffsetDateTime};
 /// The group the cluster's administrator is in, bound to `cluster-admin` by the cluster's bootstrap.
 pub const ADMIN_GROUP: &str = "u7s:cluster-admins";
 
+/// The group that may read the cluster's state for its checks (u7s-check), bound to `u7s:auditor` by the cluster's
+/// bootstrap: pods, workloads, Services and admission policy bindings, never a Secret.
+pub const AUDITOR_GROUP: &str = "u7s:auditors";
+
 /// How long a CA's certificate lives: two years, its rotation begun once half of it has gone ([`Pki::rotate`]), the rule
 /// component certificates renew by.
 pub const CA_DAYS: i64 = 730;
@@ -249,6 +253,15 @@ pub fn control_plane(name: &str, ip: &str) -> Vec<Leaf> {
             CLUSTER,
             "kubernetes-admin",
             &[ADMIN_GROUP],
+            Usage::Client,
+            &[],
+        ),
+        // What u7s-check's cluster checks are given is read with this, and nothing more (AUDITOR_GROUP).
+        leaf(
+            "u7s-check",
+            CLUSTER,
+            "u7s:check",
+            &[AUDITOR_GROUP],
             Usage::Client,
             &[],
         ),

@@ -116,6 +116,25 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// A cluster check given no cluster state.
+fn no_cluster() -> (Status, String) {
+    (
+        Status::NotApplicable,
+        "no cluster state was given (--cluster): the cluster's checks judge what its API answered"
+            .to_string(),
+    )
+}
+
+/// The first ten of `items`, and how many more.
+fn listed(items: &[impl AsRef<str>]) -> String {
+    let shown: Vec<&str> = items.iter().take(10).map(AsRef::as_ref).collect();
+    if items.len() > 10 {
+        format!("{} and {} more", shown.join(", "), items.len() - 10)
+    } else {
+        shown.join(", ")
+    }
+}
+
 /// The resources whose request and response bodies carry secrets: recorded at Metadata only, by decision.
 const SECRET_BEARING: &[&str] = &["secrets", "serviceaccounts/token", "tokenreviews"];
 
@@ -1129,6 +1148,168 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242383",
+            rule: "SV-242383r1137641_rule",
+            stig_id: "CNTR-K8-000290",
+            severity: Severity::CatI,
+            title: "User-managed resources must be created in dedicated namespaces.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let others: Vec<&str> = cluster
+                .in_empty_namespaces
+                .iter()
+                .map(String::as_str)
+                .filter(|o| *o != "default/Service/kubernetes")
+                .collect();
+            if others.is_empty() {
+                (Status::Met, "default, kube-public and kube-node-lease hold nothing but the kubernetes Service".to_string())
+            } else {
+                (
+                    Status::NotMet,
+                    format!("in the namespaces that must be empty: {}", listed(&others)),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242414",
+            rule: "SV-242414r1043177_rule",
+            stig_id: "CNTR-K8-000960",
+            severity: Severity::CatII,
+            title: "The Kubernetes cluster must use non-privileged host ports for user pods.",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let privileged: Vec<String> = cluster
+                .pods
+                .iter()
+                .filter(|p| !crate::cluster::SYSTEM_NAMESPACES.contains(&p.namespace.as_str()))
+                .filter(|p| p.host_ports.iter().any(|port| *port < 1024))
+                .map(|p| format!("{} ({:?})", p.at(), p.host_ports))
+                .collect();
+            if privileged.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "no user pod of {} asks for a host port below 1024",
+                        cluster.pods.len()
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("host ports below 1024: {}", listed(&privileged)),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242415",
+            rule: "SV-242415r1069466_rule",
+            stig_id: "CNTR-K8-001160",
+            severity: Severity::CatI,
+            title: "Secrets in Kubernetes must not be stored as environment variables.",
+            ccis: &["CCI-004062", "CCI-000196"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let taking: Vec<String> = cluster
+                .pods
+                .iter()
+                .filter(|p| !p.env_secrets.is_empty())
+                .map(|p| format!("{} ({})", p.at(), p.env_secrets.join(", ")))
+                .collect();
+            if taking.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "no pod of {} takes a Secret through its environment",
+                        cluster.pods.len()
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("Secrets through the environment: {}", listed(&taking)),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242417",
+            rule: "SV-242417r1137643_rule",
+            stig_id: "CNTR-K8-001360",
+            severity: Severity::CatII,
+            title: "Kubernetes must separate user functionality.",
+            ccis: &["CCI-001082"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let mut faults = Vec::new();
+            let system: Vec<&crate::cluster::Pod> = cluster
+                .pods
+                .iter()
+                .filter(|p| crate::cluster::SYSTEM_NAMESPACES.contains(&p.namespace.as_str()))
+                .collect();
+            let elsewhere: Vec<String> = system
+                .iter()
+                .filter(|p| p.namespace != "kube-system")
+                .map(|p| p.at())
+                .collect();
+            if !elsewhere.is_empty() {
+                faults.push(format!(
+                    "pods in kube-public or kube-node-lease: {}",
+                    listed(&elsewhere)
+                ));
+            }
+            let by_hand: Vec<String> = system
+                .iter()
+                .filter(|p| p.owners.is_empty())
+                .map(|p| p.at())
+                .collect();
+            if !by_hand.is_empty() {
+                faults.push(format!(
+                    "pods in kube-system made by hand, no controller's: {}",
+                    listed(&by_hand)
+                ));
+            }
+            if !cluster
+                .bound_policies
+                .iter()
+                .any(|p| p == "u7s-system-namespace-components")
+            {
+                faults.push("u7s-system-namespace-components is not bound: nothing holds who puts workloads into kube-system".to_string());
+            }
+            if faults.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "kube-system holds {} pods, each a controller's, and only the cluster's own bootstrap and controllers \
+                         may put workloads there (u7s-system-namespace-components)",
+                        system.len()
+                    ),
+                )
+            } else {
+                (Status::NotMet, faults.join("; "))
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "U7S-001",
             rule: "U7S-001",
             stig_id: "nix-usernetes policy",
@@ -1539,6 +1720,23 @@ mod tests {
         }
     }
 
+    /// A hardened cluster's state, as kubectl writes it: CoreDNS in kube-system, a workload of the user's in its own
+    /// namespace, the kubernetes Service in default, and the bound system-namespace policy.
+    const HARDENED_CLUSTER: &str = r#"{"kind": "List", "items": [
+        {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "coredns-1",
+            "ownerReferences": [{"kind": "ReplicaSet", "name": "coredns-abc"}]},
+         "spec": {"containers": [{"name": "coredns", "ports": [{"containerPort": 53}]}]}},
+        {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-1",
+            "ownerReferences": [{"kind": "ReplicaSet", "name": "web-abc"}]},
+         "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 8080}],
+            "env": [{"name": "MODE", "value": "prod"}],
+            "volumeMounts": [{"name": "creds", "mountPath": "/run/creds"}]}]}},
+        {"kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"}},
+        {"kind": "Service", "metadata": {"namespace": "kube-system", "name": "kube-dns"}},
+        {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "u7s-system-namespace-components"},
+         "spec": {"policyName": "u7s-system-namespace-components"}}
+    ]}"#;
+
     /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
     fn decided_policy() -> crate::snapshot::AuditPolicy {
         crate::snapshot::AuditPolicy {
@@ -1713,6 +1911,7 @@ mod tests {
                 warn: "restricted".into(),
                 exemptions: vec![],
             }),
+            cluster: Some(crate::cluster::parse(HARDENED_CLUSTER).unwrap()),
         }
     }
 
@@ -2134,6 +2333,60 @@ mod tests {
             "{}",
             finding.evidence
         );
+    }
+
+    #[test]
+    fn the_cluster_s_checks_name_what_breaks_them_and_are_not_applicable_without_its_state() {
+        let mut snapshot = hardened();
+        for vuln in ["V-242383", "V-242414", "V-242415", "V-242417"] {
+            assert_eq!(
+                judged(&snapshot, vuln).status,
+                Status::Met,
+                "{vuln}: {}",
+                judged(&snapshot, vuln).evidence
+            );
+        }
+        let broken = r#"{"kind": "List", "items": [
+            {"kind": "Pod", "metadata": {"namespace": "default", "name": "stray"},
+             "spec": {"containers": [{"name": "c"}]}},
+            {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-1",
+                "ownerReferences": [{"kind": "ReplicaSet"}]},
+             "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 80, "hostPort": 80}],
+                "env": [{"name": "PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db", "key": "p"}}}],
+                "envFrom": [{"secretRef": {"name": "all"}}]}]}},
+            {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "by-hand"},
+             "spec": {"containers": [{"name": "c"}]}},
+            {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}}
+        ]}"#;
+        snapshot.cluster = Some(crate::cluster::parse(broken).unwrap());
+        let said = |vuln| {
+            let f = judged(&snapshot, vuln);
+            assert_eq!(f.status, Status::NotMet, "{vuln}");
+            f.evidence
+        };
+        assert!(
+            said("V-242383").contains("default/Pod/stray")
+                && said("V-242383").contains("kube-public/Deployment/d")
+        );
+        assert!(said("V-242414").contains("app/web-1 ([80])"));
+        assert!(
+            said("V-242415").contains("web:PASSWORD, web:envFrom"),
+            "{}",
+            said("V-242415")
+        );
+        let separation = said("V-242417");
+        assert!(
+            separation.contains("kube-system/by-hand") && separation.contains("not bound"),
+            "{separation}"
+        );
+        snapshot.cluster = None;
+        for vuln in ["V-242383", "V-242414", "V-242415", "V-242417"] {
+            assert_eq!(
+                judged(&snapshot, vuln).status,
+                Status::NotApplicable,
+                "{vuln}"
+            );
+        }
     }
 
     #[test]

@@ -98,4 +98,51 @@ proptest! {
         let fresh = lives.iter().all(|(start, life)| now - start <= life / 2);
         prop_assert_eq!(check.run(&snapshot).status, if fresh { Status::Met } else { Status::NotMet });
     }
+
+    /// V-242415 fails exactly when some pod takes a Secret through its environment, by `env` or `envFrom`, in any of its
+    /// containers, however the pods are made; and the evidence names every such variable.
+    #[test]
+    fn secrets_in_the_environment_are_found_wherever_they_are(
+        pods in prop::collection::vec(prop::collection::vec((0u8..3, any::<bool>(), any::<bool>()), 1..4), 0..6)
+    ) {
+        let mut items = Vec::new();
+        let mut expected = Vec::new();
+        for (i, containers) in pods.iter().enumerate() {
+            let mut list = Vec::new();
+            for (j, (kind, secret_env, secret_from)) in containers.iter().enumerate() {
+                let name = format!("c{j}");
+                let env = if *secret_env {
+                    expected.push(format!("{name}:S{i}"));
+                    serde_json::json!([{"name": format!("S{i}"), "valueFrom": {"secretKeyRef": {"name": "s", "key": "k"}}},
+                                       {"name": "PLAIN", "value": "x"}])
+                } else {
+                    serde_json::json!([{"name": "PLAIN", "value": "x"}])
+                };
+                let from = if *secret_from {
+                    expected.push(format!("{name}:envFrom"));
+                    serde_json::json!([{"secretRef": {"name": "s"}}, {"configMapRef": {"name": "m"}}])
+                } else {
+                    serde_json::json!([{"configMapRef": {"name": "m"}}])
+                };
+                list.push((["containers", "initContainers", "ephemeralContainers"][*kind as usize],
+                           serde_json::json!({"name": name, "env": env, "envFrom": from})));
+            }
+            let mut spec = serde_json::Map::new();
+            for (key, c) in list {
+                spec.entry(key).or_insert_with(|| serde_json::json!([])).as_array_mut().unwrap().push(c);
+            }
+            items.push(serde_json::json!({"kind": "Pod", "metadata": {"namespace": "app", "name": format!("p{i}")},
+                                          "spec": spec}));
+        }
+        let cluster = u7s_check::cluster::parse(&serde_json::json!({"kind": "List", "items": items}).to_string()).unwrap();
+        let found: Vec<String> = cluster.pods.iter().flat_map(|p| p.env_secrets.clone()).collect();
+        let mut found_sorted = found.clone();
+        found_sorted.sort();
+        let mut expected_sorted = expected.clone();
+        expected_sorted.sort();
+        prop_assert_eq!(found_sorted, expected_sorted);
+        let snapshot = Snapshot { cluster: Some(cluster), ..Default::default() };
+        let check = checks().iter().find(|c| c.rule.vuln == "V-242415").unwrap();
+        prop_assert_eq!(check.run(&snapshot).status, if expected.is_empty() { Status::Met } else { Status::NotMet });
+    }
 }
