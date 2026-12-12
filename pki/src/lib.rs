@@ -252,6 +252,16 @@ pub fn control_plane(name: &str, ip: &str) -> Vec<Leaf> {
             Usage::Client,
             &[],
         ),
+        // The cluster's own bootstrap (cluster-bootstrap), an administrator by group but a name of its own: the one
+        // that may put the cluster's components into kube-system (the u7s-system-namespace-components policy).
+        leaf(
+            "cluster-bootstrap",
+            CLUSTER,
+            "u7s:cluster-bootstrap",
+            &[ADMIN_GROUP],
+            Usage::Client,
+            &[],
+        ),
         leaf(
             "controller-manager-client",
             CLUSTER,

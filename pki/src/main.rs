@@ -120,9 +120,14 @@ const SERVICE_ORDER: [&str; 7] = [
 
 /// `kubectl` as the administrator, on the node; its output.
 fn kubectl(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    kubectl_as(dir, "admin.conf", args)
+}
+
+/// `kubectl` with the kubeconfig `conf` in `dir`; its output.
+fn kubectl_as(dir: &std::path::Path, conf: &str, args: &[&str]) -> Result<String> {
     let out = std::process::Command::new("kubectl")
         .arg("--kubeconfig")
-        .arg(dir.join("admin.conf"))
+        .arg(dir.join(conf))
         .args(args)
         .output()?;
     anyhow::ensure!(
@@ -133,6 +138,10 @@ fn kubectl(dir: &std::path::Path, args: &[&str]) -> Result<String> {
     );
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
+
+/// The cluster's own bootstrap's kubeconfig: kube-system's workloads are changed by it alone (the
+/// u7s-system-namespace-components policy).
+const BOOTSTRAP: &str = "cluster-bootstrap.conf";
 
 /// The cluster's own workloads (kube-system's), started again and waited for: they read the cluster's CA bundle anew,
 /// which the new CA has been in for a day, before it signs. CoreDNS reads it once (its client-go is older than 1.36's
@@ -151,7 +160,11 @@ fn restart_cluster_workloads(dir: &std::path::Path) -> Result<()> {
     )?;
     let names: Vec<&str> = names.lines().filter(|l| !l.is_empty()).collect();
     for name in &names {
-        kubectl(dir, &["-n", "kube-system", "rollout", "restart", name])?;
+        kubectl_as(
+            dir,
+            BOOTSTRAP,
+            &["-n", "kube-system", "rollout", "restart", name],
+        )?;
     }
     for name in &names {
         kubectl(
@@ -337,6 +350,11 @@ fn main() -> Result<()> {
             // Each component's kubeconfig: (its file, its user, its certificate).
             let mut configs: Vec<(&str, String, &str)> = vec![
                 ("admin", "kubernetes-admin".into(), "admin"),
+                (
+                    "cluster-bootstrap",
+                    "u7s:cluster-bootstrap".into(),
+                    "cluster-bootstrap",
+                ),
                 (
                     "controller-manager",
                     "system:kube-controller-manager".into(),

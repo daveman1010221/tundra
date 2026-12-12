@@ -752,6 +752,92 @@
                 matchLabels: { pod-security.kubernetes.io/enforce: privileged }
         '';
 
+        # The cluster's other admission policies (Kubernetes STIG), CEL in the API server, no webhook:
+        # - no Secret through a container's environment, in any namespace (V-242415): a Secret is mounted as a file;
+        # - nothing of the user's in default, kube-public or kube-node-lease (V-242383), but the API server's own
+        #   kubernetes Service;
+        # - only the cluster's own bootstrap (u7s:cluster-bootstrap) and controllers (kube-system's service accounts,
+        #   the controller manager acting as each) create or change workloads in kube-system (V-242417).
+        # A privileged host port (V-242414) needs no policy of its own: Pod Security refuses every host port, restricted
+        # and the named extras alike.
+        systemNamespacesPolicies = pkgs.writeText "system-namespaces.yaml" ''
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicy
+          metadata: { name: u7s-no-secrets-in-env }
+          spec:
+            failurePolicy: Fail
+            matchConstraints:
+              resourceRules:
+                - apiGroups: [""]
+                  apiVersions: [v1]
+                  operations: [CREATE, UPDATE]
+                  resources: [pods, pods/ephemeralcontainers]
+            validations:
+              # Each list on its own: the API server types containers, init and ephemeral containers apart, and a
+              # list of one joined to another does not type-check.
+              - expression: >-
+                  object.spec.containers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
+                  && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
+                  && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
+                message: "u7s-no-secrets-in-env: a Secret through a container's environment is refused (Kubernetes STIG V-242415); mount it as a file"
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicyBinding
+          metadata: { name: u7s-no-secrets-in-env }
+          spec: { policyName: u7s-no-secrets-in-env, validationActions: [Deny] }
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicy
+          metadata: { name: u7s-system-namespaces-empty }
+          spec:
+            failurePolicy: Fail
+            matchConstraints:
+              namespaceSelector:
+                matchExpressions:
+                  - { key: kubernetes.io/metadata.name, operator: In, values: [default, kube-public, kube-node-lease] }
+              resourceRules:
+                - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods, services, replicationcontrollers] }
+                - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
+                - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE], resources: [jobs, cronjobs] }
+                - { apiGroups: [autoscaling], apiVersions: ["*"], operations: [CREATE], resources: [horizontalpodautoscalers] }
+            validations:
+              - expression: "request.namespace == 'default' && request.kind.kind == 'Service' && object.metadata.name == 'kubernetes'"
+                messageExpression: >-
+                  'u7s-system-namespaces-empty: nothing of the user\'s in ' + request.namespace
+                  + ' (Kubernetes STIG V-242383); give it a namespace of its own'
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicyBinding
+          metadata: { name: u7s-system-namespaces-empty }
+          spec: { policyName: u7s-system-namespaces-empty, validationActions: [Deny] }
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicy
+          metadata: { name: u7s-system-namespace-components }
+          spec:
+            failurePolicy: Fail
+            matchConstraints:
+              namespaceSelector:
+                matchExpressions:
+                  - { key: kubernetes.io/metadata.name, operator: In, values: [kube-system] }
+              resourceRules:
+                - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, replicationcontrollers] }
+                - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
+                - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [jobs, cronjobs] }
+            validations:
+              - expression: >-
+                  request.userInfo.username == 'u7s:cluster-bootstrap'
+                  || request.userInfo.username.startsWith('system:serviceaccount:kube-system:')
+                messageExpression: >-
+                  'u7s-system-namespace-components: only the cluster\'s own components go into kube-system (Kubernetes STIG
+                  V-242417), not ' + request.userInfo.username + '\'s'
+          ---
+          apiVersion: admissionregistration.k8s.io/v1
+          kind: ValidatingAdmissionPolicyBinding
+          metadata: { name: u7s-system-namespace-components }
+          spec: { policyName: u7s-system-namespace-components, validationActions: [Deny] }
+        '';
+
         cniConfig = pkgs.writeText "10-u7s.conflist.in" ''
           {
             "cniVersion": "1.0.0",
@@ -1018,7 +1104,9 @@
           done
           kubectl --kubeconfig "$super" apply -f ${clusterAdminsBinding}
           rm -f "$super"
-          kubectl --kubeconfig /etc/kubernetes/admin.conf apply -f /var/lib/cluster-bootstrap/
+          # As the cluster's own bootstrap, not its administrator: the one name that may put components into kube-system.
+          ${waitFor "/etc/kubernetes/cluster-bootstrap.conf"}
+          kubectl --kubeconfig /etc/kubernetes/cluster-bootstrap.conf apply -f /var/lib/cluster-bootstrap/
         '';
 
         # ── boot step: prepare ────────────────────────────────────────────────
@@ -1188,6 +1276,7 @@
             mkdir -p var/lib/cluster-bootstrap var/lib/etcd
             cp ${kubeDNSServiceManifest} var/lib/cluster-bootstrap/kube-dns-service.yaml
             cp ${podSecurityExtras} var/lib/cluster-bootstrap/pod-security-extras.yaml
+            cp ${systemNamespacesPolicies} var/lib/cluster-bootstrap/system-namespaces.yaml
             cp ${kubeNftpolicy}/share/kube-nftpolicy/rbac.yaml var/lib/cluster-bootstrap/kube-nftpolicy-rbac.yaml
 
             # ── CoreDNS, a Deployment ──────────────────────────────────────────

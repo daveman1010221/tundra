@@ -298,6 +298,47 @@ EOF
     fi
 }
 
+# The cluster's other admission policies, each refusal named by the policy that made it (server-side dry runs): no
+# Secret through a container's environment (u7s-no-secrets-in-env, V-242415); nothing of the user's in default,
+# kube-public or kube-node-lease (u7s-system-namespaces-empty, V-242383); only the cluster's own bootstrap and
+# controllers put workloads into kube-system (u7s-system-namespace-components, V-242417); and no privileged host port
+# (V-242414, refused by Pod Security).
+test_admission_policies() {
+    local problems="" said
+    refused_by() { # refused_by <policy> <namespace> <manifest>: refused, and by that policy
+        said=$(kin -n "$2" apply --dry-run=server -f - 2>&1 <<<"$3")
+        grep -q "$1" <<<"$said"
+    }
+    local sc='{ allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }'
+    local podsc='{ runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }'
+    pod() { # pod <namespace> <container extra, as YAML flow>
+        printf 'apiVersion: v1\nkind: Pod\nmetadata: { name: probe, namespace: %s }\nspec:\n  securityContext: %s\n  containers:\n    - { name: c, image: %s, imagePullPolicy: Never, command: [sleep, infinity], securityContext: %s%s }\n' \
+            "$1" "$podsc" "$image" "$sc" "${2:+, $2}"
+    }
+    refused_by u7s-no-secrets-in-env "$ns" "$(pod "$ns" 'env: [ { name: T, valueFrom: { secretKeyRef: { name: t-secret, key: token } } } ]')" \
+        || problems+="a Secret through env not refused by u7s-no-secrets-in-env ($said); "
+    refused_by u7s-no-secrets-in-env "$ns" "$(pod "$ns" 'envFrom: [ { secretRef: { name: t-secret } } ]')" \
+        || problems+="a Secret through envFrom not refused ($said); "
+    refused_by u7s-system-namespaces-empty default "$(pod default)" \
+        || problems+="a pod in default not refused by u7s-system-namespaces-empty ($said); "
+    refused_by u7s-system-namespaces-empty kube-public \
+        "$(printf 'apiVersion: v1\nkind: Service\nmetadata: { name: probe, namespace: kube-public }\nspec: { ports: [ { port: 80 } ] }\n')" \
+        || problems+="a Service in kube-public not refused ($said); "
+    refused_by u7s-system-namespace-components kube-system "$(pod kube-system)" \
+        || problems+="the administrator's pod in kube-system not refused by u7s-system-namespace-components ($said); "
+    refused_by "hostPort" "$ns" "$(pod "$ns" 'ports: [ { containerPort: 80, hostPort: 80 } ]')" \
+        || problems+="a host port below 1024 not refused ($said); "
+    # Every policy type-checks: a warning is an expression the API server could not check, though it may still run.
+    local warned
+    warned=$(k get validatingadmissionpolicy -o json | jq -r '.items[] | select(.status.typeChecking.expressionWarnings) | .metadata.name' | tr '\n' ' ')
+    [ -z "$warned" ] || problems+="type-checking warnings in: $warned; "
+    if [ -z "$problems" ]; then
+        pass "admission: no Secret in an environment, nothing in the system namespaces but the cluster's own, no privileged host port"
+    else
+        fail "admission policies" "$problems"
+    fi
+}
+
 # A pod's CPU resized in place (the resize subresource), and the kubelet applying it to the running container, unrestarted.
 test_resize() {
     kin apply -f - >/dev/null <<EOF
@@ -395,6 +436,7 @@ test_kubelet_refuses_anonymous
 test_secret_encrypted
 test_audit
 test_pod_security
+test_admission_policies
 test_key_exchange
 test_resize
 test_supervisor_keeps_restarting
