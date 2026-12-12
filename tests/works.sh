@@ -3,19 +3,24 @@
 # through the API server, as a user of the cluster would. Run by `just check` against its throwaway node, after the
 # test image (`nix build .#test-image`) is loaded into the node's containerd.
 #
-#   tests/works.sh <node container>
+#   tests/works.sh <container running kubectl> [<container running a kubelet>]
+#
+# On a single node both are that node. On a cluster, kubectl runs on the control plane, and the kubelet's container is
+# a worker: its kubelet is probed, and it is the node restarted. SERVER_HOST and CLIENT_HOST (node names) put the server
+# and the client pod on given nodes, so that on a cluster their traffic crosses from one node to another.
 #
 # Prints PASS or FAIL for each test and exits non-zero if any failed. It leaves the namespace u7s-test behind only if a
 # test failed, for a look.
 set -uo pipefail
 
-node=$1
+control=$1
+node=${2:-$1}
 ns=u7s-test
 image=docker.io/library/nix-usernetes-test:latest
 failed=0
 
-k() { podman exec "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
-kin() { podman exec -i "$node" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+k() { podman exec "$control" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+kin() { podman exec -i "$control" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 pass() { echo "  PASS  $1"; }
 fail() { echo "  FAIL  $1: $2"; failed=1; }
 
@@ -24,6 +29,11 @@ in_client() { k -n "$ns" exec t-client -- "$@" 2>&1; }
 
 # The server answers "ok" to every connection on 8080; the client only waits; a third pod prints what it was given.
 setup() {
+    # Unless told, both pods go to the first node: on a single node, the only one.
+    local first
+    first=$(k get nodes -o jsonpath='{.items[0].metadata.name}')
+    server_host=${SERVER_HOST:-$first}
+    client_host=${CLIENT_HOST:-$first}
     k delete namespace "$ns" --ignore-not-found --wait=true >/dev/null 2>&1
     k create namespace "$ns" >/dev/null
     kin apply -f - >/dev/null <<EOF
@@ -31,6 +41,7 @@ apiVersion: v1
 kind: Pod
 metadata: { name: t-server, namespace: $ns, labels: { app: server } }
 spec:
+  nodeSelector: { kubernetes.io/hostname: $server_host }
   containers:
     - name: server
       image: $image
@@ -49,6 +60,7 @@ apiVersion: v1
 kind: Pod
 metadata: { name: t-client, namespace: $ns, labels: { app: client } }
 spec:
+  nodeSelector: { kubernetes.io/hostname: $client_host }
   containers:
     - name: client
       image: $image
@@ -154,7 +166,7 @@ test_exec_and_logs() {
 
 test_port_forward() {
     local out
-    out=$(podman exec "$node" bash -c "
+    out=$(podman exec "$control" bash -c "
         kubectl --kubeconfig /etc/kubernetes/admin.conf -n $ns port-forward pod/t-server 18080:8080 >/dev/null 2>&1 &
         pf=\$!
         for _ in \$(seq 1 20); do

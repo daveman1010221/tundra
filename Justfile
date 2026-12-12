@@ -190,6 +190,61 @@ check keep="":
     tests/works.sh $name || status=1
     exit $status
 
+# Check a throwaway cluster (tests/cluster.dhall: `u7t`, a control plane and two workers, apiserver on 7543), built
+# from this checkout, as `just check` checks a single node: every node against the STIG, then the works-tests with the
+# server on one worker and its client on the other, so their traffic crosses nodes. Removed after (`keep` leaves it).
+check-cluster keep="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    topology=tests/cluster.dhall
+    # cluster.sh falls back to cluster.dhall (u7c) without a topology, and reset wipes the cluster it names: be sure
+    # of the name before anything runs.
+    name=$(dhall-to-json --file $topology | jq -r .name)
+    [ "$name" = u7t ] || { echo "tests/cluster.dhall names '$name', not u7t: refusing"; exit 1; }
+    cp_image=localhost/nix-usernetes-control-plane:check worker_image=localhost/nix-usernetes-worker:check
+    c() { TOPOLOGY=$topology CP_IMAGE=$cp_image WORKER_IMAGE=$worker_image ./cluster.sh "$@"; }
+    nix build .#control-plane-image -o result-control-plane-image-check
+    nix build .#worker-image -o result-worker-image-check
+    nix build .#u7s-check -o result-u7s-check
+    nix build .#test-image -o result-test-image
+    store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
+    skopeo copy --quiet docker-archive:result-control-plane-image-check "containers-storage:[$store]$cp_image"
+    skopeo copy --quiet docker-archive:result-worker-image-check "containers-storage:[$store]$worker_image"
+    c reset >/dev/null 2>&1 || true
+    if [ -z "{{keep}}" ]; then trap "TOPOLOGY=$topology ./cluster.sh reset >/dev/null 2>&1" EXIT; fi
+    c up >/dev/null
+    c init >/dev/null
+    mkdir -p check-results
+    stamp=$(date -u +%Y%m%dT%H%M%SZ)
+    status=0
+    # Each node against the STIG, once what it runs is running: the control plane's apiserver, a worker's kubelet.
+    for n in cp w1 w2; do
+        pid=$(podman inspect -f '{{{{.State.Pid}}' $name-$n)
+        rule=V-242391; [ $n = cp ] && rule=V-242390
+        for i in $(seq 1 90); do
+            if { result-u7s-check/bin/u7s-check --pid "$pid" --format json || true; } \
+                | jq -e --arg r $rule '.[] | select(.vuln == $r) | .evidence | test("this node runs no") | not' >/dev/null 2>&1; then
+                break
+            fi
+            if [ "$i" -eq 90 ]; then echo "$name-$n did not start its components; see: podman logs $name-$n"; exit 1; fi
+            sleep 2
+        done
+        echo "== $name-$n"
+        result-u7s-check/bin/u7s-check --pid "$pid" --format json > "check-results/$stamp-$n.json" || status=1
+        result-u7s-check/bin/u7s-check --pid "$pid" | tee "check-results/$stamp-$n.txt" | tail -1 || true
+    done
+    echo "Findings: check-results/$stamp-{cp,w1,w2}.txt and .json"
+    echo "Checking that the cluster works..."
+    for w in w1 w2; do
+        just _prepull-images $name-$w >/dev/null
+        podman exec -i $name-$w ctr -n k8s.io images import - < result-test-image >/dev/null
+    done
+    k() { podman exec $name-cp kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+    for i in $(seq 1 60); do k -n kube-system get deploy coredns >/dev/null 2>&1 && break; sleep 2; done
+    k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || echo "  CoreDNS is not ready"
+    SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
+    exit $status
+
 # ── private bootstrap steps ──────────────────────────────────────────────────
 
 _check-running container=CONTAINER:
