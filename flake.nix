@@ -382,8 +382,11 @@
             KubeletInUserNamespace: true
           failSwapOn: false
           cgroupDriver: cgroupfs
-          cgroupsPerQOS: false
-          enforceNodeAllocatable: []
+          # Each pod in a cgroup of its own, under its QoS class's, in the node's delegated cgroup tree (every controller
+          # is delegated to it at boot): what pod-level limits, in-place resize and eviction act on. Without them the
+          # kubelet has no pod cgroup to read, and 1.37's in-place resize dereferences the CPU quota it never read.
+          cgroupsPerQOS: true
+          enforceNodeAllocatable: [pods]
           # The kubelet limits registry requests to 5 a second with a burst of 10, and a pull policy of Always makes one for every container
           # that starts: 24 pods at once are throttled ("pull QPS exceeded"), retried with a backoff, and take 18 s to run instead of 1.3 s.
           # This node pulls from a registry on its own host, so there is nothing to protect: 0 is no limit.

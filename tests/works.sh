@@ -187,6 +187,41 @@ test_kubelet_refuses_anonymous() {
     esac
 }
 
+# A pod's CPU resized in place (the resize subresource), and the kubelet applying it to the running container, unrestarted.
+test_resize() {
+    kin apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: t-resize, namespace: $ns }
+spec:
+  nodeSelector: { kubernetes.io/hostname: $server_host }
+  containers:
+    - name: c
+      image: $image
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      resources: { requests: { cpu: 10m }, limits: { cpu: 100m } }
+EOF
+    k -n "$ns" wait --for=condition=Ready pod/t-resize --timeout=120s >/dev/null 2>&1
+    k -n "$ns" patch pod t-resize --subresource resize --type merge \
+        -p '{"spec":{"containers":[{"name":"c","resources":{"requests":{"cpu":"20m"},"limits":{"cpu":"200m"}}}]}}' >/dev/null 2>&1
+    local applied="" restarts="" ready=""
+    for _ in $(seq 1 30); do
+        applied=$(k -n "$ns" get pod t-resize -o jsonpath='{.status.containerStatuses[0].resources.limits.cpu}' 2>/dev/null)
+        [ "$applied" = 200m ] && break
+        sleep 2
+    done
+    restarts=$(k -n "$ns" get pod t-resize -o jsonpath='{.status.containerStatuses[0].restartCount}' 2>/dev/null)
+    sleep 5
+    ready=$(k get node "$server_host" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+    if [ "$applied" = 200m ] && [ "$restarts" = 0 ] && [ "$ready" = True ]; then
+        pass "a pod's CPU is resized in place, and its node stays Ready"
+    else
+        fail "resize" "limit applied: '${applied}', restarts: '${restarts}', node $server_host Ready: '${ready}'"
+    fi
+    k -n "$ns" delete pod t-resize --wait=false >/dev/null 2>&1
+}
+
 test_restart() {
     podman restart --time 30 "$node" >/dev/null
     local up=no
@@ -215,6 +250,7 @@ test_network_policy
 test_exec_and_logs
 test_port_forward
 test_kubelet_refuses_anonymous
+test_resize
 test_restart
 [ "$failed" -eq 0 ] && k delete namespace "$ns" --wait=false >/dev/null 2>&1
 exit "$failed"
