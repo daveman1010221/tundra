@@ -957,6 +957,69 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-008",
+            rule: "U7S-008",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "The API server encrypts Secrets at rest with AES-GCM or KMS, from an owner-only configuration.",
+            ccis: &["CCI-001199", "CCI-002475"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component("kube-apiserver") else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            let Some(path) = apiserver
+                .flags()
+                .get("encryption-provider-config")
+                .map(str::to_string)
+            else {
+                return (Status::NotMet, "the API server has no --encryption-provider-config: Secrets are stored as they are".to_string());
+            };
+            let Some(encryption) = &s.encryption else {
+                return (
+                    Status::NotMet,
+                    format!("{path} does not read as an encryption configuration"),
+                );
+            };
+            let first = encryption
+                .providers
+                .first()
+                .map(String::as_str)
+                .unwrap_or("none");
+            let mut faults = Vec::new();
+            if !matches!(first, "aesgcm" | "kms") {
+                faults.push(format!(
+                    "Secrets are written by {first}, not AES-GCM or KMS"
+                ));
+            }
+            if encryption.providers.iter().any(|p| p == "secretbox") {
+                faults.push("secretbox (XSalsa20-Poly1305) is not FIPS-approved".to_string());
+            }
+            if encryption.mode & 0o077 != 0 {
+                faults.push(format!(
+                    "{path} is mode {:o}, readable beyond its owner",
+                    encryption.mode
+                ));
+            }
+            if faults.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "Secrets written by {first} ({}), from {path}, mode {:o}",
+                        encryption.providers.join(", then "),
+                        encryption.mode
+                    ),
+                )
+            } else {
+                (Status::NotMet, faults.join("; "))
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -1065,6 +1128,7 @@ mod tests {
                         "--tls-min-version=VersionTLS13",
                         "--request-timeout=60s",
                         "--kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt",
+                        "--encryption-provider-config=/etc/kubernetes/pki/encryption.yaml",
                     ],
                 ),
                 process(
@@ -1097,6 +1161,10 @@ mod tests {
             kubelet_serving: Some(cert("node", &[], KUBELET_SERVING_CA)),
             // A day into the certificates' seven.
             now: 86_400,
+            encryption: Some(crate::snapshot::Encryption {
+                mode: 0o600,
+                providers: vec!["aesgcm".into(), "identity".into()],
+            }),
         }
     }
 
@@ -1302,6 +1370,28 @@ mod tests {
             p.go_build = None;
         }
         assert_eq!(check.run(&snapshot).status, Status::NotApplicable);
+    }
+
+    #[test]
+    fn secrets_written_unencrypted_by_secretbox_or_from_a_readable_file_are_named() {
+        let mut snapshot = hardened();
+        let check = checks().iter().find(|c| c.rule.vuln == "U7S-008").unwrap();
+        assert_eq!(check.run(&snapshot).status, Status::Met);
+        snapshot.encryption = Some(crate::snapshot::Encryption {
+            mode: 0o644,
+            providers: vec!["identity".into(), "secretbox".into()],
+        });
+        let finding = check.run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        for said in ["written by identity", "secretbox", "mode 644"] {
+            assert!(
+                finding.evidence.contains(said),
+                "{said}: {}",
+                finding.evidence
+            );
+        }
+        snapshot.encryption = None;
+        assert_eq!(check.run(&snapshot).status, Status::NotMet);
     }
 
     #[test]

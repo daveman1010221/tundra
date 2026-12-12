@@ -32,6 +32,24 @@ pub const CA_DAYS: i64 = 730;
 /// hourly; the cluster's own workloads are restarted by the rotation).
 pub const ROTATION_DWELL: Duration = Duration::days(1);
 
+/// The API server's encryption configuration for Secrets at rest, beside the PKI (it holds keys: owner-only). JSON,
+/// which the API server reads as it reads YAML.
+pub const ENCRYPTION: &str = "encryption.yaml";
+
+/// The name of the key every Secret was last rewritten under, beside it: a name, never a key.
+pub const ENCRYPTION_REWRITTEN: &str = "encryption.rewritten";
+
+/// How long an encryption key encrypts before a new one does: a week. Kubernetes's AES-GCM provider draws a random
+/// nonce for every write, so a key must be rotated before it has encrypted too many.
+pub const ENCRYPTION_KEY_DAYS: i64 = 7;
+
+/// An AES-GCM key of the API server's: its name (`key-<unix seconds made>`) and the key, base64.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncryptionKey {
+    pub name: String,
+    pub secret: String,
+}
+
 /// A step of a CA's rotation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -301,6 +319,120 @@ pub struct Pki {
 impl Pki {
     pub fn new(root: impl Into<PathBuf>) -> Pki {
         Pki { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The API server's encryption keys, newest (the one that encrypts) first.
+    pub fn encryption_keys(&self) -> Result<Vec<EncryptionKey>> {
+        let text = fs::read_to_string(self.root.join(ENCRYPTION))?;
+        let config: serde_json::Value =
+            serde_json::from_str(&text).context("the encryption configuration does not read")?;
+        let keys = config["resources"][0]["providers"][0]["aesgcm"]["keys"].clone();
+        serde_json::from_value(keys).context("the encryption configuration names no AES-GCM keys")
+    }
+
+    fn write_encryption(&self, keys: &[EncryptionKey]) -> Result<()> {
+        let config = serde_json::json!({
+            "apiVersion": "apiserver.config.k8s.io/v1",
+            "kind": "EncryptionConfiguration",
+            "resources": [{
+                "resources": ["secrets"],
+                // AES-GCM encrypts what is written; identity reads what was stored before encryption, until rewritten.
+                "providers": [{ "aesgcm": { "keys": keys } }, { "identity": {} }],
+            }],
+        });
+        write(
+            &self.root.join(ENCRYPTION),
+            &serde_json::to_string_pretty(&config)?,
+            0o600,
+        )
+    }
+
+    /// A new AES-256 key, named for `now`, from the kernel's random source.
+    fn new_encryption_key(now: OffsetDateTime) -> Result<EncryptionKey> {
+        use std::io::Read;
+        let mut bytes = [0u8; 32];
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(EncryptionKey {
+            name: format!("key-{}", now.unix_timestamp()),
+            secret: base64(&bytes),
+        })
+    }
+
+    /// The encryption configuration, made with one key if it is not there; whether it was made.
+    pub fn ensure_encryption(&self, now: OffsetDateTime) -> Result<bool> {
+        if self.root.join(ENCRYPTION).exists() {
+            return Ok(false);
+        }
+        self.write_encryption(&[Self::new_encryption_key(now)?])?;
+        Ok(true)
+    }
+
+    /// Whether a new key is due at `now`: the one that encrypts is a week old (or `now_regardless`), and no rotation is
+    /// under way (one is finished before another begins).
+    pub fn encryption_due(&self, now: OffsetDateTime, now_regardless: bool) -> Result<bool> {
+        if self.rewrite_pending()? {
+            return Ok(false);
+        }
+        let keys = self.encryption_keys()?;
+        let made = keys
+            .first()
+            .and_then(|k| k.name.strip_prefix("key-"))
+            .and_then(|t| t.parse::<i64>().ok())
+            .unwrap_or(i64::MIN);
+        Ok(now_regardless
+            || now.unix_timestamp() - made >= Duration::days(ENCRYPTION_KEY_DAYS).whole_seconds())
+    }
+
+    /// A new key put first, to encrypt what is written from now; the old one kept second, to read what it encrypted.
+    pub fn add_encryption_key(&self, now: OffsetDateTime) -> Result<()> {
+        let mut keys = self.encryption_keys()?;
+        let mut key = Self::new_encryption_key(now)?;
+        if keys.iter().any(|k| k.name == key.name) {
+            key.name = format!("key-{}", now.unix_timestamp() + 1);
+        }
+        keys.insert(0, key);
+        self.write_encryption(&keys)
+    }
+
+    /// The name of the key every Secret was last rewritten under, if they have been.
+    pub fn rewritten_under(&self) -> Option<String> {
+        fs::read_to_string(self.root.join(ENCRYPTION_REWRITTEN))
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+
+    /// Whether some Secret may still be stored under another key than the first, or unencrypted.
+    pub fn rewrite_pending(&self) -> Result<bool> {
+        let first = self.encryption_keys()?.into_iter().next().map(|k| k.name);
+        Ok(first != self.rewritten_under())
+    }
+
+    /// Every Secret rewritten under the first key: recorded, by its name.
+    pub fn mark_rewritten(&self) -> Result<()> {
+        let first = self
+            .encryption_keys()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow!("no encryption key"))?;
+        write(
+            &self.root.join(ENCRYPTION_REWRITTEN),
+            &format!("{}\n", first.name),
+            0o644,
+        )
+    }
+
+    /// Every key but the first dropped, once nothing is stored under them.
+    pub fn drop_old_encryption_keys(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.rewrite_pending()?,
+            "Secrets are not yet all rewritten under the first key"
+        );
+        let keys = self.encryption_keys()?;
+        self.write_encryption(&keys[..1])
     }
 
     pub fn path(&self, file: &str, ext: &str) -> PathBuf {

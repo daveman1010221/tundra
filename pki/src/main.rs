@@ -19,6 +19,71 @@ use u7s_pki::{
     node, services_for, write,
 };
 
+/// The API server restarted through vigil, and waited for until it is ready (two minutes at most).
+fn restart_apiserver(dir: &std::path::Path) -> Result<()> {
+    let status = std::process::Command::new("vigil")
+        .args(["services", "restart", "kube-apiserver"])
+        .status()?;
+    anyhow::ensure!(status.success(), "vigil could not restart kube-apiserver");
+    for _ in 0..60 {
+        if kubectl(dir, &["get", "--raw", "/readyz"]).is_ok() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    anyhow::bail!("kube-apiserver was not ready two minutes after its restart")
+}
+
+/// Secrets at rest, on a node that runs the API server: its encryption configuration made if need be; a new key put
+/// first once the one that encrypts is a week old (or `now_regardless`); and, on a running node (`live`), every Secret
+/// rewritten under the first key, recorded, and the old key dropped. A rewrite that fails is tried again at the next
+/// run, both keys kept meanwhile, so every Secret stays readable.
+fn secrets_at_rest(
+    pki: &Pki,
+    dir: &std::path::Path,
+    now: OffsetDateTime,
+    now_regardless: bool,
+    live: bool,
+) -> Result<()> {
+    if pki.ensure_encryption(now)? {
+        println!("encryption: a key made");
+        if live {
+            restart_apiserver(dir)?;
+        }
+    }
+    if pki.encryption_due(now, now_regardless)? {
+        pki.add_encryption_key(now)?;
+        println!("encryption: a new key encrypts");
+        if live {
+            restart_apiserver(dir)?;
+        }
+    }
+    if live && pki.rewrite_pending()? {
+        let secrets = kubectl(dir, &["get", "secrets", "--all-namespaces", "-o", "json"])?;
+        let mut replace = std::process::Command::new("kubectl")
+            .arg("--kubeconfig")
+            .arg(dir.join("admin.conf"))
+            .args(["replace", "-f", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()?;
+        std::io::Write::write_all(replace.stdin.as_mut().unwrap(), secrets.as_bytes())?;
+        drop(replace.stdin.take());
+        anyhow::ensure!(
+            replace.wait()?.success(),
+            "the Secrets could not all be rewritten; tried again next run"
+        );
+        pki.mark_rewritten()?;
+        println!("encryption: every Secret rewritten under the new key");
+        if pki.encryption_keys()?.len() > 1 {
+            pki.drop_old_encryption_keys()?;
+            restart_apiserver(dir)?;
+            println!("encryption: the old key dropped");
+        }
+    }
+    Ok(())
+}
+
 /// The node's services in the order they are restarted: what serves before what calls it.
 const SERVICE_ORDER: [&str; 7] = [
     "etcd",
@@ -220,6 +285,10 @@ fn main() -> Result<()> {
                 );
                 println!("restarted {}", services.join(", "));
             }
+            // Secrets at rest, where the API server runs (its certificate is this node's own).
+            if scope == Scope::Own && pki.issued()?.iter().any(|l| l.file == "apiserver") {
+                secrets_at_rest(&pki, &args.dir, now, rotate_now, restart)?;
+            }
         }
         Command::Init {
             role,
@@ -230,6 +299,7 @@ fn main() -> Result<()> {
             let _held = pki.lock()?;
             pki.ensure_cas(now)?;
             pki.ensure_service_account_key()?;
+            pki.ensure_encryption(now)?;
             let mut leaves = control_plane(&name, &ip);
             if role == Role::Single {
                 leaves.extend(node(&name, &ip, ""));

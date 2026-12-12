@@ -295,6 +295,7 @@
         apiserverRun = pkgs.writeShellScriptBin "u7s-kube-apiserver" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/pki/apiserver.crt"}
+          ${waitFor "/etc/kubernetes/pki/encryption.yaml"}
           ${nodeIp}
           exec ${kubernetes.apiserver}/bin/kube-apiserver \
             --advertise-address="$NODE_IP" \
@@ -309,6 +310,7 @@
             --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt \
             --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key \
             --etcd-servers=https://127.0.0.1:2379 \
+            --encryption-provider-config=/etc/kubernetes/pki/encryption.yaml \
             --kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt \
             --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt \
             --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key \

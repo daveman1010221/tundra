@@ -42,6 +42,18 @@ pub struct Snapshot {
     pub kubelet_serving: Option<Certificate>,
     /// When the snapshot was taken, in seconds since the epoch: what a certificate's life is judged against.
     pub now: i64,
+    /// The API server's encryption of Secrets at rest, from the file its `--encryption-provider-config` names: never
+    /// its keys.
+    pub encryption: Option<Encryption>,
+}
+
+/// How the API server stores Secrets, as its encryption configuration says: what the checks need, and no key.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Encryption {
+    /// The file's permission bits.
+    pub mode: u32,
+    /// The providers for Secrets, in order (`aesgcm`, `identity`): the first encrypts what is written.
+    pub providers: Vec<String>,
 }
 
 /// A file under the node's PKI directory.

@@ -190,13 +190,13 @@ check keep="":
     # Renewal must leave the node working: every certificate renewed, its services restarted, and the tests again.
     echo "Renewing every certificate, then checking that the node works again..."
     podman exec $name u7s-pki renew --force --restart | tail -1 | sed 's/^/  /'
-    for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    just _settle $name $name
     tests/works.sh $name || status=1
     # And a rotation of every CA (trust, sign, drop, each step at once), and the tests again.
-    echo "Rotating every CA, then checking that the node works again..."
+    echo "Rotating every CA and the encryption key, then checking that the node works again..."
     for step in trust sign drop; do
         podman exec $name u7s-pki renew --rotate-now --restart | grep '^rotated ca:' | sed 's/^/  /'
-        for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+        just _settle $name $name
     done
     tests/works.sh $name || status=1
     exit $status
@@ -260,14 +260,14 @@ check-cluster keep="":
     # carried to them), their services restarted, and the tests again.
     echo "Renewing every certificate, then checking that the cluster works again..."
     c renew --force | sed 's/^/  /'
-    for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    just _settle $name-cp $name-w1 $name-w2
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
     # And a rotation of every CA (trust, sign, drop, each step at once, carried to the workers after each), and the
     # tests again.
-    echo "Rotating every CA, then checking that the cluster works again..."
+    echo "Rotating every CA and the encryption key, then checking that the cluster works again..."
     for step in trust sign drop; do
         c renew --rotate-now | grep 'rotated ca:\|carried' | sed 's/^/  /'
-        for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+        just _settle $name-cp $name-w1 $name-w2
     done
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
     # The scheduled renewal, run as its timer runs it: it must succeed, and find nothing due right after the above.
@@ -304,6 +304,25 @@ conformance focus="\\[Conformance\\]":
     echo "Conformance against u7t; findings in $out"
     result-e2e-test/bin/e2e.test --kubeconfig kubeconfig-u7t --provider skeleton --report-dir $out \
         --ginkgo.focus '{{focus}}' --ginkgo.timeout 4h --ginkgo.no-color 2>&1 | tee $out/e2e.log
+
+# After a node's services restart (renewal, rotation), what they serve, waited for: the API server ready, every node
+# Ready, and each given node's kube-proxy synced (its healthz answers 200 once its rules are written). Three minutes at
+# most.
+_settle control +nodes:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    k() { podman exec {{control}} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+    for i in $(seq 1 90); do
+        settled=yes
+        k get --raw /readyz >/dev/null 2>&1 || settled=no
+        [ "$(k get nodes --no-headers 2>/dev/null | awk '$2 != "Ready"' | wc -l)" = 0 ] || settled=no
+        for n in {{nodes}}; do
+            [ "$(podman exec $n curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:10256/healthz)" = 200 ] || settled=no
+        done
+        [ $settled = yes ] && exit 0
+        sleep 2
+    done
+    echo "  {{control}} did not settle in three minutes"; exit 1
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
 

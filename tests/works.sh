@@ -187,6 +187,20 @@ test_kubelet_refuses_anonymous() {
     esac
 }
 
+# A Secret as etcd holds it: AES-GCM ciphertext under the API server's encryption key, not its value.
+test_secret_encrypted() {
+    local stored
+    stored=$(podman exec "$control" sh -c "etcdctl --endpoints=https://127.0.0.1:2379 \
+        --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt \
+        --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/$ns/t-secret --print-value-only" 2>&1 \
+        | head -c 64 | tr -c '[:print:]' '.')
+    if [[ "$stored" == k8s:enc:aesgcm:v1:* ]] && [[ "$stored" != *hello-from-secret* ]]; then
+        pass "a Secret is AES-GCM ciphertext in etcd (${stored%%:*}:enc:aesgcm:v1:...)"
+    else
+        fail "Secret at rest" "etcd holds '${stored:0:40}'"
+    fi
+}
+
 # The API server's and the kubelet's key exchange: P-384 is accepted, and a client offering only X25519, or only the
 # X25519MLKEM768 hybrid, is refused (they offer SecP384r1MLKEM1024 and P-384 only).
 test_key_exchange() {
@@ -271,6 +285,7 @@ test_network_policy
 test_exec_and_logs
 test_port_forward
 test_kubelet_refuses_anonymous
+test_secret_encrypted
 test_key_exchange
 test_resize
 test_restart

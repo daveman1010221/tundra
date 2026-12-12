@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use anyhow::{Context, Result};
 
 use crate::certificate::parse_pem;
-use crate::snapshot::{PkiFile, Process, Snapshot};
+use crate::snapshot::{Encryption, PkiFile, Process, Snapshot};
 
 /// Where nix-usernetes keeps the cluster's CA certificate, in every node.
 pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
@@ -110,6 +110,16 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         .filter(|path| !path.is_empty())
         .and_then(|path| fs::read_to_string(in_root(proc_root, reader, path)).ok())
         .and_then(|text| parse_pem(&text).into_iter().next());
+    let encryption = processes
+        .iter()
+        .find(|p| p.program == "kube-apiserver")
+        .and_then(|apiserver| {
+            let path = apiserver
+                .flags()
+                .get("encryption-provider-config")?
+                .to_string();
+            encryption(&in_root(proc_root, apiserver.pid, &path))
+        });
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -121,6 +131,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
+        encryption,
     })
 }
 
@@ -155,6 +166,26 @@ fn walk_pki(dir: &Path, path: &str, out: &mut Vec<PkiFile>) {
 }
 
 /// `path`, as process `pid` sees it.
+/// The API server's encryption configuration at `file`, as the checks need it: its mode and the providers for Secrets,
+/// in order. The keys in it are read with the file and dropped with it, never kept.
+fn encryption(file: &Path) -> Option<Encryption> {
+    let mode = fs::metadata(file).ok()?.permissions().mode() & 0o7777;
+    let config: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let resources = config.get("resources")?.as_sequence()?;
+    let secrets = resources.iter().find(|r| {
+        r.get("resources")
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|names| names.iter().any(|n| n.as_str() == Some("secrets")))
+    })?;
+    let providers = secrets
+        .get("providers")?
+        .as_sequence()?
+        .iter()
+        .filter_map(|p| p.as_mapping()?.keys().next()?.as_str().map(str::to_string))
+        .collect();
+    Some(Encryption { mode, providers })
+}
+
 fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {
     proc_root
         .join(pid.to_string())
