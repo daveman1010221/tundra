@@ -217,6 +217,8 @@ check-cluster keep="":
     c reset >/dev/null 2>&1 || true
     if [ -z "{{keep}}" ]; then trap "TOPOLOGY=$topology ./cluster.sh reset >/dev/null 2>&1" EXIT; fi
     c up >/dev/null
+    timer=nix-usernetes-renew-$name
+    systemctl --user is-active --quiet $timer.timer || { echo "cluster-up scheduled no renewal ($timer.timer)"; exit 1; }
     c init >/dev/null
     mkdir -p check-results
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
@@ -253,6 +255,21 @@ check-cluster keep="":
     c renew --force | sed 's/^/  /'
     for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
+    # The scheduled renewal, run as its timer runs it: it must succeed, and find nothing due right after the above.
+    if systemctl --user start $timer.service; then
+        echo "  PASS  the scheduled renewal runs as its timer runs it ($timer.service)"
+    else
+        echo "  FAIL  the scheduled renewal: journalctl --user -u $timer.service"; status=1
+    fi
+    if [ -z "{{keep}}" ]; then
+        trap - EXIT
+        c reset >/dev/null 2>&1
+        if systemctl --user is-active --quiet $timer.timer; then
+            echo "  FAIL  the renewal is still scheduled after cluster-reset"; status=1
+        else
+            echo "  PASS  cluster-reset removes the scheduled renewal"
+        fi
+    fi
     exit $status
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
@@ -402,8 +419,9 @@ cluster-init:
     ./cluster.sh init
 
 # The workers' certificates renewed (each at half its life) and carried to them, their services restarted; the control
-# plane renews its own by itself. Run by `cluster-up`, and to be run on a schedule while a cluster runs (`force`:
-# every certificate now, the control plane's too).
+# plane renews its own by itself. Run by `cluster-up`, and hourly while the cluster is up by the user timer that
+# `cluster-up` starts and `cluster-down` stops (nix-usernetes-renew-<cluster>; `force`: every certificate now, the
+# control plane's too).
 cluster-renew force="":
     ./cluster.sh renew {{ if force == "" { "" } else { "--force" } }}
 

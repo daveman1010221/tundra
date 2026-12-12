@@ -198,7 +198,8 @@ cmd_up() {
     wire
     local n
     for n in "${NODES[@]}"; do start_node "$n"; done
-    echo "Cluster '$CLUSTER' is up."
+    schedule_renewal
+    echo "Cluster '$CLUSTER' is up; its certificates are renewed hourly ($RENEW_UNIT.timer)."
     if ! podman exec "$(ctr "$CP")" test -f /etc/kubernetes/admin.conf 2>/dev/null; then
         echo "Next, once: just cluster-init"
         return
@@ -293,6 +294,28 @@ refresh_worker() {
     fi
 }
 
+# The renewal of a running cluster's certificates, scheduled: a transient user timer (systemd-run) that runs
+# `cluster.sh renew` hourly, in the flake's dev shell, so it holds nothing garbage collection can take. It lives as the
+# cluster does: `up` makes it again, `down` removes it, and a reboot, which stops the cluster too, leaves nothing behind.
+# The user's manager must linger (loginctl enable-linger) for it to run while the user is logged out, as the cluster's
+# containers do.
+RENEW_UNIT=nix-usernetes-renew-$CLUSTER
+
+unschedule_renewal() {
+    systemctl --user stop "$RENEW_UNIT.timer" "$RENEW_UNIT.service" >/dev/null 2>&1 || true
+    systemctl --user reset-failed "$RENEW_UNIT.timer" "$RENEW_UNIT.service" >/dev/null 2>&1 || true
+}
+
+schedule_renewal() {
+    local here
+    here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+    unschedule_renewal
+    systemd-run --user --quiet --unit="$RENEW_UNIT" --description="renew the $CLUSTER cluster's certificates" \
+        --on-calendar=hourly --property=Type=oneshot --working-directory="$here" \
+        --setenv=TOPOLOGY="$(realpath "$TOPOLOGY")" \
+        "$(command -v nix)" develop "$here" --command "$here/cluster.sh" renew
+}
+
 # The workers' certificates renewed on the control plane (each once half its life has gone; every one, and the control
 # plane's own too, with --force) and carried to every running worker that holds others. The control plane renews its own
 # by itself (its pki-renew service). Run at every `up`, so that a cluster left off past its certificates' life comes
@@ -306,11 +329,14 @@ cmd_renew() {
         podman exec "$(ctr "$CP")" u7s-pki renew --force --restart | sed "s/^/  cp: /"
     fi
     podman exec "$(ctr "$CP")" u7s-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
+    # Joined workers only: joining one, with its labels and taints, is init's.
     for n in "${WORKERS[@]}"; do
-        if [ "$(state "$(ctr "$n")")" = running ]; then
-            refresh_worker "$n"
-        else
+        if [ "$(state "$(ctr "$n")")" != running ]; then
             echo "$n is not running: its certificates are carried at the next renew."
+        elif ! podman exec "$(ctr "$n")" test -f /etc/kubernetes/kubelet.conf 2>/dev/null; then
+            echo "$n is not joined yet: cluster-init joins it."
+        else
+            refresh_worker "$n"
         fi
     done
 }
@@ -378,6 +404,7 @@ cmd_kubeconfig() {
 
 cmd_down() {
     local n c
+    unschedule_renewal
     for n in "${NODES[@]}"; do
         c=$(ctr "$n")
         podman stop --time 30 "$c" >/dev/null 2>&1 || true
