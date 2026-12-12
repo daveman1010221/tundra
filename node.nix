@@ -1,4 +1,5 @@
 {
+  agentPassEnvGlob = [ "*" ];
   ai = null;
   entrypoint = null;
   extraEnv = [
@@ -58,155 +59,331 @@
       after = [];
       command = "/bin/u7s-containerd";
       enabled = true;
+      environment = [];
       killDelay = "10s";
       logs = u:
         u.Disabled;
       name = "containerd";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "containerd container runtime";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "containerd" ];
       command = "/bin/u7s-image-preload";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "image-preload";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Ignore;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "import the bundled images into containerd";
+      type = u:
+        u.Simple;
     }
     {
       after = [];
       command = "/bin/u7s-etcd";
       enabled = true;
+      environment = [];
       killDelay = "10s";
       logs = u:
         u.Disabled;
       name = "etcd";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "etcd key-value store";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "etcd" ];
       command = "/bin/u7s-kube-apiserver";
       enabled = true;
+      environment = [];
       killDelay = "10s";
       logs = u:
         u.Disabled;
       name = "kube-apiserver";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "Kubernetes API server";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-kube-controller-manager";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-controller-manager";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "Kubernetes controller manager";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-kube-scheduler";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-scheduler";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "Kubernetes scheduler";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "containerd" "image-preload" ];
       command = "/bin/u7s-kubelet";
       enabled = true;
+      environment = [];
       killDelay = "20s";
       logs = u:
         u.Disabled;
       name = "kubelet";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "kubelet";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-kube-proxy";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-proxy";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "kube-proxy";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-kube-nftpolicy";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-nftpolicy";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "NetworkPolicy, enforced in nftables";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-cluster-bootstrap";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "cluster-bootstrap";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Ignore;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kube-apiserver" ];
       command = "/bin/u7s-pki-renew";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "pki-renew";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "renew the node's certificates at half their life";
+      type = u:
+        u.Simple;
     }
   ];
   shell = null;

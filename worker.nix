@@ -1,4 +1,5 @@
 {
+  agentPassEnvGlob = [ "*" ];
   ai = null;
   entrypoint = null;
   extraEnv = [
@@ -56,85 +57,181 @@
       after = [];
       command = "/bin/u7s-containerd";
       enabled = true;
+      environment = [];
       killDelay = "10s";
       logs = u:
         u.Disabled;
       name = "containerd";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "containerd container runtime";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "containerd" ];
       command = "/bin/u7s-image-preload";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "image-preload";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Ignore;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "import the bundled images into containerd";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "containerd" "image-preload" ];
       command = "/bin/u7s-kubelet";
       enabled = true;
+      environment = [];
       killDelay = "20s";
       logs = u:
         u.Disabled;
       name = "kubelet";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "kubelet";
+      type = u:
+        u.Simple;
     }
     {
       after = [];
       command = "/bin/u7s-kube-proxy";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-proxy";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "kube-proxy";
+      type = u:
+        u.Simple;
     }
     {
       after = [];
       command = "/bin/u7s-kube-nftpolicy";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "kube-nftpolicy";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "NetworkPolicy, enforced in nftables";
+      type = u:
+        u.Simple;
     }
     {
       after = [ "kubelet" ];
       command = "/bin/u7s-device-plugins";
       enabled = true;
+      environment = [];
       killDelay = null;
       logs = u:
         u.Disabled;
       name = "device-plugins";
+      onBackoffLimit = u:
+        u.Restart;
       onFailure = u:
         u.Restart;
       onSuccess = u:
         u.Restart;
+      passEnv = false;
+      passEnvGlob = [
+        "NODE_NAME"
+        "NODE_IP"
+        "NODE_LABELS"
+        "NODE_TAINTS"
+        "POD_CIDR"
+        "KUBECONFIG"
+      ];
+      passEnvRegex = [];
+      runTimeout = null;
       summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node";
+      type = u:
+        u.Simple;
     }
   ];
   shell = null;

@@ -12,10 +12,22 @@
 --                files the image carries (containerd's, the kubelet's and CNI's configuration, CoreDNS)
 
 let Lib =
-      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/7db6e5d52c28f7bc487c549d204c7a37ce10d431/dhall/prelude.dhall
-        sha256:e88446f08eba97c5e8540743a4c0458d3bee5d7debd8e072f9b9ace610abf729
+      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/87f4b8655f0b0675c2f291ada6092f2dcd5beac6/dhall/prelude.dhall
+        sha256:ea90f481013426edc3097ccf7b7d748c79c1bb5c3053e9ff78bb1b4da9592a1b
 
-let service = Lib.defaults.defaultService
+-- A service that fails is restarted, at vigild's backoff limit (30s) once its delay reaches it, for as long as it
+-- fails: never given up, since what a node's service waits on (the API server, etcd, a pod being deleted) comes back on
+-- its own, and a node left with a service given up is down until someone starts it.
+--
+-- vigil-rs 4 gives a service only PATH, TZ, HOME, USER and LOGNAME of its own environment: each service gets, by name,
+-- the node's own variables (podman sets them from the cluster's topology: cluster.sh, the Justfile) and the
+-- administrator's kubeconfig for kubectl.
+let service =
+          Lib.defaults.defaultService
+      //  { onBackoffLimit = Some Lib.OnBackoffLimit.Restart
+          , passEnvGlob =
+            [ "NODE_NAME", "NODE_IP", "NODE_LABELS", "NODE_TAINTS", "POD_CIDR", "KUBECONFIG" ]
+          }
 
 -- Each service's output is kept in vigild's memory only (`just logs <service>`): podman sends the container's stdout
 -- to the host's journal, and the kubelet at --v=2 would fill it.

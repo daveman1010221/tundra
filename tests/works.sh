@@ -257,6 +257,35 @@ EOF
     k -n "$ns" delete pod t-resize --wait=false >/dev/null 2>&1
 }
 
+# A node service that fails again and again, past vigild's backoff limit (its delay doubles from 0.5s to 30s), is
+# restarted for as long as it fails and runs again once it stops failing: never given up (on-backoff-limit: restart).
+# kube-nftpolicy is killed as soon as it is running, eight times in a row, faster than its healthy-time (10s), so every
+# failure counts toward the limit.
+test_supervisor_keeps_restarting() {
+    local svc=kube-nftpolicy state="" given_up=no running=no
+    status_of() { podman exec "$node" vigil services list 2>/dev/null | awk -v s="$svc" '$1 == s { print $3 }'; }
+    for _ in $(seq 1 8); do
+        for _ in $(seq 1 100); do
+            state=$(status_of)
+            [ "$state" = active ] && break
+            [ "$state" = error ] && { given_up=yes; break 2; }
+            sleep 0.5
+        done
+        podman exec "$node" pkill -KILL -x "$svc" >/dev/null 2>&1
+    done
+    for _ in $(seq 1 100); do
+        state=$(status_of)
+        [ "$state" = error ] && given_up=yes
+        [ "$state" = active ] && { running=yes; break; }
+        sleep 0.5
+    done
+    if [ "$given_up" = no ] && [ "$running" = yes ]; then
+        pass "a service failing past the backoff limit is restarted, not given up ($svc)"
+    else
+        fail "supervisor" "$svc given up: $given_up, running again: $running (last state '${state}')"
+    fi
+}
+
 test_restart() {
     podman restart --time 30 "$node" >/dev/null
     local up=no
@@ -288,6 +317,7 @@ test_kubelet_refuses_anonymous
 test_secret_encrypted
 test_key_exchange
 test_resize
+test_supervisor_keeps_restarting
 test_restart
 [ "$failed" -eq 0 ] && k delete namespace "$ns" --wait=false >/dev/null 2>&1
 exit "$failed"

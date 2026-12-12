@@ -55,11 +55,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793050225,
-        "narHash": "sha256-5k+2SB1qFmGckVWjkgjqBY1boYNAf2/sc2+/fdq3ZXc=",
+        "lastModified": 1797082603,
+        "narHash": "sha256-Qbg9FRu7njAORKTx+mvqfTrSovZWbn89B/EtmoYWdjU=",
         "owner": "daveman1010221",
         "repo": "nix-container-lib",
-        "rev": "7db6e5d52c28f7bc487c549d204c7a37ce10d431",
+        "rev": "87f4b8655f0b0675c2f291ada6092f2dcd5beac6",
         "type": "github"
       },
       "original": {
@@ -120,11 +120,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1792513890,
-        "narHash": "sha256-56FU4qF+N4YRTb7ttCfowLcJBpqJoA5dn1IUdiS1+ho=",
+        "lastModified": 1795485054,
+        "narHash": "sha256-xlMmHCg4hkO+/fHUtK+KySdKaLSNRCov3BaR6zT/6WI=",
         "owner": "daveman1010221",
         "repo": "uutils-micro",
-        "rev": "fd2c97e53c9962300118b0534cae101e1b409213",
+        "rev": "d18a27bccd95785eb3374e44055c4a8523cff76e",
         "type": "github"
       },
       "original": {
@@ -143,11 +143,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1793660673,
-        "narHash": "sha256-r1UCS7kqCu37HNnu3CxDLQ5uYk4gZVY1m1LLxdt2Fw4=",
+        "lastModified": 1797082603,
+        "narHash": "sha256-Ar13k1Z/Q1apKP84iIkTon/X863DIvT1uKQQhXzmmNo=",
         "owner": "daveman1010221",
         "repo": "vigil-rs-nix",
-        "rev": "8c9db7cb2fe5a3ea240dd3693cd8197b2d5129a4",
+        "rev": "6725be9aedd25f472941e2c8acae8eabc358a59c",
         "type": "github"
       },
       "original": {
