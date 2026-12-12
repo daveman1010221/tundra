@@ -1,6 +1,7 @@
 //! What the checks read: a node's state, taken once, so that every check judges the same moment and a check can be
 //! tested against a state written by hand.
 
+use crate::certificate::Certificate;
 use crate::flags::Flags;
 
 /// A process of the node: its program and its arguments after the program name.
@@ -31,6 +32,22 @@ pub struct Snapshot {
     /// The cluster's own CA certificate (`/etc/kubernetes/pki/ca.crt`), as read: what the API server and every
     /// component's certificate is issued by.
     pub cluster_ca: Option<String>,
+    /// Every file under the node's PKI directory (`/etc/kubernetes/pki`), with its mode and, for a certificate file,
+    /// the certificates in it.
+    pub pki: Vec<PkiFile>,
+    /// The certificate the kubelet serves with (its `tlsCertFile`), when it names one.
+    pub kubelet_serving: Option<Certificate>,
+}
+
+/// A file under the node's PKI directory.
+#[derive(Debug, Clone)]
+pub struct PkiFile {
+    /// Its path in the node.
+    pub path: String,
+    /// Its permission bits (`0o644`).
+    pub mode: u32,
+    /// The certificates in it, for a `.crt` file.
+    pub certificates: Vec<Certificate>,
 }
 
 impl Snapshot {

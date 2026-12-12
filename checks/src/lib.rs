@@ -8,6 +8,7 @@
 //! The same checks run against an image being built and against a running node: [`Snapshot`] is what they read, and
 //! [`host::snapshot`] is how one is taken from a running node.
 
+pub mod certificate;
 pub mod duration;
 pub mod flags;
 pub mod host;
@@ -16,5 +17,6 @@ pub mod report;
 pub mod rule;
 pub mod snapshot;
 
+pub use certificate::Certificate;
 pub use rule::{Finding, Rule, Severity, Status};
-pub use snapshot::{Process, Snapshot};
+pub use snapshot::{PkiFile, Process, Snapshot};

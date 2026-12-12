@@ -116,6 +116,44 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// The common name of the CA that issues kubelets' serving certificates, and nothing else.
+pub const KUBELET_SERVING_CA: &str = "kubelet-serving-ca";
+
+/// Every file under the node's PKI with the extension `ext` is no more permissive than `allowed`.
+fn pki_modes(snapshot: &Snapshot, ext: &str, allowed: u32) -> (Status, String) {
+    let files: Vec<_> = snapshot
+        .pki
+        .iter()
+        .filter(|f| f.path.ends_with(ext))
+        .collect();
+    if files.is_empty() {
+        return (
+            Status::NotApplicable,
+            format!("this node has no {ext} files in its PKI"),
+        );
+    }
+    let loose: Vec<String> = files
+        .iter()
+        .filter(|f| f.mode & !allowed != 0)
+        .map(|f| format!("{} {:o}", f.path, f.mode))
+        .collect();
+    if loose.is_empty() {
+        (
+            Status::Met,
+            format!(
+                "all {} {ext} files are {:o} or tighter",
+                files.len(),
+                allowed
+            ),
+        )
+    } else {
+        (
+            Status::NotMet,
+            format!("more permissive than {:o}: {}", allowed, loose.join(", ")),
+        )
+    }
+}
+
 static CHECKS: &[Check] = &[
     Check {
         rule: Rule {
@@ -487,6 +525,60 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242424",
+            rule: "SV-242424r1043178_rule",
+            stig_id: "CNTR-K8-001460",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubelet must enable tlsPrivateKeyFile for client authentication to secure service.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "tls-private-key-file") {
+                return found;
+            }
+            let set = s.kubelet_setting(&["tlsPrivateKeyFile"]);
+            match set.and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(path) => (Status::Met, format!("tlsPrivateKeyFile: {path}")),
+                None => (
+                    Status::NotMet,
+                    format!("tlsPrivateKeyFile: {}", setting_text(set)),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242425",
+            rule: "SV-242425r1043178_rule",
+            stig_id: "CNTR-K8-001470",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubelet must enable tlsCertFile for client authentication to secure service.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "tls-cert-file") {
+                return found;
+            }
+            let set = s.kubelet_setting(&["tlsCertFile"]);
+            match set.and_then(Value::as_str).filter(|p| !p.is_empty()) {
+                Some(path) => (Status::Met, format!("tlsCertFile: {path}")),
+                None => (
+                    Status::NotMet,
+                    format!("tlsCertFile: {}", setting_text(set)),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "V-242438",
             rule: "SV-242438r961620_rule",
             stig_id: "CNTR-K8-002600",
@@ -503,6 +595,28 @@ static CHECKS: &[Check] = &[
                 "not configured",
             )
         },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242466",
+            rule: "SV-242466r961863_rule",
+            stig_id: "CNTR-K8-003330",
+            severity: Severity::CatII,
+            title: "The Kubernetes PKI CRT must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| pki_modes(s, ".crt", 0o644),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242467",
+            rule: "SV-242467r961863_rule",
+            stig_id: "CNTR-K8-003340",
+            severity: Severity::CatII,
+            title: "The Kubernetes PKI keys must have file permissions set to 600 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| pki_modes(s, ".key", 0o600),
     },
     Check {
         rule: Rule {
@@ -531,6 +645,108 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-001",
+            rule: "U7S-001",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatI,
+            title: "No certificate in a node's PKI is in system:masters, which no RBAC can limit or revoke.",
+            ccis: &["CCI-002476", "CCI-000213"],
+        },
+        judge: |s| {
+            if s.pki.is_empty() {
+                return (
+                    Status::NotApplicable,
+                    "this node has no PKI directory".to_string(),
+                );
+            }
+            let masters: Vec<String> = s
+                .pki
+                .iter()
+                .filter(|f| {
+                    f.certificates
+                        .iter()
+                        .any(|c| c.organizations.iter().any(|o| o == "system:masters"))
+                })
+                .map(|f| f.path.clone())
+                .collect();
+            if masters.is_empty() {
+                let certificates = s.pki.iter().filter(|f| !f.certificates.is_empty()).count();
+                (
+                    Status::Met,
+                    format!("none of the {certificates} certificate files is in system:masters"),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("in system:masters: {}", masters.join(", ")),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "U7S-002",
+            rule: "U7S-002",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "The API server verifies the certificate each kubelet serves with.",
+            ccis: &["CCI-002448"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "kubelet-certificate-authority",
+                |v| v.is_some_and(|p| !p.is_empty()),
+                "not configured: the API server trusts any certificate a kubelet presents",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "U7S-003",
+            rule: "U7S-003",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "A kubelet serves with a certificate from the kubelet-serving CA, not one it signed itself.",
+            ccis: &["CCI-002448", "CCI-001184"],
+        },
+        judge: |s| {
+            if let Err(e) = kubelet(s) {
+                return e;
+            }
+            match &s.kubelet_serving {
+                None => (
+                    Status::NotMet,
+                    "the kubelet names no tlsCertFile: it serves with one it signed itself"
+                        .to_string(),
+                ),
+                Some(c) if c.self_signed => (
+                    Status::NotMet,
+                    format!(
+                        "the kubelet's certificate ({}) is self-signed",
+                        c.common_name
+                    ),
+                ),
+                Some(c) if c.issuer == KUBELET_SERVING_CA => (
+                    Status::Met,
+                    format!(
+                        "the kubelet serves as {}, issued by {}",
+                        c.common_name, c.issuer
+                    ),
+                ),
+                Some(c) => (
+                    Status::NotMet,
+                    format!(
+                        "the kubelet's certificate ({}) is issued by {}, not {KUBELET_SERVING_CA}",
+                        c.common_name, c.issuer
+                    ),
+                ),
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -543,6 +759,27 @@ mod tests {
             pid,
             program: program.to_string(),
             args: args.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn cert(cn: &str, groups: &[&str], issuer: &str) -> crate::certificate::Certificate {
+        crate::certificate::Certificate {
+            common_name: cn.to_string(),
+            organizations: groups.iter().map(|g| g.to_string()).collect(),
+            issuer: issuer.to_string(),
+            self_signed: cn == issuer,
+        }
+    }
+
+    fn file(
+        path: &str,
+        mode: u32,
+        certificates: Vec<crate::certificate::Certificate>,
+    ) -> crate::snapshot::PkiFile {
+        crate::snapshot::PkiFile {
+            path: path.to_string(),
+            mode,
+            certificates,
         }
     }
 
@@ -572,6 +809,11 @@ mod tests {
                 )
                 .unwrap(),
             ),
+            pki: vec![
+                file("/etc/kubernetes/pki/ca.crt", 0o644, vec![cert("ca", &[], "ca")]),
+                file("/etc/kubernetes/pki/ca.key", 0o600, vec![]),
+                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert("kubernetes-admin", &["system:masters"], "ca")]),
+            ],
             ..Default::default()
         }
     }
@@ -584,7 +826,12 @@ mod tests {
                 process(
                     11,
                     "kube-apiserver",
-                    &["--anonymous-auth=false", "--tls-min-version=VersionTLS13", "--request-timeout=60s"],
+                    &[
+                        "--anonymous-auth=false",
+                        "--tls-min-version=VersionTLS13",
+                        "--request-timeout=60s",
+                        "--kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt",
+                    ],
                 ),
                 process(
                     12,
@@ -597,6 +844,8 @@ mod tests {
             kubelet_config: Some(
                 serde_yaml::from_str(
                     "readOnlyPort: 0\nstreamingConnectionIdleTimeout: 5m\n\
+                     tlsCertFile: /etc/kubernetes/pki/kubelet-serving.crt\n\
+                     tlsPrivateKeyFile: /etc/kubernetes/pki/kubelet-serving.key\n\
                      authentication:\n  anonymous:\n    enabled: false\n  webhook:\n    enabled: false\n\
                      \x20 x509:\n    clientCAFile: /etc/kubernetes/pki/kubelet-client-ca.crt\n\
                      authorization:\n  mode: AlwaysAllow\n",
@@ -605,6 +854,13 @@ mod tests {
             ),
             kubelet_client_ca: Some("-----BEGIN CERTIFICATE-----\nkubelet-client\n".to_string()),
             cluster_ca: Some("-----BEGIN CERTIFICATE-----\ncluster\n".to_string()),
+            pki: vec![
+                file("/etc/kubernetes/pki/ca.crt", 0o644, vec![cert("ca", &[], "ca")]),
+                file("/etc/kubernetes/pki/ca.key", 0o600, vec![]),
+                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert("kubernetes-admin", &["u7s:cluster-admins"], "ca")]),
+                file("/etc/kubernetes/pki/kubelet-serving.crt", 0o644, vec![cert("node", &[], KUBELET_SERVING_CA)]),
+            ],
+            kubelet_serving: Some(cert("node", &[], KUBELET_SERVING_CA)),
         }
     }
 
@@ -626,13 +882,16 @@ mod tests {
         let snapshot = as_built();
         for vuln in [
             "V-242376", "V-242377", "V-242378", "V-242379", "V-242380", "V-242384", "V-242385",
-            "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242438",
-            "V-245541",
+            "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242424",
+            "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003",
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
         }
-        // The one the configuration already meets: no read-only port is set, and the default is 0.
-        assert_eq!(status(&snapshot, "V-242387"), Status::Met);
+        // What the configuration already meets: no read-only port is set, and the default is 0; the PKI's files are
+        // as tight as the STIG asks (OpenSSL writes keys owner-only).
+        for vuln in ["V-242387", "V-242466", "V-242467"] {
+            assert_eq!(status(&snapshot, vuln), Status::Met, "{vuln}");
+        }
     }
 
     #[test]
@@ -700,6 +959,40 @@ mod tests {
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotApplicable, "{vuln}");
         }
+    }
+
+    #[test]
+    fn a_self_signed_or_foreign_serving_certificate_is_not_met() {
+        let mut snapshot = hardened();
+        snapshot.kubelet_serving = Some(cert("node", &[], "node"));
+        assert_eq!(status(&snapshot, "U7S-003"), Status::NotMet, "self-signed");
+        snapshot.kubelet_serving = Some(cert("node", &[], "ca"));
+        assert_eq!(
+            status(&snapshot, "U7S-003"),
+            Status::NotMet,
+            "issued by the cluster CA"
+        );
+    }
+
+    #[test]
+    fn a_loose_key_is_a_finding_and_names_the_file() {
+        let mut snapshot = hardened();
+        snapshot.pki.push(file(
+            "/etc/kubernetes/pki/nodes/w1/kubelet.key",
+            0o644,
+            vec![],
+        ));
+        let finding = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "V-242467")
+            .unwrap()
+            .run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("nodes/w1/kubelet.key 644"),
+            "{}",
+            finding.evidence
+        );
     }
 
     #[test]

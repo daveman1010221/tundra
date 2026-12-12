@@ -7,12 +7,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::os::unix::fs::PermissionsExt as _;
+
 use anyhow::{Context, Result};
 
-use crate::snapshot::{Process, Snapshot};
+use crate::certificate::parse_pem;
+use crate::snapshot::{PkiFile, Process, Snapshot};
 
 /// Where nix-usernetes keeps the cluster's CA certificate, in every node.
 pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
+
+/// The node's PKI directory: its CAs, certificates and keys.
+pub const PKI_DIR: &str = "/etc/kubernetes/pki";
 
 /// The snapshot of the node whose PID namespace `pid` is in (the node container's first process, for one).
 pub fn snapshot(pid: u32) -> Result<Snapshot> {
@@ -85,12 +91,53 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         .filter(|path| !path.is_empty())
         .and_then(|path| fs::read_to_string(in_root(proc_root, reader, path)).ok());
     let cluster_ca = fs::read_to_string(in_root(proc_root, reader, CLUSTER_CA)).ok();
+    let mut pki = Vec::new();
+    walk_pki(&in_root(proc_root, reader, PKI_DIR), PKI_DIR, &mut pki);
+    pki.sort_by(|a, b| a.path.cmp(&b.path));
+    let kubelet_serving = kubelet_config
+        .as_ref()
+        .and_then(|c: &serde_yaml::Value| c.get("tlsCertFile")?.as_str())
+        .filter(|path| !path.is_empty())
+        .and_then(|path| fs::read_to_string(in_root(proc_root, reader, path)).ok())
+        .and_then(|text| parse_pem(&text).into_iter().next());
     Ok(Snapshot {
         processes,
         kubelet_config,
         kubelet_client_ca,
         cluster_ca,
+        pki,
+        kubelet_serving,
     })
+}
+
+/// Every file under `dir` (the node's `path`), with its mode, and the certificates in a `.crt` file.
+fn walk_pki(dir: &Path, path: &str, out: &mut Vec<PkiFile>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let node_path = format!("{path}/{name}");
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            walk_pki(&entry.path(), &node_path, out);
+        } else if meta.is_file() {
+            let certificates = if name.ends_with(".crt") {
+                fs::read_to_string(entry.path())
+                    .map(|t| parse_pem(&t))
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            out.push(PkiFile {
+                path: node_path,
+                mode: meta.permissions().mode() & 0o7777,
+                certificates,
+            });
+        }
+    }
 }
 
 /// `path`, as process `pid` sees it.

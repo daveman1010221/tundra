@@ -4,7 +4,7 @@
 use proptest::prelude::*;
 use u7s_check::flags::Flags;
 use u7s_check::kubernetes::checks;
-use u7s_check::{Process, Snapshot, Status};
+use u7s_check::{PkiFile, Process, Snapshot, Status};
 
 fn flag_name() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{0,20}"
@@ -61,6 +61,20 @@ proptest! {
         };
         let check = checks().iter().find(|c| c.rule.vuln == "V-245541").unwrap();
         let expected = if seconds >= 300 { Status::Met } else { Status::NotMet };
+        prop_assert_eq!(check.run(&snapshot).status, expected);
+    }
+
+    /// The key-permission rule is met exactly when no key file has a permission bit beyond 0600.
+    #[test]
+    fn key_permissions_are_met_only_within_0600(modes in prop::collection::vec(0u32..0o1000, 1..6)) {
+        let snapshot = Snapshot {
+            pki: modes.iter().enumerate().map(|(i, m)| PkiFile {
+                path: format!("/etc/kubernetes/pki/k{i}.key"), mode: *m, certificates: vec![],
+            }).collect(),
+            ..Default::default()
+        };
+        let check = checks().iter().find(|c| c.rule.vuln == "V-242467").unwrap();
+        let expected = if modes.iter().all(|m| m & !0o600 == 0) { Status::Met } else { Status::NotMet };
         prop_assert_eq!(check.run(&snapshot).status, expected);
     }
 }
