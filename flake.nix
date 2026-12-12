@@ -788,11 +788,15 @@
             sed "s|@NODE_IP@|$NODE_IP|" /etc/u7s/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
           fi
           mkdir -p /run/u7s
-          mkdir -p /var/lib/kubelet/seccomp/polar
-          cp /etc/u7s/seccomp/polar-runner.json /var/lib/kubelet/seccomp/polar/runner.json
+          # Polar's runner profile, for the kubelet: only a node that runs pods carries it (a cluster's control plane
+          # has no kubelet, and failed this step when the copy was unconditional).
+          if [ -e /etc/u7s/seccomp/polar-runner.json ]; then
+            mkdir -p /var/lib/kubelet/seccomp/polar
+            cp /etc/u7s/seccomp/polar-runner.json /var/lib/kubelet/seccomp/polar/runner.json
+          fi
         '';
 
-        # The node's address, for `just` (the apiserver's certificate, CoreDNS's kubeconfig).
+        # The node's address, for `just` (the apiserver's certificate).
         nodeIpRun = pkgs.writeShellScriptBin "u7s-node-ip" ''
           export PATH=${servicePath}
           ${nodeIp}
