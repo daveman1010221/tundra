@@ -42,10 +42,12 @@ kind: Pod
 metadata: { name: t-server, namespace: $ns, labels: { app: server } }
 spec:
   nodeSelector: { kubernetes.io/hostname: $server_host }
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: server
       image: $image
       imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
       command: [socat, "TCP-LISTEN:8080,fork,reuseaddr", "SYSTEM:echo ok"]
       ports: [ { containerPort: 8080 } ]
 ---
@@ -61,10 +63,12 @@ kind: Pod
 metadata: { name: t-client, namespace: $ns, labels: { app: client } }
 spec:
   nodeSelector: { kubernetes.io/hostname: $client_host }
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: client
       image: $image
       imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
       command: [sleep, infinity]
 ---
 apiVersion: v1
@@ -81,10 +85,12 @@ apiVersion: v1
 kind: Pod
 metadata: { name: t-files, namespace: $ns }
 spec:
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: files
       image: $image
       imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
       command: [bash, -c, "for f in /config/greeting /secret/token; do cat \$f; echo; done; sleep infinity"]
       volumeMounts:
         - { name: config, mountPath: /config, readOnly: true }
@@ -228,8 +234,10 @@ test_key_exchange() {
     for where in "$control 6443 API server" "$node 10250 kubelet"; do
         set -- $where
         local c=$1 port=$2 name="$3 ${4:-}"
-        hello "$c" "$port" P-384 | grep -q "Negotiated TLS1.3 group: secp384r1\|Server Temp Key: ECDH, secp384r1\|CONNECTION ESTABLISHED" \
-            || problems+="$name refused P-384; "
+        local said
+        said=$(hello "$c" "$port" P-384)
+        grep -q "Negotiated TLS1.3 group: secp384r1\|Server Temp Key: ECDH, secp384r1\|CONNECTION ESTABLISHED" <<<"$said" \
+            || problems+="$name refused P-384 ($(grep -m1 -i 'error\|errno\|refused\|alert' <<<"$said" | cut -c1-120)); "
         for group in X25519 X25519MLKEM768; do
             hello "$c" "$port" "$group" | grep -q "CONNECTION ESTABLISHED" && problems+="$name accepted $group; "
         done
@@ -241,6 +249,55 @@ test_key_exchange() {
     fi
 }
 
+# Pod Security, as the cluster enforces it: restricted by default; in a namespace lowered to privileged, baseline plus
+# the extras named for a ServiceAccount (the u7s-named-extras policy, its extras in kube-system's
+# u7s-pod-security-extras), and nothing else. Every pod is a server-side dry run: judged by admission, never created.
+test_pod_security() {
+    local x=u7s-test-extras problems=""
+    admits() { # admits <namespace> <serviceaccount> <container securityContext> [hostPath]
+        local vol="" mount=""
+        [ -n "${4:-}" ] && vol="  volumes: [ { name: h, hostPath: { path: $4 } } ]" && mount="      volumeMounts: [ { name: h, mountPath: /h } ]"
+        kin -n "$1" apply --dry-run=server -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata: { name: probe }
+spec:
+  serviceAccountName: $2
+  containers:
+    - name: c
+      image: $image
+      imagePullPolicy: Never
+      command: [sleep, infinity]
+      securityContext: $3
+$mount
+$vol
+EOF
+    }
+    local lock='{ capabilities: { add: [IPC_LOCK] } }'
+    admits "$ns" default '{ privileged: true }' && problems+="a privileged pod admitted in $ns; "
+    admits "$ns" default "$lock" && problems+="IPC_LOCK admitted in $ns; "
+    k create namespace "$x" >/dev/null 2>&1
+    k label namespace "$x" --overwrite pod-security.kubernetes.io/enforce=privileged \
+        pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted >/dev/null
+    k -n "$x" create serviceaccount locker >/dev/null 2>&1
+    k -n kube-system patch configmap u7s-pod-security-extras --type merge \
+        -p "{\"data\":{\"$x.locker.capabilities\":\"IPC_LOCK\"}}" >/dev/null
+    admits "$x" locker "$lock" || problems+="IPC_LOCK refused for $x's locker, which names it; "
+    admits "$x" default "$lock" && problems+="IPC_LOCK admitted for $x's default, which does not name it; "
+    admits "$x" locker '{ capabilities: { add: [SYS_ADMIN] } }' && problems+="SYS_ADMIN admitted in $x; "
+    admits "$x" locker '{ privileged: true }' && problems+="a privileged pod admitted in $x; "
+    admits "$x" locker '{}' /etc && problems+="a host path admitted in $x; "
+    admits "$x" locker '{}' || problems+="a plain pod refused in $x; "
+    k -n kube-system patch configmap u7s-pod-security-extras --type json \
+        -p "[{\"op\":\"remove\",\"path\":\"/data/$x.locker.capabilities\"}]" >/dev/null 2>&1
+    k delete namespace "$x" --wait=false >/dev/null 2>&1
+    if [ -z "$problems" ]; then
+        pass "Pod Security: restricted by default, and only a ServiceAccount's named extras past baseline"
+    else
+        fail "Pod Security" "$problems"
+    fi
+}
+
 # A pod's CPU resized in place (the resize subresource), and the kubelet applying it to the running container, unrestarted.
 test_resize() {
     kin apply -f - >/dev/null <<EOF
@@ -249,10 +306,12 @@ kind: Pod
 metadata: { name: t-resize, namespace: $ns }
 spec:
   nodeSelector: { kubernetes.io/hostname: $server_host }
+  securityContext: { runAsNonRoot: true, runAsUser: 65534, runAsGroup: 65534, seccompProfile: { type: RuntimeDefault } }
   containers:
     - name: c
       image: $image
       imagePullPolicy: Never
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
       command: [sleep, infinity]
       resources: { requests: { cpu: 10m }, limits: { cpu: 100m } }
 EOF
@@ -335,6 +394,7 @@ test_port_forward
 test_kubelet_refuses_anonymous
 test_secret_encrypted
 test_audit
+test_pod_security
 test_key_exchange
 test_resize
 test_supervisor_keeps_restarting

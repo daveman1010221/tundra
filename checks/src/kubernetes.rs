@@ -987,6 +987,148 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242436",
+            rule: "SV-242436r961359_rule",
+            stig_id: "CNTR-K8-002000",
+            severity: Severity::CatI,
+            title: "The Kubernetes API server must have the ValidatingAdmissionWebhook enabled.",
+            ccis: &["CCI-002263"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component(APISERVER) else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            let disabled = apiserver
+                .flags()
+                .get("disable-admission-plugins")
+                .unwrap_or("")
+                .to_string();
+            let off: Vec<&str> = ["ValidatingAdmissionWebhook", "ValidatingAdmissionPolicy"]
+                .into_iter()
+                .filter(|p| disabled.split(',').any(|d| d == *p))
+                .collect();
+            if off.is_empty() {
+                (Status::Met, "ValidatingAdmissionWebhook and ValidatingAdmissionPolicy are on (defaults, not disabled)".to_string())
+            } else {
+                (
+                    Status::NotMet,
+                    format!("--disable-admission-plugins turns off {}", off.join(", ")),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-254800",
+            rule: "SV-254800r961359_rule",
+            stig_id: "CNTR-K8-002011",
+            severity: Severity::CatI,
+            title: "Kubernetes must have a Pod Security Admission control file configured.",
+            ccis: &["CCI-002263"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component(APISERVER) else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            let Some(path) = apiserver
+                .flags()
+                .get("admission-control-config-file")
+                .map(str::to_string)
+            else {
+                return (
+                    Status::NotMet,
+                    "the API server runs without --admission-control-config-file".to_string(),
+                );
+            };
+            let Some(ps) = &s.pod_security else {
+                return (
+                    Status::NotMet,
+                    format!("{path} configures no PodSecurity plugin"),
+                );
+            };
+            let mut faults = Vec::new();
+            for (mode, level) in [
+                ("enforce", &ps.enforce),
+                ("audit", &ps.audit),
+                ("warn", &ps.warn),
+            ] {
+                if level != "restricted" {
+                    faults.push(format!("{mode} is {level}, not restricted"));
+                }
+            }
+            if !ps.exemptions.is_empty() {
+                faults.push(format!("exempted by name: {}", ps.exemptions.join(", ")));
+            }
+            if faults.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "{path}: restricted enforced, audited and warned by default, nothing exempted"
+                    ),
+                )
+            } else {
+                (Status::NotMet, format!("{path}: {}", faults.join("; ")))
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-254801",
+            rule: "SV-254801r961359_rule",
+            stig_id: "CNTR-K8-002001",
+            severity: Severity::CatI,
+            title: "Kubernetes must enable PodSecurity admission controller on static pods and Kubelets.",
+            ccis: &["CCI-002263"],
+        },
+        judge: |s| {
+            let apiserver = s.component(APISERVER);
+            let kubelet = s.component(KUBELET);
+            if apiserver.is_none() && kubelet.is_none() {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server and no kubelet".to_string(),
+                );
+            }
+            let mut faults = Vec::new();
+            if let Some(a) = apiserver {
+                let flags = a.flags();
+                if flags
+                    .get("disable-admission-plugins")
+                    .unwrap_or("")
+                    .split(',')
+                    .any(|p| p == "PodSecurity")
+                {
+                    faults.push("the API server disables PodSecurity".to_string());
+                }
+                if flags
+                    .get("feature-gates")
+                    .is_some_and(|g| g.contains("PodSecurity=false"))
+                {
+                    faults
+                        .push("the API server's --feature-gates turn PodSecurity off".to_string());
+                }
+            }
+            if let Some(k) = kubelet
+                && k.flags().has("feature-gates")
+            {
+                faults
+                    .push("the kubelet runs with --feature-gates on its command line".to_string());
+            }
+            if faults.is_empty() {
+                (Status::Met, "PodSecurity admission is on (GA since 1.25, not disabled), and no static pods (V-242397)".to_string())
+            } else {
+                (Status::NotMet, faults.join("; "))
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "U7S-001",
             rule: "U7S-001",
             stig_id: "nix-usernetes policy",
@@ -1526,6 +1668,7 @@ mod tests {
                         "--audit-log-maxage=30",
                         "--audit-log-maxbackup=10",
                         "--audit-log-maxsize=100",
+                        "--admission-control-config-file=/etc/u7s/admission.yaml",
                     ],
                 ),
                 process(
@@ -1564,6 +1707,12 @@ mod tests {
             }),
             audit_policy: Some(decided_policy()),
             audit_log_dir: Some(true),
+            pod_security: Some(crate::snapshot::PodSecurityDefaults {
+                enforce: "restricted".into(),
+                audit: "restricted".into(),
+                warn: "restricted".into(),
+                exemptions: vec![],
+            }),
         }
     }
 
@@ -1588,12 +1737,15 @@ mod tests {
             "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242424",
             "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003", "U7S-004",
             "V-242402", "V-242403", "V-242461", "V-242462", "V-242463", "V-242464", "V-242465",
+            "V-254800",
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
         }
         // What the configuration already meets: no read-only port is set, and the default is 0; the PKI's files are
         // as tight as the STIG asks (OpenSSL writes keys owner-only).
-        for vuln in ["V-242387", "V-242398", "V-242466", "V-242467"] {
+        for vuln in [
+            "V-242387", "V-242398", "V-242436", "V-242466", "V-242467", "V-254801",
+        ] {
             assert_eq!(status(&snapshot, vuln), Status::Met, "{vuln}");
         }
     }
@@ -1939,6 +2091,48 @@ mod tests {
             judged(&snapshot, "V-242462")
                 .evidence
                 .contains("--audit-log-maxsize=50")
+        );
+    }
+
+    #[test]
+    fn pod_security_is_met_only_by_restricted_everywhere_with_nothing_exempted() {
+        let mut snapshot = hardened();
+        assert_eq!(judged(&snapshot, "V-254800").status, Status::Met);
+        let mut ps = snapshot.pod_security.clone().unwrap();
+        ps.enforce = "baseline".into();
+        snapshot.pod_security = Some(ps.clone());
+        let finding = judged(&snapshot, "V-254800");
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("enforce is baseline"),
+            "{}",
+            finding.evidence
+        );
+        ps.enforce = "restricted".into();
+        ps.exemptions = vec!["namespaces:polar".into()];
+        snapshot.pod_security = Some(ps);
+        assert!(
+            judged(&snapshot, "V-254800")
+                .evidence
+                .contains("namespaces:polar")
+        );
+        snapshot.pod_security = None;
+        assert_eq!(judged(&snapshot, "V-254800").status, Status::NotMet);
+        let apiserver = snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "kube-apiserver")
+            .unwrap();
+        apiserver
+            .args
+            .push("--disable-admission-plugins=PodSecurity,ValidatingAdmissionPolicy".into());
+        assert_eq!(judged(&snapshot, "V-254801").status, Status::NotMet);
+        let finding = judged(&snapshot, "V-242436");
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("ValidatingAdmissionPolicy"),
+            "{}",
+            finding.evidence
         );
     }
 

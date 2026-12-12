@@ -12,7 +12,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use anyhow::{Context, Result};
 
 use crate::certificate::parse_pem;
-use crate::snapshot::{AuditPolicy, AuditRule, Encryption, PkiFile, Process, Snapshot};
+use crate::snapshot::{
+    AuditPolicy, AuditRule, Encryption, PkiFile, PodSecurityDefaults, Process, Snapshot,
+};
 
 /// Where nix-usernetes keeps the cluster's CA certificate, in every node.
 pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
@@ -130,6 +132,10 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         let dir = Path::new(&path).parent()?.to_str()?.to_string();
         Some(in_root(proc_root, a.pid, &dir).is_dir())
     });
+    let pod_security = apiserver.and_then(|a| {
+        let path = a.flags().get("admission-control-config-file")?.to_string();
+        pod_security(&in_root(proc_root, a.pid, &path))
+    });
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -144,6 +150,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         encryption,
         audit_policy,
         audit_log_dir,
+        pod_security,
     })
 }
 
@@ -246,6 +253,44 @@ fn audit_policy(file: &Path) -> Option<AuditPolicy> {
         })
         .collect();
     Some(AuditPolicy { rules })
+}
+
+/// The PodSecurity plugin's defaults and exemptions in the admission configuration at `file`.
+fn pod_security(file: &Path) -> Option<PodSecurityDefaults> {
+    let config: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    let plugin = config
+        .get("plugins")?
+        .as_sequence()?
+        .iter()
+        .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("PodSecurity"))?;
+    let configuration = plugin.get("configuration")?;
+    let defaults = configuration.get("defaults");
+    let level = |key: &str| {
+        defaults
+            .and_then(|d| d.get(key))
+            .and_then(|v| v.as_str())
+            .unwrap_or("privileged")
+            .to_string()
+    };
+    let exemptions = ["namespaces", "usernames", "runtimeClasses"]
+        .iter()
+        .flat_map(|kind| {
+            configuration
+                .get("exemptions")
+                .and_then(|e| e.get(*kind))
+                .and_then(|v| v.as_sequence())
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n.as_str().map(|n| format!("{kind}:{n}")))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    Some(PodSecurityDefaults {
+        enforce: level("enforce"),
+        audit: level("audit"),
+        warn: level("warn"),
+        exemptions,
+    })
 }
 
 fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {

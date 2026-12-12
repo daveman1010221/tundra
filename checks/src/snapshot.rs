@@ -50,6 +50,20 @@ pub struct Snapshot {
     pub audit_policy: Option<AuditPolicy>,
     /// Whether the directory of the API server's `--audit-log-path` exists in the node.
     pub audit_log_dir: Option<bool>,
+    /// The Pod Security defaults from the API server's `--admission-control-config-file`; `None` when it names none, or
+    /// the file configures no PodSecurity plugin.
+    pub pod_security: Option<PodSecurityDefaults>,
+}
+
+/// The PodSecurity admission plugin's configuration, as the checks need it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PodSecurityDefaults {
+    /// The levels for a namespace without labels: `enforce`, `audit`, `warn` (`privileged`, `baseline`, `restricted`).
+    pub enforce: String,
+    pub audit: String,
+    pub warn: String,
+    /// What is exempted by name: `namespaces:<name>`, `usernames:<name>`, `runtimeClasses:<name>`.
+    pub exemptions: Vec<String>,
 }
 
 /// An audit policy (`audit.k8s.io/v1 Policy`): its rules, in order; the first that matches a request decides.
