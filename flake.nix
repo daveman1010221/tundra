@@ -20,7 +20,8 @@
   };
 
   outputs = { self, nixpkgs, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
-    flake-utils.lib.eachSystem [ "x86_64-linux" ] (system:
+    # x86_64 Linux, and aarch64 Linux: an Apple-silicon Mac's podman machine, or an arm64 server.
+    flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
         pkgs = import nixpkgs {
           inherit system;
@@ -65,7 +66,11 @@
         coreDNSImage = pkgs.dockerTools.pullImage {
           imageName      = "registry.k8s.io/coredns/coredns";
           imageDigest    = "sha256:900f9c109f7a33545d3c811516e8376df9019147b750f5ce3e254468769176ea";
-          sha256         = "sha256-FBp3wbQ9tkw9nf5w1tgs6ysx8UBBHaHxUHL7TJYK9L0=";
+          # The digest names the image for every architecture; what is fetched is this system's, so its hash is too.
+          sha256         = {
+            x86_64-linux  = "sha256-FBp3wbQ9tkw9nf5w1tgs6ysx8UBBHaHxUHL7TJYK9L0=";
+            aarch64-linux = "sha256-w7qlO6fLE8JCVxIBBokc32nNL6yioP8fijgYUxyhHp0=";
+          }.${system};
           finalImageName = "registry.k8s.io/coredns/coredns";
           finalImageTag  = "v${coreDNSVersion}";
         };
@@ -206,7 +211,7 @@
 
           meta = {
             description = "Kubernetes binaries, built statically from source";
-            platforms   = [ "x86_64-linux" ];
+            platforms   = [ "x86_64-linux" "aarch64-linux" ];
           };
         };
 

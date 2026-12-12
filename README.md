@@ -25,7 +25,8 @@ host whose filesystems are all f2fs.
 
 ## Requirements
 
-- Linux with podman 5.x, `just`, and Nix with flakes enabled. Tested on NixOS 26.05, x86_64.
+- Linux with podman 5.x, `just`, and Nix with flakes enabled. Tested on NixOS 26.05, x86_64. For a Mac, see
+  [Runs on](#runs-on).
 - The host user's kernel key quota raised well past the default of 200. runc gives every container a session keyring,
   and a rootless node maps every container's root to the host user, so every container on every node this user runs
   draws on one quota. At 200, a container fails to start with `unable to create session key: disk quota exceeded`. In
@@ -37,6 +38,31 @@ host whose filesystems are all f2fs.
 
   At once, until the next boot: `sudo sysctl -w kernel.keys.maxkeys=20000 kernel.keys.maxbytes=2000000`. Current use is
   in `/proc/key-users`, on the user's line: keys held, then the limit.
+
+## Runs on
+
+| Host | Single node | Cluster, checks and tests |
+|------|-------------|---------------------------|
+| Linux, x86_64 (NixOS) | yes, tested | yes, tested |
+| Linux, aarch64 | built (`nix build .#packages.aarch64-linux.*`); not yet run | not yet run |
+| macOS, Apple silicon | through podman machine, with the arm64 images; not yet proven on a Mac | not yet: see below |
+
+**On a Mac.** podman runs containers in a Linux virtual machine (`podman machine`), so a node runs there, as arm64
+Linux. `just up`, `just init` and `just kubeconfig` only drive `podman`, which talks to the machine, so the single node
+runs from a Mac's terminal, with the published arm64 image in place of a local build:
+
+```bash
+podman machine init && podman machine start
+just IMAGE=docker.io/daveman1010220/tundra-node:1.37.1 up   # the published arm64 image
+just init
+just kubeconfig
+export KUBECONFIG=$(pwd)/kubeconfig
+```
+
+Building the images on a Mac needs a Linux builder for Nix (nix-darwin's `linux-builder`, or a remote arm64 builder).
+A cluster and the checks don't run from a Mac yet: `cluster.sh` builds the cluster's network with the host's `ip`,
+`nft`, `nsenter` and `unshare`, and `tundra-check` reads a node through the host's `/proc`. On a Mac both would have
+to run inside the podman machine.
 
 ## Quickstart: a single node
 

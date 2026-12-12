@@ -18,6 +18,9 @@
 # ── configuration ─────────────────────────────────────────────────────────────
 
 IMAGE        := "localhost/tundra-node:1.37.1"
+# The host's kernel modules, read-only in the node, where the host has them: NixOS's, else the usual place; none on a
+# host without them (a Mac, whose podman machine is the host).
+MODULES      := `for d in /run/booted-system/kernel-modules/lib/modules /lib/modules; do if [ -d "$d" ]; then echo "--volume $d:/lib/modules:ro"; break; fi; done`
 CONTAINER    := "u7s"
 NODE_NAME    := "u7s-node"
 POD_SUBNET   := "10.244.0.0/16"
@@ -60,7 +63,7 @@ up:
         --tmpfs /run/lock \
         --tmpfs /tmp \
         --publish 127.0.0.1:{{PORT_APISERVER}}:{{PORT_APISERVER}} \
-        --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
+        {{MODULES}} \
         --volume u7s-pki:/etc/kubernetes \
         --volume u7s-etcd:/var/lib/etcd \
         --volume u7s-kubelet:/var/lib/kubelet \
@@ -154,7 +157,7 @@ check keep="":
         --tmpfs /run \
         --tmpfs /run/lock \
         --tmpfs /tmp \
-        --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
+        {{MODULES}} \
         --volume /etc/kubernetes \
         --volume /var/lib/etcd \
         --volume /var/lib/kubelet \

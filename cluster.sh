@@ -141,6 +141,12 @@ NFT
 EOF
 }
 
+# The host's kernel modules, read-only in a worker, where the host has them: NixOS's, else the usual place.
+MODULES=()
+for d in /run/booted-system/kernel-modules/lib/modules /lib/modules; do
+    if [ -d "$d" ]; then MODULES=(--volume "$d:/lib/modules:ro"); break; fi
+done
+
 start_node() {
     local n=$1 c image vols=() v
     c=$(ctr "$n")
@@ -173,7 +179,7 @@ start_node() {
         --ipc=host
         --security-opt seccomp=unconfined
         --security-opt apparmor=unconfined
-        --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro
+        "${MODULES[@]}"
     )
     podman run -d \
         --name "$c" \
