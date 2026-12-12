@@ -272,6 +272,24 @@ check-cluster keep="":
     fi
     exit $status
 
+# Kubernetes's [Conformance] tests (e2e.test from the same source) against the throwaway cluster, which
+# `just check-cluster 1` leaves up: that the hardening broke nothing Kubernetes promises. About two hours. Findings
+# (junit, and the log) in check-results/conformance-<time>/. `focus` narrows it, to re-run what failed.
+conformance focus="\\[Conformance\\]":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name=$(dhall-to-json --file tests/cluster.dhall | jq -r .name)
+    [ "$name" = u7t ] || { echo "tests/cluster.dhall names '$name', not u7t: refusing"; exit 1; }
+    [ "$(podman container inspect -f '{{{{.State.Status}}' u7t-cp 2>/dev/null)" = running ] \
+        || { echo "The throwaway cluster is not up: just check-cluster 1"; exit 1; }
+    TOPOLOGY=tests/cluster.dhall ./cluster.sh kubeconfig >/dev/null
+    nix build .#e2e-test -o result-e2e-test
+    out=check-results/conformance-$(date -u +%Y%m%dT%H%M%SZ)
+    mkdir -p $out
+    echo "Conformance against u7t; findings in $out"
+    result-e2e-test/bin/e2e.test --kubeconfig kubeconfig-u7t --provider skeleton --report-dir $out \
+        --ginkgo.focus '{{focus}}' --ginkgo.timeout 4h --ginkgo.no-color 2>&1 | tee $out/e2e.log
+
 # ── private bootstrap steps ──────────────────────────────────────────────────
 
 _check-running container=CONTAINER:

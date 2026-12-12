@@ -193,6 +193,33 @@
           };
         };
 
+        # Kubernetes's end-to-end suite, from the same source and Go as the components it tests: `just conformance` runs its
+        # [Conformance] tests against a throwaway cluster, to show that what the hardening took away (anonymous access,
+        # bootstrap tokens, kubelet webhooks, system:masters) broke nothing Kubernetes promises.
+        e2eTest = kubernetes.overrideAttrs (old: {
+          pname   = "kubernetes-e2e";
+          outputs = [ "out" ];
+          buildPhase = ''
+            runHook preBuild
+            go test -c -mod=vendor -trimpath \
+              -ldflags "
+                -X k8s.io/client-go/pkg/version.gitVersion=${k8sTag}
+                -X k8s.io/component-base/version.gitVersion=${k8sTag}
+                -X k8s.io/component-base/version.gitMajor=1
+                -X k8s.io/component-base/version.gitMinor=${k8sMinor}
+                -w -s
+              " \
+              -o _output/bin/e2e.test ./test/e2e
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            install -Dm755 _output/bin/e2e.test "$out/bin/e2e.test"
+            runHook postInstall
+          '';
+          meta.description = "Kubernetes's end-to-end tests (e2e.test), built from the same source";
+        });
+
         # ── node services' scripts ────────────────────────────────────────────
         # Each service in node.dhall runs one of these, as /bin/u7s-<service>. vigild starts a service once those it is
         # ordered `after` are running, not once they have done anything, so what a service needs before it can start
@@ -1170,6 +1197,7 @@
 
         packages = {
           kubernetes  = kubernetes;
+          e2e-test    = e2eTest;
           u7s-check   = u7sCheck;
           u7s-pki     = u7sPki;
           node-image          = nodeImage;
