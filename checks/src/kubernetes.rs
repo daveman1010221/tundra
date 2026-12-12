@@ -116,6 +116,23 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// The resources whose request and response bodies carry secrets: recorded at Metadata only, by decision.
+const SECRET_BEARING: &[&str] = &["secrets", "serviceaccounts/token", "tokenreviews"];
+
+/// The API server's `name` flag, a number at least `least`.
+fn at_least(snapshot: &Snapshot, name: &str, least: u64, default: &str) -> (Status, String) {
+    flag(
+        snapshot,
+        APISERVER,
+        name,
+        |v| {
+            v.and_then(|v| v.parse::<u64>().ok())
+                .is_some_and(|n| n >= least)
+        },
+        default,
+    )
+}
+
 /// Whether a listen URL's host is the loopback (`127.0.0.0/8`, `::1`, `localhost`).
 fn loopback_url(url: &str) -> bool {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
@@ -682,6 +699,294 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242398",
+            rule: "SV-242398r1137640_rule",
+            stig_id: "CNTR-K8-000450",
+            severity: Severity::CatII,
+            title: "Kubernetes DynamicAuditing must not be enabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let apiserver = s.component(APISERVER);
+            let kubelet = s.component(KUBELET);
+            if apiserver.is_none() && kubelet.is_none() {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server and no kubelet".to_string(),
+                );
+            }
+            let mut faults = Vec::new();
+            if let Some(a) = apiserver
+                && a.flags()
+                    .get("feature-gates")
+                    .is_some_and(|g| g.contains("DynamicAuditing=true"))
+            {
+                faults.push("the API server's --feature-gates enable DynamicAuditing".to_string());
+            }
+            if let Some(k) = kubelet
+                && k.flags().has("feature-gates")
+            {
+                faults
+                    .push("the kubelet runs with --feature-gates on its command line".to_string());
+            }
+            if s.kubelet_config
+                .as_ref()
+                .and_then(|c| c.get("featureGates")?.get("DynamicAuditing")?.as_bool())
+                == Some(true)
+            {
+                faults.push("the kubelet's featureGates enable DynamicAuditing".to_string());
+            }
+            if faults.is_empty() {
+                (
+                    Status::Met,
+                    "DynamicAuditing is enabled nowhere".to_string(),
+                )
+            } else {
+                (Status::NotMet, faults.join("; "))
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242402",
+            rule: "SV-242402r960888_rule",
+            stig_id: "CNTR-K8-000610",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must have an audit log path set.",
+            ccis: &["CCI-001464"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "audit-log-path",
+                |v| v.is_some_and(|p| !p.is_empty() && p != "-"),
+                "no audit log is written",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242403",
+            rule: "SV-242403r986135_rule",
+            stig_id: "CNTR-K8-000700",
+            severity: Severity::CatII,
+            title: "Kubernetes API Server must generate audit records that identify what type of event has occurred, identify the source of the event, contain the event results, identify any users, and identify any containers associated with the event.",
+            ccis: &[
+                "CCI-000018",
+                "CCI-000130",
+                "CCI-000131",
+                "CCI-000132",
+                "CCI-000133",
+                "CCI-000134",
+                "CCI-000135",
+                "CCI-000172",
+                "CCI-001403",
+                "CCI-001404",
+                "CCI-001487",
+                "CCI-002264",
+            ],
+        },
+        judge: |s| {
+            if s.component(APISERVER).is_none() {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            }
+            let Some(policy) = &s.audit_policy else {
+                return (
+                    Status::NotMet,
+                    "the API server has no audit policy that reads as one".to_string(),
+                );
+            };
+            let Some((last, earlier)) = policy.rules.split_last() else {
+                return (
+                    Status::NotMet,
+                    "the audit policy has no rules: nothing is recorded".to_string(),
+                );
+            };
+            if last.level != "RequestResponse" || !last.resources.is_empty() || last.narrowed {
+                return (
+                    Status::NotMet,
+                    format!(
+                        "the last rule is {} for {}, not RequestResponse for every request",
+                        last.level,
+                        if last.resources.is_empty() {
+                            "a narrowed set".to_string()
+                        } else {
+                            last.resources.join(", ")
+                        }
+                    ),
+                );
+            }
+            if earlier.is_empty() {
+                return (
+                    Status::Met,
+                    "every request recorded at RequestResponse".to_string(),
+                );
+            }
+            let lowered: Vec<String> = earlier
+                .iter()
+                .filter(|r| {
+                    r.level != "Metadata"
+                        || r.narrowed
+                        || r.resources.is_empty()
+                        || r.resources
+                            .iter()
+                            .any(|x| !SECRET_BEARING.contains(&x.as_str()))
+                })
+                .map(|r| {
+                    format!(
+                        "{} for {}",
+                        r.level,
+                        if r.resources.is_empty() {
+                            "every resource".to_string()
+                        } else {
+                            r.resources.join(", ")
+                        }
+                    )
+                })
+                .collect();
+            if lowered.is_empty() {
+                let named: Vec<&str> = earlier
+                    .iter()
+                    .flat_map(|r| r.resources.iter().map(String::as_str))
+                    .collect();
+                (
+                    Status::Divergence,
+                    format!(
+                        "every request recorded at RequestResponse, but {} at Metadata (who, what, when, the result): \
+                         by decision, a record never carries a secret, and their bodies would",
+                        named.join(", ")
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!(
+                        "recorded at less than RequestResponse: {}",
+                        lowered.join("; ")
+                    ),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242461",
+            rule: "SV-242461r961863_rule",
+            stig_id: "CNTR-K8-003280",
+            severity: Severity::CatII,
+            title: "Kubernetes API Server audit logs must be enabled.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component(APISERVER) else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            match (apiserver.flags().get("audit-policy-file"), &s.audit_policy) {
+                (None, _) => (
+                    Status::NotMet,
+                    "the API server runs without --audit-policy-file".to_string(),
+                ),
+                (Some(path), None) => (
+                    Status::NotMet,
+                    format!("{path} does not read as an audit policy"),
+                ),
+                (Some(path), Some(p)) if p.rules.is_empty() => {
+                    (Status::NotMet, format!("{path} has no rules"))
+                }
+                (Some(path), Some(p)) => (
+                    Status::Met,
+                    format!("{path}: an audit policy of {} rules", p.rules.len()),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242462",
+            rule: "SV-242462r961863_rule",
+            stig_id: "CNTR-K8-003290",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must be set to audit log max size.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            at_least(
+                s,
+                "audit-log-maxsize",
+                100,
+                "default 0: the log is never rotated by size",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242463",
+            rule: "SV-242463r961863_rule",
+            stig_id: "CNTR-K8-003300",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must be set to audit log maximum backup.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            at_least(
+                s,
+                "audit-log-maxbackup",
+                10,
+                "default 0: no limit on the files kept",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242464",
+            rule: "SV-242464r961863_rule",
+            stig_id: "CNTR-K8-003310",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server audit log retention must be set.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| at_least(s, "audit-log-maxage", 30, "default 0: no retention by age"),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242465",
+            rule: "SV-242465r961863_rule",
+            stig_id: "CNTR-K8-003320",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server audit log path must be set.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component(APISERVER) else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            match (apiserver.flags().get("audit-log-path"), s.audit_log_dir) {
+                (None, _) => (
+                    Status::NotMet,
+                    "the API server runs without --audit-log-path".to_string(),
+                ),
+                (Some(path), Some(true)) if path != "-" => {
+                    (Status::Met, format!("{path}, in a directory the node has"))
+                }
+                (Some(path), _) => (
+                    Status::NotMet,
+                    format!("{path} is not a path in a directory the node has"),
+                ),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "U7S-001",
             rule: "U7S-001",
             stig_id: "nix-usernetes policy",
@@ -1092,6 +1397,28 @@ mod tests {
         }
     }
 
+    /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
+    fn decided_policy() -> crate::snapshot::AuditPolicy {
+        crate::snapshot::AuditPolicy {
+            rules: vec![
+                crate::snapshot::AuditRule {
+                    level: "Metadata".into(),
+                    resources: vec![
+                        "secrets".into(),
+                        "serviceaccounts/token".into(),
+                        "tokenreviews".into(),
+                    ],
+                    narrowed: false,
+                },
+                crate::snapshot::AuditRule {
+                    level: "RequestResponse".into(),
+                    resources: vec![],
+                    narrowed: false,
+                },
+            ],
+        }
+    }
+
     fn fips_build() -> crate::gobuild::GoBuild {
         crate::gobuild::GoBuild {
             go_version: "go1.26.10".into(),
@@ -1194,6 +1521,11 @@ mod tests {
                         "--request-timeout=60s",
                         "--kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt",
                         "--encryption-provider-config=/etc/kubernetes/pki/encryption.yaml",
+                        "--audit-policy-file=/etc/u7s/audit-policy.yaml",
+                        "--audit-log-path=/var/log/kubernetes/audit/audit.log",
+                        "--audit-log-maxage=30",
+                        "--audit-log-maxbackup=10",
+                        "--audit-log-maxsize=100",
                     ],
                 ),
                 process(
@@ -1230,6 +1562,8 @@ mod tests {
                 mode: 0o600,
                 providers: vec!["aesgcm".into(), "identity".into()],
             }),
+            audit_policy: Some(decided_policy()),
+            audit_log_dir: Some(true),
         }
     }
 
@@ -1253,12 +1587,13 @@ mod tests {
             "V-242376", "V-242377", "V-242378", "V-242379", "V-242380", "V-242384", "V-242385",
             "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242424",
             "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003", "U7S-004",
+            "V-242402", "V-242403", "V-242461", "V-242462", "V-242463", "V-242464", "V-242465",
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
         }
         // What the configuration already meets: no read-only port is set, and the default is 0; the PKI's files are
         // as tight as the STIG asks (OpenSSL writes keys owner-only).
-        for vuln in ["V-242387", "V-242466", "V-242467"] {
+        for vuln in ["V-242387", "V-242398", "V-242466", "V-242467"] {
             assert_eq!(status(&snapshot, vuln), Status::Met, "{vuln}");
         }
     }
@@ -1267,7 +1602,7 @@ mod tests {
     fn the_hardened_node_meets_every_rule_and_diverges_only_where_decided() {
         let snapshot = hardened();
         for finding in run_all(&snapshot) {
-            let expected = if finding.rule.vuln == "V-242392" {
+            let expected = if ["V-242392", "V-242403"].contains(&finding.rule.vuln) {
                 Status::Divergence
             } else {
                 Status::Met
@@ -1493,6 +1828,118 @@ mod tests {
         ] {
             assert_eq!(loopback_url(url), loopback, "{url}");
         }
+    }
+
+    fn judged(snapshot: &Snapshot, vuln: &str) -> crate::rule::Finding {
+        checks()
+            .iter()
+            .find(|c| c.rule.vuln == vuln)
+            .unwrap()
+            .run(snapshot)
+    }
+
+    #[test]
+    fn the_audit_policy_is_met_by_the_stig_s_one_rule_and_a_divergence_only_for_secret_bearing_resources()
+     {
+        let mut snapshot = hardened();
+        let finding = judged(&snapshot, "V-242403");
+        assert_eq!(finding.status, Status::Divergence);
+        assert!(
+            finding
+                .evidence
+                .contains("secrets, serviceaccounts/token, tokenreviews at Metadata"),
+            "{}",
+            finding.evidence
+        );
+        let catch_all = decided_policy().rules[1].clone();
+        snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
+            rules: vec![catch_all.clone()],
+        });
+        assert_eq!(
+            judged(&snapshot, "V-242403").status,
+            Status::Met,
+            "the STIG's own policy"
+        );
+        // Lowering anything else, or dropping it, is not the decided divergence.
+        for earlier in [
+            crate::snapshot::AuditRule {
+                level: "Metadata".into(),
+                resources: vec!["configmaps".into()],
+                narrowed: false,
+            },
+            crate::snapshot::AuditRule {
+                level: "None".into(),
+                resources: vec!["secrets".into()],
+                narrowed: false,
+            },
+            crate::snapshot::AuditRule {
+                level: "Metadata".into(),
+                resources: vec![],
+                narrowed: true,
+            },
+        ] {
+            snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
+                rules: vec![earlier.clone(), catch_all.clone()],
+            });
+            assert_eq!(
+                judged(&snapshot, "V-242403").status,
+                Status::NotMet,
+                "{earlier:?}"
+            );
+        }
+        // A last rule that is not RequestResponse for everything records too little.
+        snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
+            rules: vec![crate::snapshot::AuditRule {
+                level: "Metadata".into(),
+                resources: vec![],
+                narrowed: false,
+            }],
+        });
+        assert_eq!(judged(&snapshot, "V-242403").status, Status::NotMet);
+        snapshot.audit_policy = None;
+        assert_eq!(judged(&snapshot, "V-242403").status, Status::NotMet);
+        assert_eq!(judged(&snapshot, "V-242461").status, Status::NotMet);
+    }
+
+    #[test]
+    fn the_audit_log_s_path_rotation_and_retention_are_judged_by_their_flags() {
+        let mut snapshot = hardened();
+        for vuln in [
+            "V-242398", "V-242402", "V-242461", "V-242462", "V-242463", "V-242464", "V-242465",
+        ] {
+            assert_eq!(
+                judged(&snapshot, vuln).status,
+                Status::Met,
+                "{vuln}: {}",
+                judged(&snapshot, vuln).evidence
+            );
+        }
+        snapshot.audit_log_dir = Some(false);
+        assert_eq!(
+            judged(&snapshot, "V-242465").status,
+            Status::NotMet,
+            "a path in no directory"
+        );
+        let apiserver = snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "kube-apiserver")
+            .unwrap();
+        apiserver.args.retain(|a| !a.starts_with("--audit-log"));
+        apiserver.args.push("--audit-log-maxsize=50".into());
+        apiserver
+            .args
+            .push("--feature-gates=DynamicAuditing=true".into());
+        for vuln in [
+            "V-242398", "V-242402", "V-242462", "V-242463", "V-242464", "V-242465",
+        ] {
+            assert_eq!(judged(&snapshot, vuln).status, Status::NotMet, "{vuln}");
+        }
+        assert!(
+            judged(&snapshot, "V-242462")
+                .evidence
+                .contains("--audit-log-maxsize=50")
+        );
     }
 
     #[test]

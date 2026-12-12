@@ -66,6 +66,7 @@ up:
         --volume u7s-kubelet:/var/lib/kubelet \
         --volume u7s-containerd:/var/lib/containerd \
         --volume u7s-local-path:/opt/local-path-provisioner \
+        --volume u7s-audit:/var/log/kubernetes/audit \
         --env NODE_NAME={{NODE_NAME}} \
         {{IMAGE}}
 
@@ -80,7 +81,7 @@ restart: down up
 
 # Stop and wipe all state, persistent volumes included. Next `just up && just init` starts fresh.
 reset: down
-    podman volume rm -f u7s-pki u7s-etcd u7s-kubelet u7s-containerd u7s-local-path 2>/dev/null || true
+    podman volume rm -f u7s-pki u7s-etcd u7s-kubelet u7s-containerd u7s-local-path u7s-audit 2>/dev/null || true
     rm -f kubeconfig
     @echo "State wiped. Run 'just up && just init' to start fresh."
 
@@ -158,6 +159,7 @@ check keep="":
         --volume /var/lib/etcd \
         --volume /var/lib/kubelet \
         --volume /var/lib/containerd \
+        --volume /var/log/kubernetes/audit \
         --env NODE_NAME=$node \
         $tag >/dev/null
     just _gen-pki $name $node >/dev/null
@@ -313,16 +315,18 @@ _settle control +nodes:
     set -uo pipefail
     k() { podman exec {{control}} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
     for i in $(seq 1 90); do
-        settled=yes
-        k get --raw /readyz >/dev/null 2>&1 || settled=no
-        [ "$(k get nodes --no-headers 2>/dev/null | awk '$2 != "Ready"' | wc -l)" = 0 ] || settled=no
+        waiting=()
+        k get --raw /readyz >/dev/null 2>&1 || waiting+=("the API server's readyz")
+        notready=$(k get nodes --no-headers 2>/dev/null | awk '$2 != "Ready" { print $1 }' | tr '\n' ' ')
+        [ -z "$notready" ] || waiting+=("nodes not Ready: $notready")
         for n in {{nodes}}; do
-            [ "$(podman exec $n curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:10256/healthz)" = 200 ] || settled=no
+            code=$(podman exec $n curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:10256/healthz)
+            [ "$code" = 200 ] || waiting+=("$n's kube-proxy (healthz $code)")
         done
-        [ $settled = yes ] && exit 0
+        [ ${#waiting[@]} = 0 ] && exit 0
         sleep 2
     done
-    echo "  {{control}} did not settle in three minutes"; exit 1
+    echo "  {{control}} did not settle in three minutes; still waiting for: $(IFS=';'; echo "${waiting[*]}")"; exit 1
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
 

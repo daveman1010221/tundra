@@ -55,7 +55,7 @@ node_ip()  { echo "$BRIDGE_NET.$((11 + $(index_of "$1")))"; }
 pod_cidr() { echo "$POD_NET.$(index_of "$1").0/24"; }
 ctr()      { echo "$CLUSTER-$1"; }
 role()     { jq -r --arg n "$1" '.nodes[] | select(.name == $n) | .role' <<<"$TOPO"; }
-volumes()  { local v=(pki etcd); [ "$(role "$1")" = Worker ] && v=(pki kubelet containerd local-path); printf "$CLUSTER-$1-%s\n" "${v[@]}"; }
+volumes()  { local v=(pki etcd audit); [ "$(role "$1")" = Worker ] && v=(pki kubelet containerd local-path); printf "$CLUSTER-$1-%s\n" "${v[@]}"; }
 state()    { podman container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
 cp_kubectl() { podman exec "$(ctr "$CP")" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 
@@ -158,6 +158,7 @@ start_node() {
             *-containerd) vols+=(--volume "$v:/var/lib/containerd") ;;
             *-local-path) vols+=(--volume "$v:/opt/local-path-provisioner") ;;
             *-etcd)       vols+=(--volume "$v:/var/lib/etcd") ;;
+            *-audit)      vols+=(--volume "$v:/var/log/kubernetes/audit") ;;
         esac
     done
     echo "Starting node $c ($(role "$n"), $(node_ip "$n"))."
@@ -421,7 +422,7 @@ cmd_down() {
 cmd_reset() {
     cmd_down
     local v
-    podman volume ls -q | grep -E "^$CLUSTER-.+-(pki|etcd|kubelet|containerd|local-path)\$" | while read -r v; do
+    podman volume ls -q | grep -E "^$CLUSTER-.+-(pki|etcd|kubelet|containerd|local-path|audit)\$" | while read -r v; do
         podman volume rm -f "$v" >/dev/null
     done
     rm -f "$KUBECONFIG_OUT"

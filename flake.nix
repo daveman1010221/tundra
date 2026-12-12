@@ -311,6 +311,11 @@
             --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key \
             --etcd-servers=https://127.0.0.1:2379 \
             --encryption-provider-config=/etc/kubernetes/pki/encryption.yaml \
+            --audit-policy-file=/etc/u7s/audit-policy.yaml \
+            --audit-log-path=/var/log/kubernetes/audit/audit.log \
+            --audit-log-maxage=30 \
+            --audit-log-maxbackup=10 \
+            --audit-log-maxsize=100 \
             --kubelet-certificate-authority=/etc/kubernetes/pki/kubelet-serving-ca.crt \
             --kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt \
             --kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key \
@@ -596,6 +601,23 @@
         '';
 
         # A template: u7s-prepare writes it with the node's pod range at every start.
+        # The API server's audit policy (V-242403, V-242461): every request recorded with its request and response bodies,
+        # but Secrets, service-account tokens and token reviews at Metadata (who, what, when, the result), since their
+        # bodies would carry the secret into the record: a written divergence from the STIG's one RequestResponse rule.
+        # Carried in /etc/u7s, outside the /etc/kubernetes volume, so a new image's policy is the one read.
+        auditPolicy = pkgs.writeText "audit-policy.yaml" ''
+          apiVersion: audit.k8s.io/v1
+          kind: Policy
+          rules:
+            - level: Metadata
+              resources:
+                - group: ""
+                  resources: [secrets, serviceaccounts/token]
+                - group: authentication.k8s.io
+                  resources: [tokenreviews]
+            - level: RequestResponse
+        '';
+
         cniConfig = pkgs.writeText "10-u7s.conflist.in" ''
           {
             "cniVersion": "1.0.0",
@@ -1015,6 +1037,9 @@
 
             mkdir -p var/lib/kubelet run/containerd run/kubernetes lib/modules
           '' + pkgs.lib.optionalString runsControlPlane ''
+            # the API server's audit policy (auditPolicy)
+            mkdir -p etc/u7s
+            cp ${auditPolicy} etc/u7s/audit-policy.yaml
 
             # ── Cluster bootstrap resources ────────────────────────────────────
             # Applied by the cluster-bootstrap service after apiserver is ready.
@@ -1048,6 +1073,8 @@
               "/opt/local-path-provisioner" = {};
             } // pkgs.lib.optionalAttrs runsControlPlane {
               "/var/lib/etcd"         = {};
+              # The API server's audit log: 11 files of 100 MB at most (V-242462, V-242463).
+              "/var/log/kubernetes/audit" = {};
             };
             Labels = {
               "org.opencontainers.image.description" = description;

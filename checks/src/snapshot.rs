@@ -45,6 +45,28 @@ pub struct Snapshot {
     /// The API server's encryption of Secrets at rest, from the file its `--encryption-provider-config` names: never
     /// its keys.
     pub encryption: Option<Encryption>,
+    /// The API server's audit policy, from the file its `--audit-policy-file` names; `None` when it names none, or the
+    /// file does not read as one.
+    pub audit_policy: Option<AuditPolicy>,
+    /// Whether the directory of the API server's `--audit-log-path` exists in the node.
+    pub audit_log_dir: Option<bool>,
+}
+
+/// An audit policy (`audit.k8s.io/v1 Policy`): its rules, in order; the first that matches a request decides.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditPolicy {
+    pub rules: Vec<AuditRule>,
+}
+
+/// One rule of an audit policy, as the checks need it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditRule {
+    /// `None`, `Metadata`, `Request` or `RequestResponse`.
+    pub level: String,
+    /// The resources it names (`secrets`, `serviceaccounts/token`); empty for every resource.
+    pub resources: Vec<String>,
+    /// Whether it is narrowed otherwise: to users, groups, verbs, namespaces or non-resource URLs.
+    pub narrowed: bool,
 }
 
 /// How the API server stores Secrets, as its encryption configuration says: what the checks need, and no key.

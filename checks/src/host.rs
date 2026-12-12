@@ -12,7 +12,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use anyhow::{Context, Result};
 
 use crate::certificate::parse_pem;
-use crate::snapshot::{Encryption, PkiFile, Process, Snapshot};
+use crate::snapshot::{AuditPolicy, AuditRule, Encryption, PkiFile, Process, Snapshot};
 
 /// Where nix-usernetes keeps the cluster's CA certificate, in every node.
 pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
@@ -120,6 +120,16 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
                 .to_string();
             encryption(&in_root(proc_root, apiserver.pid, &path))
         });
+    let apiserver = processes.iter().find(|p| p.program == "kube-apiserver");
+    let audit_policy = apiserver.and_then(|a| {
+        let path = a.flags().get("audit-policy-file")?.to_string();
+        audit_policy(&in_root(proc_root, a.pid, &path))
+    });
+    let audit_log_dir = apiserver.and_then(|a| {
+        let path = a.flags().get("audit-log-path")?.to_string();
+        let dir = Path::new(&path).parent()?.to_str()?.to_string();
+        Some(in_root(proc_root, a.pid, &dir).is_dir())
+    });
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -132,6 +142,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0),
         encryption,
+        audit_policy,
+        audit_log_dir,
     })
 }
 
@@ -184,6 +196,56 @@ fn encryption(file: &Path) -> Option<Encryption> {
         .filter_map(|p| p.as_mapping()?.keys().next()?.as_str().map(str::to_string))
         .collect();
     Some(Encryption { mode, providers })
+}
+
+/// The audit policy at `file`: each rule's level, the resources it names, and whether it is narrowed otherwise.
+fn audit_policy(file: &Path) -> Option<AuditPolicy> {
+    let policy: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    if policy.get("kind")?.as_str()? != "Policy" {
+        return None;
+    }
+    let listed = |rule: &serde_yaml::Value, key: &str| {
+        rule.get(key)
+            .and_then(|v| v.as_sequence())
+            .is_some_and(|s| !s.is_empty())
+    };
+    let rules = policy
+        .get("rules")?
+        .as_sequence()?
+        .iter()
+        .map(|rule| AuditRule {
+            level: rule
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            resources: rule
+                .get("resources")
+                .and_then(|v| v.as_sequence())
+                .into_iter()
+                .flatten()
+                .flat_map(|group| {
+                    group
+                        .get("resources")
+                        .and_then(|v| v.as_sequence())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r.as_str().map(str::to_string))
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            narrowed: [
+                "users",
+                "userGroups",
+                "verbs",
+                "namespaces",
+                "nonResourceURLs",
+            ]
+            .iter()
+            .any(|k| listed(rule, k)),
+        })
+        .collect();
+    Some(AuditPolicy { rules })
 }
 
 fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {

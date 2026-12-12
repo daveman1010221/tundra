@@ -20,4 +20,4 @@ pub mod snapshot;
 
 pub use certificate::Certificate;
 pub use rule::{Finding, Rule, Severity, Status};
-pub use snapshot::{Encryption, PkiFile, Process, Snapshot};
+pub use snapshot::{AuditPolicy, AuditRule, Encryption, PkiFile, Process, Snapshot};
