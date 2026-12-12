@@ -4,7 +4,8 @@
 //!   u7s-pki node --node <name> --ip <address>                               a worker's certificates, in pki/nodes/<name>/
 //!   u7s-pki super-admin --server <url> --out <file>                         a one-hour system:masters kubeconfig
 //!   u7s-pki kubeconfig --server <url>                                       the administrator's, self-contained
-//!   u7s-pki renew [--force] [--restart]                                     what is past half its life, issued again
+//!   u7s-pki renew [--force] [--rotate-now] [--restart] [--scope own|nodes]  CAs rotated, what is past half its life
+//!                                                                           issued again
 //!
 //! What exists is kept: run again, each command makes only what is missing (`--reissue` makes certificates anew).
 
@@ -14,9 +15,72 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use time::OffsetDateTime;
 use u7s_pki::{
-    ADMIN_GROUP, CLUSTER, LEAF_DAYS, Pki, control_plane, kubeconfig, kubeconfig_embedded, node,
-    services_for, write,
+    ADMIN_GROUP, CLUSTER, LEAF_DAYS, Pki, Step, control_plane, kubeconfig, kubeconfig_embedded,
+    node, services_for, write,
 };
+
+/// The node's services in the order they are restarted: what serves before what calls it.
+const SERVICE_ORDER: [&str; 7] = [
+    "etcd",
+    "kube-apiserver",
+    "kube-controller-manager",
+    "kube-scheduler",
+    "kubelet",
+    "kube-proxy",
+    "kube-nftpolicy",
+];
+
+/// `kubectl` as the administrator, on the node; its output.
+fn kubectl(dir: &std::path::Path, args: &[&str]) -> Result<String> {
+    let out = std::process::Command::new("kubectl")
+        .arg("--kubeconfig")
+        .arg(dir.join("admin.conf"))
+        .args(args)
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "kubectl {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The cluster's own workloads (kube-system's), started again and waited for: they read the cluster's CA bundle anew,
+/// which the new CA has been in for a day, before it signs. CoreDNS reads it once (its client-go is older than 1.36's
+/// reloading); the components reload theirs, and Polar's agents restart hourly.
+fn restart_cluster_workloads(dir: &std::path::Path) -> Result<()> {
+    let names = kubectl(
+        dir,
+        &[
+            "-n",
+            "kube-system",
+            "get",
+            "deployments,daemonsets",
+            "-o",
+            "name",
+        ],
+    )?;
+    let names: Vec<&str> = names.lines().filter(|l| !l.is_empty()).collect();
+    for name in &names {
+        kubectl(dir, &["-n", "kube-system", "rollout", "restart", name])?;
+    }
+    for name in &names {
+        kubectl(
+            dir,
+            &[
+                "-n",
+                "kube-system",
+                "rollout",
+                "status",
+                name,
+                "--timeout=300s",
+            ],
+        )?;
+        println!("restarted {name}");
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Role {
@@ -91,9 +155,12 @@ enum Command {
         #[arg(long)]
         restart: bool,
         /// Whose certificates: this node's own (the node's renewal service), or the workers' in pki/nodes/
-        /// (cluster.sh, which carries them).
+        /// (cluster.sh, which carries them). The CAs are rotated with the node's own.
         #[arg(long, value_enum, default_value = "own")]
         scope: Scope,
+        /// Take each CA's next rotation step now, whatever its age (trust, then sign, then drop: three runs).
+        #[arg(long)]
+        rotate_now: bool,
     },
 }
 
@@ -106,22 +173,42 @@ fn main() -> Result<()> {
             force,
             restart,
             scope,
+            rotate_now,
         } => {
+            let _held = pki.lock()?;
             let workers = |file: &str| file.starts_with("nodes/");
-            let renewed = pki.renew_where(now, LEAF_DAYS, force, |file| {
-                (scope == Scope::Nodes) == workers(file)
-            })?;
-            let mut services: Vec<&str> = Vec::new();
-            for leaf in &renewed {
-                println!("renewed {}", leaf.file);
-                for service in services_for(&leaf.file) {
-                    if !services.contains(service) {
-                        services.push(service);
-                    }
+            let own = |file: &str| (scope == Scope::Nodes) == workers(file);
+            let mut steps = Vec::new();
+            if scope == Scope::Own {
+                let pending = pki.pending(now, rotate_now)?;
+                if restart && pending.contains(&(CLUSTER, Step::Sign)) {
+                    restart_cluster_workloads(&args.dir)?;
+                }
+                steps = pki.rotate(now, rotate_now)?;
+                for (ca, step) in &steps {
+                    println!("rotated {}: {step:?}", ca.file);
                 }
             }
+            let renewed = pki.renew_where(now, LEAF_DAYS, force, own)?;
+            // A CA's step changes what every service on the node trusts or holds: all of them restart. Otherwise,
+            // those that hold a renewed certificate.
+            let held: Vec<String> = if steps.is_empty() {
+                renewed.iter().map(|l| l.file.clone()).collect()
+            } else {
+                pki.issued()?
+                    .into_iter()
+                    .map(|l| l.file)
+                    .filter(|f| own(f))
+                    .collect()
+            };
+            for leaf in &renewed {
+                println!("renewed {}", leaf.file);
+            }
+            let services: Vec<&str> = SERVICE_ORDER
+                .into_iter()
+                .filter(|s| held.iter().any(|f| services_for(f).contains(s)))
+                .collect();
             if restart && !services.is_empty() {
-                // etcd before the API server, in the order the map gives them.
                 let status = std::process::Command::new("vigil")
                     .args(["services", "restart"])
                     .args(&services)
@@ -140,6 +227,7 @@ fn main() -> Result<()> {
             ip,
             reissue,
         } => {
+            let _held = pki.lock()?;
             pki.ensure_cas(now)?;
             pki.ensure_service_account_key()?;
             let mut leaves = control_plane(&name, &ip);
@@ -195,6 +283,7 @@ fn main() -> Result<()> {
             ip,
             reissue,
         } => {
+            let _held = pki.lock()?;
             pki.ensure_cas(now)?;
             for leaf in node(&name, &ip, &format!("nodes/{name}/")) {
                 if pki.issue(&leaf, now, LEAF_DAYS, reissue)? {

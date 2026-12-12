@@ -257,14 +257,14 @@ carry() {
 node_credentials() {
     local w=$1
     podman exec "$(ctr "$CP")" u7s-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
-    carry "$w" ca.crt ca.crt 644
-    carry "$w" kubelet-client-ca.crt kubelet-client-ca.crt 644
 }
 
-# What a worker holds of its certificates, as made on the control plane: a fingerprint of them, which the worker keeps
-# (pki/carried.sha256) once they are carried to it.
+# What a worker holds of its certificates and the CAs it trusts, as the control plane has them: a fingerprint of them,
+# which the worker keeps (pki/carried.sha256) once they are carried to it. A CA's rotation changes the bundles, so it is
+# carried as a renewal is.
 fingerprint() {
-    podman exec "$(ctr "$CP")" sh -c "cat /etc/kubernetes/pki/nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
+    podman exec "$(ctr "$CP")" sh -c \
+        "cd /etc/kubernetes/pki && cat ca.crt kubelet-client-ca.crt nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
 }
 
 # A worker given its certificates as the control plane now has them, if it holds others or none: its serving
@@ -280,6 +280,8 @@ refresh_worker() {
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     [ "$want" = "$held" ] && return
     podman exec "$c" test -f /etc/kubernetes/kubelet.conf 2>/dev/null && joined=yes
+    carry "$w" ca.crt ca.crt 644
+    carry "$w" kubelet-client-ca.crt kubelet-client-ca.crt 644
     carry "$w" "nodes/$w/kubelet-serving.crt" kubelet-serving.crt 644
     carry "$w" "nodes/$w/kubelet-serving.key" kubelet-serving.key 600
     write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy "$server"
@@ -322,11 +324,11 @@ schedule_renewal() {
 # back with new ones, and on a schedule (`just cluster-renew`).
 cmd_renew() {
     local n force=()
-    [ "${1:-}" = --force ] && force=(--force)
+    [ "${1:-}" = --force ] && { force=(--force); shift; }
     [ "$(state "$(ctr "$CP")")" = running ] || { echo "The control plane is not running." >&2; return 1; }
     podman exec "$(ctr "$CP")" test -f /etc/kubernetes/pki/issued.json 2>/dev/null || { echo "No PKI yet: nothing to renew."; return 0; }
-    if [ ${#force[@]} -gt 0 ]; then
-        podman exec "$(ctr "$CP")" u7s-pki renew --force --restart | sed "s/^/  cp: /"
+    if [ ${#force[@]} -gt 0 ] || [ "${1:-}" = --rotate-now ]; then
+        podman exec "$(ctr "$CP")" u7s-pki renew "${force[@]}" "$@" --restart | sed "s/^/  cp: /"
     fi
     podman exec "$(ctr "$CP")" u7s-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
     # Joined workers only: joining one, with its labels and taints, is init's.
@@ -440,5 +442,5 @@ case "${1:-}" in
     kubeconfig) cmd_kubeconfig ;;
     renew)      shift; cmd_renew "$@" ;;
     status)     cmd_status ;;
-    *)          echo "usage: $0 up|init|down|reset|kubeconfig|renew [--force]|status" >&2; exit 2 ;;
+    *)          echo "usage: $0 up|init|down|reset|kubeconfig|renew [--force] [--rotate-now]|status" >&2; exit 2 ;;
 esac

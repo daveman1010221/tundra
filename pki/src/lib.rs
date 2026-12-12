@@ -22,8 +22,26 @@ use time::{Duration, OffsetDateTime};
 /// The group the cluster's administrator is in, bound to `cluster-admin` by the cluster's bootstrap.
 pub const ADMIN_GROUP: &str = "u7s:cluster-admins";
 
-/// How long a CA's certificate lives.
-pub const CA_DAYS: i64 = 3650;
+/// How long a CA's certificate lives: two years, its rotation begun once half of it has gone ([`Pki::rotate`]), the rule
+/// component certificates renew by.
+pub const CA_DAYS: i64 = 730;
+
+/// How long each step of a CA's rotation waits on the one before: the new CA is trusted a day before it signs, and the
+/// old one is trusted a day after the last certificate it signed was issued again. A day is long enough for every node
+/// to be carried what changed (hourly) and every client that reads its CA once to start again (Polar's agents restart
+/// hourly; the cluster's own workloads are restarted by the rotation).
+pub const ROTATION_DWELL: Duration = Duration::days(1);
+
+/// A step of a CA's rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// A new CA made, and trusted beside the old in the bundle (`<ca>.crt`); the old one still signs.
+    Trust,
+    /// The new CA signs, and everything the CA covers is issued again by it.
+    Sign,
+    /// The old CA leaves the bundle.
+    Drop,
+}
 
 /// How long a component's certificate lives: seven days, renewed once half of it has gone ([`Pki::renew`]). A short
 /// life is the revocation Kubernetes's client certificates otherwise lack.
@@ -295,23 +313,122 @@ impl Pki {
             if self.path(ca.file, "crt").exists() {
                 continue;
             }
-            let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
-            let mut params = CertificateParams::new(Vec::<String>::new())?;
-            params
-                .distinguished_name
-                .push(DnType::CommonName, ca.common_name);
-            params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
-            params.key_usages = vec![
-                KeyUsagePurpose::KeyCertSign,
-                KeyUsagePurpose::CrlSign,
-                KeyUsagePurpose::DigitalSignature,
-            ];
-            params.not_before = now - Duration::minutes(5);
-            params.not_after = now + Duration::days(CA_DAYS);
-            let cert = params.self_signed(&key)?;
-            self.write_pair(ca.file, &cert.pem(), &key.serialize_pem())?;
+            let (cert, key) = make_ca(ca, now)?;
+            self.write_pair(ca.file, &cert, &key)?;
         }
         Ok(())
+    }
+
+    /// The PKI held for the caller alone, until the guard is dropped: the node's renewal and the cluster's never
+    /// interleave, so no certificate is ever written beside another's key.
+    pub fn lock(&self) -> Result<fs::File> {
+        fs::create_dir_all(&self.root)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join(".lock"))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// The step each CA's rotation is due to take at `now` (every one's next step, if `now_regardless`), not taken.
+    pub fn pending(&self, now: OffsetDateTime, now_regardless: bool) -> Result<Vec<(Ca, Step)>> {
+        let mut steps = Vec::new();
+        for ca in CAS {
+            if let Some(step) = self.due_step(ca, now, now_regardless)? {
+                steps.push((ca, step));
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Each CA's rotation, its due step taken ([`Pki::pending`]); the steps taken. A CA's rotation begins once half its
+    /// life has gone. Where a rotation stands is read from the files alone (a `<ca>.next.crt` is a CA trusted and not yet
+    /// signing; a bundle of two without it, one signing with the old still trusted), and each step is written so that
+    /// one cut short is taken again whole: a restart always resumes it.
+    pub fn rotate(&self, now: OffsetDateTime, now_regardless: bool) -> Result<Vec<(Ca, Step)>> {
+        let steps = self.pending(now, now_regardless)?;
+        for (ca, step) in &steps {
+            let bundle = pem_blocks(&fs::read_to_string(self.path(ca.file, "crt"))?);
+            let next = format!("{}.next", ca.file);
+            match step {
+                Step::Trust => {
+                    let (cert, key) = make_ca(*ca, now)?;
+                    // The bundle first: cut short here, the new CA is dropped again, having signed nothing.
+                    write(
+                        &self.path(ca.file, "crt"),
+                        &format!("{}{cert}", bundle[0]),
+                        0o644,
+                    )?;
+                    self.write_pair(&next, &cert, &key)?;
+                }
+                Step::Sign => {
+                    let cert = fs::read_to_string(self.path(&next, "crt"))?;
+                    let old = bundle
+                        .iter()
+                        .find(|b| **b != cert)
+                        .cloned()
+                        .unwrap_or_default();
+                    // The key first: cut short here, the step is taken again, the bundle put in order then.
+                    write(
+                        &self.path(ca.file, "key"),
+                        &fs::read_to_string(self.path(&next, "key"))?,
+                        0o600,
+                    )?;
+                    write(&self.path(ca.file, "crt"), &format!("{cert}{old}"), 0o644)?;
+                    fs::remove_file(self.path(&next, "key"))?;
+                    fs::remove_file(self.path(&next, "crt"))?;
+                    for leaf in self.issued()?.into_iter().filter(|l| l.ca == *ca) {
+                        let (cert, key) = self.sign(&leaf, now, Duration::days(LEAF_DAYS))?;
+                        self.write_pair(&leaf.file, &cert, &key)?;
+                    }
+                }
+                Step::Drop => write(&self.path(ca.file, "crt"), &bundle[0], 0o644)?,
+            }
+        }
+        Ok(steps)
+    }
+
+    fn due_step(&self, ca: Ca, now: OffsetDateTime, now_regardless: bool) -> Result<Option<Step>> {
+        let next = self.path(&format!("{}.next", ca.file), "crt");
+        if next.exists() {
+            let (start, _) = validity(&fs::read_to_string(&next)?)?;
+            let ready = now.unix_timestamp() - start >= ROTATION_DWELL.whole_seconds();
+            return Ok((now_regardless || ready).then_some(Step::Sign));
+        }
+        let bundle = pem_blocks(&fs::read_to_string(self.path(ca.file, "crt"))?);
+        if bundle.len() == 1 {
+            let (start, end) = validity(&bundle[0])?;
+            let past_half = now.unix_timestamp() - start > (end - start) / 2;
+            return Ok((now_regardless || past_half).then_some(Step::Trust));
+        }
+        // Signing with the new, the old still trusted: dropped once every certificate the CA covers is the new one's,
+        // and the earliest of them a day old, so every node has been carried them.
+        let signer = x509_parser::pem::parse_x509_pem(bundle[0].as_bytes())
+            .map_err(|e| anyhow!("{}: {e}", ca.file))?
+            .1;
+        let signer = signer
+            .parse_x509()
+            .map_err(|e| anyhow!("{}: {e}", ca.file))?;
+        let mut earliest = i64::MAX;
+        for leaf in self.issued()?.into_iter().filter(|l| l.ca == ca) {
+            let Ok(text) = fs::read_to_string(self.path(&leaf.file, "crt")) else {
+                return Ok(None);
+            };
+            let (_, pem) = x509_parser::pem::parse_x509_pem(text.as_bytes())
+                .map_err(|e| anyhow!("{}: {e}", leaf.file))?;
+            let cert = pem
+                .parse_x509()
+                .map_err(|e| anyhow!("{}: {e}", leaf.file))?;
+            if cert.verify_signature(Some(signer.public_key())).is_err() {
+                return Ok(None);
+            }
+            earliest = earliest.min(cert.validity().not_before.timestamp());
+        }
+        let settled = earliest == i64::MAX
+            || now.unix_timestamp() - earliest >= ROTATION_DWELL.whole_seconds();
+        Ok((now_regardless || settled).then_some(Step::Drop))
     }
 
     /// The service-account signing key (`sa.key`, `sa.pub`), made if it is not there.
@@ -423,8 +540,14 @@ impl Pki {
     }
 
     fn sign(&self, leaf: &Leaf, now: OffsetDateTime, life: Duration) -> Result<(String, String)> {
-        let ca_cert = fs::read_to_string(self.path(leaf.ca.file, "crt"))
-            .with_context(|| format!("no CA {}: make the CAs first", leaf.ca.file))?;
+        // The signer is the bundle's first; during a rotation the bundle holds the other CA too.
+        let ca_cert = pem_blocks(
+            &fs::read_to_string(self.path(leaf.ca.file, "crt"))
+                .with_context(|| format!("no CA {}: make the CAs first", leaf.ca.file))?,
+        )
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("{}: no certificate", leaf.ca.file))?;
         let ca_key = KeyPair::from_pem(&fs::read_to_string(self.path(leaf.ca.file, "key"))?)?;
         let issuer = Issuer::from_ca_cert_pem(&ca_cert, ca_key)?;
         let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
@@ -456,6 +579,44 @@ impl Pki {
         write(&self.path(file, "key"), key, 0o600)?;
         write(&self.path(file, "crt"), cert, 0o644)
     }
+}
+
+/// A new CA's certificate and key, as PEM: P-384, issuing leaves only, for [`CA_DAYS`] from `now`.
+fn make_ca(ca: Ca, now: OffsetDateTime) -> Result<(String, String)> {
+    let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
+    let mut params = CertificateParams::new(Vec::<String>::new())?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, ca.common_name);
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    params.not_before = now - Duration::minutes(5);
+    params.not_after = now + Duration::days(CA_DAYS);
+    let cert = params.self_signed(&key)?;
+    Ok((cert.pem(), key.serialize_pem()))
+}
+
+/// Each certificate in a PEM bundle, as its own PEM text, in order.
+fn pem_blocks(text: &str) -> Vec<String> {
+    const END: &str = "-----END CERTIFICATE-----";
+    text.split_inclusive(END)
+        .filter(|b| b.contains(END))
+        .map(|b| format!("{}\n", b.trim_start()))
+        .collect()
+}
+
+/// When the first certificate in `pem` becomes valid and lapses, in seconds since the epoch.
+fn validity(pem: &str) -> Result<(i64, i64)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(|e| anyhow!("{e}"))?;
+    let cert = pem.parse_x509().map_err(|e| anyhow!("{e}"))?;
+    Ok((
+        cert.validity().not_before.timestamp(),
+        cert.validity().not_after.timestamp(),
+    ))
 }
 
 /// `contents` written to `path` with `mode`, replacing what was there, its directory made if need be.

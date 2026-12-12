@@ -192,6 +192,13 @@ check keep="":
     podman exec $name u7s-pki renew --force --restart | tail -1 | sed 's/^/  /'
     for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
     tests/works.sh $name || status=1
+    # And a rotation of every CA (trust, sign, drop, each step at once), and the tests again.
+    echo "Rotating every CA, then checking that the node works again..."
+    for step in trust sign drop; do
+        podman exec $name u7s-pki renew --rotate-now --restart | grep '^rotated ca:' | sed 's/^/  /'
+        for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    done
+    tests/works.sh $name || status=1
     exit $status
 
 # Check a throwaway cluster (tests/cluster.dhall: `u7t`, a control plane and two workers, apiserver on 7543), built
@@ -254,6 +261,14 @@ check-cluster keep="":
     echo "Renewing every certificate, then checking that the cluster works again..."
     c renew --force | sed 's/^/  /'
     for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
+    # And a rotation of every CA (trust, sign, drop, each step at once, carried to the workers after each), and the
+    # tests again.
+    echo "Rotating every CA, then checking that the cluster works again..."
+    for step in trust sign drop; do
+        c renew --rotate-now | grep 'rotated ca:\|carried' | sed 's/^/  /'
+        for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    done
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
     # The scheduled renewal, run as its timer runs it: it must succeed, and find nothing due right after the above.
     if systemctl --user start $timer.service; then

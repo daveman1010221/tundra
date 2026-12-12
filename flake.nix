@@ -325,8 +325,6 @@
             --bind-address=127.0.0.1 \
             --cluster-cidr=${clusterCidr} \
             --cluster-name=kubernetes \
-            --cluster-signing-cert-file=/etc/kubernetes/pki/ca.crt \
-            --cluster-signing-key-file=/etc/kubernetes/pki/ca.key \
             --kubeconfig=/etc/kubernetes/controller-manager.conf \
             --leader-elect=false \
             --profiling=false \

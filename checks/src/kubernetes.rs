@@ -846,6 +846,54 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-006",
+            rule: "U7S-006",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "Every CA past half its life has its successor in place: rotation keeps up.",
+            ccis: &["CCI-000185"],
+        },
+        judge: |s| {
+            let cas: Vec<&crate::certificate::Certificate> = s
+                .pki
+                .iter()
+                .flat_map(|f| f.certificates.iter().filter(|c| c.is_ca))
+                .collect();
+            if cas.is_empty() {
+                return (
+                    Status::NotApplicable,
+                    "this node's PKI holds no CA".to_string(),
+                );
+            }
+            let fresh = |c: &crate::certificate::Certificate| {
+                s.now - c.not_before <= (c.not_after - c.not_before) / 2
+            };
+            let mut names: Vec<&str> = cas.iter().map(|c| c.common_name.as_str()).collect();
+            names.sort();
+            names.dedup();
+            let stale: Vec<&str> = names
+                .iter()
+                .copied()
+                .filter(|name| !cas.iter().any(|c| c.common_name == *name && fresh(c)))
+                .collect();
+            if stale.is_empty() {
+                (
+                    Status::Met,
+                    format!("each of {} CAs has one within half its life", names.len()),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!(
+                        "past half their life, with no successor: {}",
+                        stale.join(", ")
+                    ),
+                )
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -1131,6 +1179,22 @@ mod tests {
             .unwrap()
             .run(&snapshot);
         assert!(finding.evidence.contains("lapsed"), "{}", finding.evidence);
+    }
+
+    #[test]
+    fn a_ca_past_half_its_life_is_met_only_with_its_successor_beside_it() {
+        let mut snapshot = hardened();
+        let check = checks().iter().find(|c| c.rule.vuln == "U7S-006").unwrap();
+        assert_eq!(check.run(&snapshot).status, Status::Met);
+        snapshot.now = 2000 * 86_400;
+        let finding = check.run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(finding.evidence.ends_with(": ca"), "{}", finding.evidence);
+        let mut successor = cert_for("ca", &[], "ca", 3650);
+        successor.not_before = 1999 * 86_400;
+        successor.not_after = successor.not_before + 3650 * 86_400;
+        snapshot.pki[0].certificates.push(successor);
+        assert_eq!(check.run(&snapshot).status, Status::Met);
     }
 
     #[test]
