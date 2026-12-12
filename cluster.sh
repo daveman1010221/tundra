@@ -206,9 +206,9 @@ cmd_up() {
     for n in "${WORKERS[@]}"; do
         podman exec "$(ctr "$n")" test -f /etc/kubernetes/kubelet.conf 2>/dev/null \
             || { echo "Next: just cluster-init, to join the new nodes"; return; }
-        podman exec "$(ctr "$n")" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null \
-            || { echo "Next: just cluster-init, for kube-nftpolicy's credentials"; return; }
     done
+    # Certificates that lapsed or came due while the cluster was down, renewed and carried now.
+    cmd_renew
 }
 
 # ── init ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -241,43 +241,78 @@ users:
 YAML
 }
 
+# carry <worker> <file in the control plane's PKI> <file in the worker's> <mode>: the file replaced whole, never seen
+# half written.
+carry() {
+    podman exec "$(ctr "$CP")" cat "/etc/kubernetes/pki/$2" | podman exec -i "$(ctr "$1")" sh -c \
+        "umask 077; cat > /etc/kubernetes/pki/$3.partial && chmod $4 /etc/kubernetes/pki/$3.partial && mv /etc/kubernetes/pki/$3.partial /etc/kubernetes/pki/$3"
+}
+
 # A worker's certificates, made on the control plane by u7s-pki and kept on its volume (pki/nodes/<name>/): its
 # kubelet's, as the node it is (system:node:<name> in system:nodes, which the Node authorizer and NodeRestriction hold
 # to that node) and as the server the API server verifies (from the kubelet-serving CA); kube-proxy's
 # (system:kube-proxy); and kube-nftpolicy's (system:kube-nftpolicy, which its rbac.yaml lets read pods, namespaces and
-# NetworkPolicies). What a worker needs before its kubelet starts is carried at every init, so that a worker that joined
-# earlier gets what it lacks: the CAs it trusts, its serving certificate and key, and kube-nftpolicy's kubeconfig.
+# NetworkPolicies). The CAs a worker trusts are carried at every init; its certificates by refresh_worker.
 node_credentials() {
-    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1
-    c=$(ctr "$w")
+    local w=$1
     podman exec "$(ctr "$CP")" u7s-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
-    # carry <file in the control plane's PKI> <file in the worker's> <mode>, replacing it whole
-    carry() {
-        podman exec "$(ctr "$CP")" cat "/etc/kubernetes/pki/$1" | podman exec -i "$c" sh -c \
-            "umask 077; cat > /etc/kubernetes/pki/$2.partial && chmod $3 /etc/kubernetes/pki/$2.partial && mv /etc/kubernetes/pki/$2.partial /etc/kubernetes/pki/$2"
-    }
-    carry ca.crt ca.crt 644
-    carry kubelet-client-ca.crt kubelet-client-ca.crt 644
-    carry "nodes/$w/kubelet-serving.crt" kubelet-serving.crt 644
-    carry "nodes/$w/kubelet-serving.key" kubelet-serving.key 600
-    podman exec "$c" test -f /etc/kubernetes/kube-nftpolicy.conf 2>/dev/null \
-        || write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy \
-            "https://$(node_ip "$CP"):6443"
+    carry "$w" ca.crt ca.crt 644
+    carry "$w" kubelet-client-ca.crt kubelet-client-ca.crt 644
 }
 
-# A worker joins once its kubeconfigs are written: kube-proxy's, then the kubelet's, which its kubelet waits for.
-join_worker() {
-    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server
+# What a worker holds of its certificates, as made on the control plane: a fingerprint of them, which the worker keeps
+# (pki/carried.sha256) once they are carried to it.
+fingerprint() {
+    podman exec "$(ctr "$CP")" sh -c "cat /etc/kubernetes/pki/nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
+}
+
+# A worker given its certificates as the control plane now has them, if it holds others or none: its serving
+# certificate and key, and its kubeconfigs written again with its client certificates in them (the kubelet's last: a
+# joining worker's kubelet waits for it, and its being there is what makes the worker joined). A worker that was already
+# joined has its services restarted to take them. Whether the certificates were renewed while it was down or are its
+# first, this is the one way they reach it.
+refresh_worker() {
+    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no
     c=$(ctr "$w")
     server="https://$(node_ip "$CP"):6443"
-    if podman exec "$c" test -f /etc/kubernetes/kubelet.conf 2>/dev/null; then
-        echo "$w has joined already, skipping."
-        return
-    fi
-    echo "Joining $w."
+    want=$(fingerprint "$w")
+    held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
+    [ "$want" = "$held" ] && return
+    podman exec "$c" test -f /etc/kubernetes/kubelet.conf 2>/dev/null && joined=yes
+    carry "$w" "nodes/$w/kubelet-serving.crt" kubelet-serving.crt 644
+    carry "$w" "nodes/$w/kubelet-serving.key" kubelet-serving.key 600
+    write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy "$server"
     write_kubeconfig "$c" /etc/kubernetes/kube-proxy.conf system:kube-proxy "$dir" kube-proxy "$server"
-    # Last: the kubelet waits for this file, and its being there is what makes this worker joined.
     write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet-client "$server"
+    podman exec "$c" sh -c "echo $want > /etc/kubernetes/pki/carried.sha256"
+    if [ $joined = yes ]; then
+        podman exec "$c" vigil services restart kubelet kube-proxy kube-nftpolicy >/dev/null
+        echo "$w: its renewed certificates carried, its kubelet, kube-proxy and kube-nftpolicy restarted."
+    else
+        echo "$w: joined."
+    fi
+}
+
+# The workers' certificates renewed on the control plane (each once half its life has gone; every one, and the control
+# plane's own too, with --force) and carried to every running worker that holds others. The control plane renews its own
+# by itself (its pki-renew service). Run at every `up`, so that a cluster left off past its certificates' life comes
+# back with new ones, and on a schedule (`just cluster-renew`).
+cmd_renew() {
+    local n force=()
+    [ "${1:-}" = --force ] && force=(--force)
+    [ "$(state "$(ctr "$CP")")" = running ] || { echo "The control plane is not running." >&2; return 1; }
+    podman exec "$(ctr "$CP")" test -f /etc/kubernetes/pki/issued.json 2>/dev/null || { echo "No PKI yet: nothing to renew."; return 0; }
+    if [ ${#force[@]} -gt 0 ]; then
+        podman exec "$(ctr "$CP")" u7s-pki renew --force --restart | sed "s/^/  cp: /"
+    fi
+    podman exec "$(ctr "$CP")" u7s-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
+    for n in "${WORKERS[@]}"; do
+        if [ "$(state "$(ctr "$n")")" = running ]; then
+            refresh_worker "$n"
+        else
+            echo "$n is not running: its certificates are carried at the next renew."
+        fi
+    done
 }
 
 # The node-role label kubectl shows, and cluster.dhall's labels and taints, on every worker (the control plane is no
@@ -315,9 +350,10 @@ cmd_init() {
         [ "$(state "$(ctr "$n")")" = running ] || { echo "Node $(ctr "$n") is not running. Run 'just cluster-up' first." >&2; exit 1; }
     done
     just _gen-pki "$(ctr "$CP")" "$CP" control-plane
-    # Each worker's credentials first: a joining worker's kubelet starts as soon as join_worker writes its kubeconfig.
+    # Each worker's CAs and certificates first, then what joins it: a joining worker's kubelet starts as soon as its
+    # kubeconfig is written.
     for n in "${WORKERS[@]}"; do node_credentials "$n"; done
-    for n in "${WORKERS[@]}"; do join_worker "$n"; done
+    for n in "${WORKERS[@]}"; do refresh_worker "$n"; done
     for n in "${WORKERS[@]}"; do just _prepull-images "$(ctr "$n")"; done
     wait_for_nodes
     apply_topology
@@ -375,6 +411,7 @@ case "${1:-}" in
     down)       cmd_down ;;
     reset)      cmd_reset ;;
     kubeconfig) cmd_kubeconfig ;;
+    renew)      shift; cmd_renew "$@" ;;
     status)     cmd_status ;;
-    *)          echo "usage: $0 up|init|down|reset|kubeconfig|status" >&2; exit 2 ;;
+    *)          echo "usage: $0 up|init|down|reset|kubeconfig|renew [--force]|status" >&2; exit 2 ;;
 esac

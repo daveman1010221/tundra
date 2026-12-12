@@ -187,6 +187,11 @@ check keep="":
     for i in $(seq 1 60); do k -n kube-system get deploy coredns >/dev/null 2>&1 && break; sleep 2; done
     k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || echo "  CoreDNS is not ready"
     tests/works.sh $name || status=1
+    # Renewal must leave the node working: every certificate renewed, its services restarted, and the tests again.
+    echo "Renewing every certificate, then checking that the node works again..."
+    podman exec $name u7s-pki renew --force --restart | tail -1 | sed 's/^/  /'
+    for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
+    tests/works.sh $name || status=1
     exit $status
 
 # Check a throwaway cluster (tests/cluster.dhall: `u7t`, a control plane and two workers, apiserver on 7543), built
@@ -241,6 +246,12 @@ check-cluster keep="":
     k() { podman exec $name-cp kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
     for i in $(seq 1 60); do k -n kube-system get deploy coredns >/dev/null 2>&1 && break; sleep 2; done
     k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || echo "  CoreDNS is not ready"
+    SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
+    # Renewal must leave the cluster working: every certificate renewed (the control plane's by itself, the workers'
+    # carried to them), their services restarted, and the tests again.
+    echo "Renewing every certificate, then checking that the cluster works again..."
+    c renew --force | sed 's/^/  /'
+    for i in $(seq 1 60); do k get --raw /readyz >/dev/null 2>&1 && break; sleep 2; done
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
     exit $status
 
@@ -389,6 +400,12 @@ cluster-up:
 # again after adding a node to cluster.dhall, or changing labels or taints: it skips what is done.
 cluster-init:
     ./cluster.sh init
+
+# The workers' certificates renewed (each at half its life) and carried to them, their services restarted; the control
+# plane renews its own by itself. Run by `cluster-up`, and to be run on a schedule while a cluster runs (`force`:
+# every certificate now, the control plane's too).
+cluster-renew force="":
+    ./cluster.sh renew {{ if force == "" { "" } else { "--force" } }}
 
 # Write kubeconfig-<cluster>, which reaches the apiserver on the host's apiserverPort (cluster.dhall).
 cluster-kubeconfig:

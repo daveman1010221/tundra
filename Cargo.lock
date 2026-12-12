@@ -888,6 +888,8 @@ dependencies = [
  "clap",
  "proptest",
  "rcgen",
+ "serde",
+ "serde_json",
  "tempfile",
  "time",
  "x509-parser",

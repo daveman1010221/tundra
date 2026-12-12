@@ -761,6 +761,18 @@
         # A one-shot service: it waits for /etc/kubernetes/admin.conf (written by just init's _gen-configs step) and a
         # live apiserver, then applies what the image carries in /var/lib/cluster-bootstrap: the kube-dns Service,
         # kube-nftpolicy's read access, and a cluster's control plane also its CoreDNS. It runs at every start; kubectl apply is idempotent.
+        # The node renews its own certificates (u7s-pki renew): at start, so that one left off past their life comes back
+        # with new ones, and then hourly, each once half its seven days have gone, restarting the services that hold
+        # them. A cluster's workers' are renewed and carried to them by `cluster.sh renew`.
+        pkiRenewRun = pkgs.writeShellScriptBin "u7s-pki-renew" ''
+          export PATH=${servicePath}:${u7sPki}/bin
+          ${waitFor "/etc/kubernetes/pki/issued.json"}
+          while true; do
+            u7s-pki renew --restart || echo "u7s-pki-renew: the renewal failed; it is tried again in an hour"
+            sleep 3600
+          done
+        '';
+
         # The administrators' group, bound to cluster-admin: the one binding that needs system:masters to make, made with
         # a kubeconfig u7s-pki issues for an hour, kept in /run and removed after.
         clusterAdminsBinding = pkgs.writeText "cluster-admins.yaml" ''
@@ -858,7 +870,7 @@
 
         commonScripts       = [ nodeIpRun nodePrepare ];
         podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
-        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun u7sPki ];
+        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun u7sPki pkiRenewRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────
         # nix-container-lib System containers, one per role, from node.dhall, control-plane.dhall and worker.dhall

@@ -115,6 +115,20 @@
         u.Ignore;
       summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)";
     }
+    {
+      after = [ "kube-apiserver" ];
+      command = "/bin/u7s-pki-renew";
+      enabled = true;
+      killDelay = null;
+      logs = u:
+        u.Disabled;
+      name = "pki-renew";
+      onFailure = u:
+        u.Restart;
+      onSuccess = u:
+        u.Restart;
+      summary = "renew the node's certificates at half their life";
+    }
   ];
   shell = null;
   ssh = null;

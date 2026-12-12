@@ -112,6 +112,8 @@ let services =
       -- The gpu pool's node: the kubelet's device-plugin directory and socket kept writable by the gpu group, so Polar's
       -- device plugin runs without root (flake.nix, u7s-device-plugins); on any other node it does nothing.
       , devicePlugins = service // quiet // { name = "device-plugins", summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node", command = "/bin/u7s-device-plugins", after = [ "kubelet" ] }
+      -- The node's own certificates renewed at start and hourly, each once half its life has gone (u7s-pki).
+      , pkiRenew = service // quiet // { name = "pki-renew", summary = "renew the node's certificates at half their life", command = "/bin/u7s-pki-renew", after = [ "kube-apiserver" ] }
       , clusterBootstrap = service // quiet // oneShot // { name = "cluster-bootstrap", summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)", command = "/bin/u7s-cluster-bootstrap", after = [ "kube-apiserver" ] }
       }
 

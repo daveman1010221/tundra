@@ -24,5 +24,6 @@ in      Node.base
           , s.kubeControllerManager
           , s.kubeScheduler
           , s.clusterBootstrap
+          , s.pkiRenew
           ]
         }

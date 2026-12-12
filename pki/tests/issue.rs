@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 
 use ::time::OffsetDateTime;
 use proptest::prelude::*;
-use u7s_pki::{CAS, LEAF_DAYS, Leaf, Pki, Usage, control_plane, node};
+use u7s_pki::{CAS, LEAF_DAYS, Leaf, Pki, Usage, control_plane, node, services_for};
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::*;
 
@@ -105,7 +105,10 @@ fn keys_are_owner_only_and_certificates_readable() {
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         match path.extension().and_then(|e| e.to_str()) {
             Some("key") => assert_eq!(mode, 0o600, "{}", path.display()),
-            Some("crt") | Some("pub") => assert_eq!(mode, 0o644, "{}", path.display()),
+            // The record of what was issued holds no secret: certificates' specifications.
+            Some("crt") | Some("pub") | Some("json") => {
+                assert_eq!(mode, 0o644, "{}", path.display())
+            }
             other => panic!("an unexpected file {} ({other:?})", path.display()),
         }
     }
@@ -149,7 +152,93 @@ fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
+#[test]
+fn what_was_issued_is_recorded_and_renewed_once_half_its_life_has_gone() {
+    let (_dir, pki, leaves) = issued();
+    let issued = pki.issued().unwrap();
+    assert_eq!(issued.len(), leaves.len(), "every certificate recorded");
+    let now = OffsetDateTime::now_utc();
+    assert!(
+        pki.renew(now, LEAF_DAYS, false).unwrap().is_empty(),
+        "nothing is due at issue"
+    );
+    let later = now + ::time::Duration::days(4);
+    let before = fs::read_to_string(pki.path("apiserver", "crt")).unwrap();
+    let renewed = pki.renew(later, LEAF_DAYS, false).unwrap();
+    assert_eq!(
+        renewed.len(),
+        leaves.len(),
+        "past half of seven days, everything is due"
+    );
+    assert_ne!(
+        fs::read_to_string(pki.path("apiserver", "crt")).unwrap(),
+        before
+    );
+    assert!(
+        pki.renew(later, LEAF_DAYS, false).unwrap().is_empty(),
+        "and nothing is due right after"
+    );
+    assert_eq!(
+        pki.renew(later, LEAF_DAYS, true).unwrap().len(),
+        leaves.len(),
+        "force renews everything"
+    );
+}
+
+#[test]
+fn a_renewed_certificate_is_its_record_s_again_for_seven_days() {
+    let (_dir, pki, _) = issued();
+    let later = OffsetDateTime::now_utc() + ::time::Duration::days(5);
+    pki.renew(later, LEAF_DAYS, false).unwrap();
+    let text = fs::read_to_string(pki.path("admin", "crt")).unwrap();
+    let (_, pem) = parse_x509_pem(text.as_bytes()).unwrap();
+    let cert = pem.parse_x509().unwrap();
+    assert_eq!(cn(cert.subject()), "kubernetes-admin");
+    assert_eq!(orgs(cert.subject()), [u7s_pki::ADMIN_GROUP]);
+    let life = cert.validity().not_after.timestamp() - cert.validity().not_before.timestamp();
+    assert!(
+        (7 * 86_400..=7 * 86_400 + 300).contains(&life),
+        "seven days: {life} s"
+    );
+}
+
+#[test]
+fn every_certificate_but_the_administrator_s_names_what_must_restart() {
+    for leaf in control_plane("n", "10.0.0.1")
+        .iter()
+        .chain(node("n", "10.0.0.1", "").iter())
+    {
+        if leaf.file == "admin" {
+            assert!(
+                services_for(&leaf.file).is_empty(),
+                "kubectl reads it at each use"
+            );
+        } else {
+            assert!(
+                !services_for(&leaf.file).is_empty(),
+                "{} restarts nothing",
+                leaf.file
+            );
+        }
+    }
+    assert!(
+        services_for("nodes/w1/kubelet-client").is_empty(),
+        "a worker's is restarted on the worker"
+    );
+}
+
 proptest! {
+    /// After a renewal at any moment, nothing recorded is due at that moment.
+    #[test]
+    fn after_a_renewal_nothing_is_due(days in 0i64..30, hours in 0i64..24) {
+        let (_dir, pki, _) = issued();
+        let at = OffsetDateTime::now_utc() + ::time::Duration::days(days) + ::time::Duration::hours(hours);
+        pki.renew(at, LEAF_DAYS, false).unwrap();
+        for leaf in pki.issued().unwrap() {
+            prop_assert!(!pki.due(&leaf.file, at).unwrap(), "{} due right after renewal", leaf.file);
+        }
+    }
+
     /// Whatever the node's name and address, every certificate is issued by one of the CAs, none is in
     /// system:masters, the kubelet's serving certificate names the node and its address, and no two share a file.
     #[test]

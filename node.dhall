@@ -31,5 +31,6 @@ in      Node.base "nix-usernetes-node" (p.common # p.pods # p.controlPlane) boot
           , s.kubeProxy // { after = [ "kube-apiserver" ] }
           , s.kubeNftpolicy // { after = [ "kube-apiserver" ] }
           , s.clusterBootstrap
+          , s.pkiRenew
           ]
         }

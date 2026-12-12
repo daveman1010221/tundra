@@ -4,6 +4,7 @@
 //!   u7s-pki node --node <name> --ip <address>                               a worker's certificates, in pki/nodes/<name>/
 //!   u7s-pki super-admin --server <url> --out <file>                         a one-hour system:masters kubeconfig
 //!   u7s-pki kubeconfig --server <url>                                       the administrator's, self-contained
+//!   u7s-pki renew [--force] [--restart]                                     what is past half its life, issued again
 //!
 //! What exists is kept: run again, each command makes only what is missing (`--reissue` makes certificates anew).
 
@@ -14,7 +15,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use time::OffsetDateTime;
 use u7s_pki::{
     ADMIN_GROUP, CLUSTER, LEAF_DAYS, Pki, control_plane, kubeconfig, kubeconfig_embedded, node,
-    write,
+    services_for, write,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -23,6 +24,12 @@ enum Role {
     Single,
     /// A cluster's control plane: no kubelet.
     ControlPlane,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Scope {
+    Own,
+    Nodes,
 }
 
 #[derive(Parser)]
@@ -74,6 +81,20 @@ enum Command {
         #[arg(long)]
         server: String,
     },
+    /// Every recorded certificate that is missing, lapsed or past half its life, issued again with a new key; each is
+    /// printed as `renewed <file>`, for a worker's to be carried to it.
+    Renew {
+        /// Every recorded certificate, whatever its age.
+        #[arg(long)]
+        force: bool,
+        /// Restart the services on this node that hold a renewed certificate (through vigil).
+        #[arg(long)]
+        restart: bool,
+        /// Whose certificates: this node's own (the node's renewal service), or the workers' in pki/nodes/
+        /// (cluster.sh, which carries them).
+        #[arg(long, value_enum, default_value = "own")]
+        scope: Scope,
+    },
 }
 
 fn main() -> Result<()> {
@@ -81,6 +102,38 @@ fn main() -> Result<()> {
     let pki = Pki::new(args.dir.join("pki"));
     let now = OffsetDateTime::now_utc();
     match args.command {
+        Command::Renew {
+            force,
+            restart,
+            scope,
+        } => {
+            let workers = |file: &str| file.starts_with("nodes/");
+            let renewed = pki.renew_where(now, LEAF_DAYS, force, |file| {
+                (scope == Scope::Nodes) == workers(file)
+            })?;
+            let mut services: Vec<&str> = Vec::new();
+            for leaf in &renewed {
+                println!("renewed {}", leaf.file);
+                for service in services_for(&leaf.file) {
+                    if !services.contains(service) {
+                        services.push(service);
+                    }
+                }
+            }
+            if restart && !services.is_empty() {
+                // etcd before the API server, in the order the map gives them.
+                let status = std::process::Command::new("vigil")
+                    .args(["services", "restart"])
+                    .args(&services)
+                    .status()?;
+                anyhow::ensure!(
+                    status.success(),
+                    "vigil could not restart {}",
+                    services.join(", ")
+                );
+                println!("restarted {}", services.join(", "));
+            }
+        }
         Command::Init {
             role,
             node: name,

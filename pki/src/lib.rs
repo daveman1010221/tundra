@@ -11,11 +11,12 @@ use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_ECDSA_P384_SHA384,
 };
+use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 
 /// The group the cluster's administrator is in, bound to `cluster-admin` by the cluster's bootstrap.
@@ -24,11 +25,16 @@ pub const ADMIN_GROUP: &str = "u7s:cluster-admins";
 /// How long a CA's certificate lives.
 pub const CA_DAYS: i64 = 3650;
 
-/// How long a component's certificate lives. Until renewal is built, a year; then seven days, renewed at half that.
-pub const LEAF_DAYS: i64 = 365;
+/// How long a component's certificate lives: seven days, renewed once half of it has gone ([`Pki::renew`]). A short
+/// life is the revocation Kubernetes's client certificates otherwise lack.
+pub const LEAF_DAYS: i64 = 7;
+
+/// The record of what has been issued, beside the PKI: each certificate's specification as it was issued, which
+/// [`Pki::renew`] issues again from.
+pub const ISSUED: &str = "issued.json";
 
 /// A certificate authority: its files under the PKI directory (`<file>.crt`, `<file>.key`) and its common name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Ca {
     pub file: &'static str,
     pub common_name: &'static str,
@@ -65,7 +71,7 @@ pub const KUBELET_SERVING: Ca = Ca {
 pub const CAS: [Ca; 5] = [CLUSTER, ETCD, FRONT_PROXY, KUBELET_CLIENT, KUBELET_SERVING];
 
 /// What a certificate is for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Usage {
     Server,
     Client,
@@ -74,14 +80,45 @@ pub enum Usage {
 
 /// A component's certificate: its files under the PKI directory, its CA, its subject (common name, and the groups it is
 /// in as organizations), what it is for, and the names it serves.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Leaf {
     pub file: String,
+    #[serde(serialize_with = "ca_file", deserialize_with = "ca_named")]
     pub ca: Ca,
     pub common_name: String,
     pub groups: Vec<String>,
     pub usage: Usage,
     pub names: Vec<String>,
+}
+
+fn ca_file<S: serde::Serializer>(ca: &Ca, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(ca.file)
+}
+
+fn ca_named<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Ca, D::Error> {
+    let file = String::deserialize(d)?;
+    CAS.into_iter()
+        .find(|ca| ca.file == file)
+        .ok_or_else(|| serde::de::Error::custom(format!("no CA {file}")))
+}
+
+/// The services on the node that holds `file` which must be restarted to take a renewed certificate: none for a
+/// worker's (pki/nodes/...), which the cluster carries to it and restarts there, and none for the administrator's,
+/// which kubectl reads at each use.
+pub fn services_for(file: &str) -> &'static [&'static str] {
+    match file {
+        "apiserver"
+        | "apiserver-kubelet-client"
+        | "apiserver-etcd-client"
+        | "front-proxy-client" => &["kube-apiserver"],
+        "etcd/server" | "etcd/peer" => &["etcd", "kube-apiserver"],
+        "controller-manager-client" => &["kube-controller-manager"],
+        "scheduler-client" => &["kube-scheduler"],
+        "kubelet-client" | "kubelet-serving" => &["kubelet"],
+        "kube-proxy" => &["kube-proxy"],
+        "kube-nftpolicy" => &["kube-nftpolicy"],
+        _ => &[],
+    }
 }
 
 fn leaf(
@@ -295,12 +332,80 @@ impl Pki {
         days: i64,
         reissue: bool,
     ) -> Result<bool> {
+        // Recorded either way, as what this file is to hold, so that renew issues it again.
+        self.record(leaf)?;
         if !reissue && self.path(&leaf.file, "crt").exists() {
             return Ok(false);
         }
         let (cert, key) = self.sign(leaf, now, Duration::days(days))?;
         self.write_pair(&leaf.file, &cert, &key)?;
         Ok(true)
+    }
+
+    /// What has been issued, as recorded.
+    pub fn issued(&self) -> Result<Vec<Leaf>> {
+        match fs::read_to_string(self.root.join(ISSUED)) {
+            Ok(text) => {
+                serde_json::from_str(&text).context("the record of what was issued does not read")
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn record(&self, leaf: &Leaf) -> Result<()> {
+        let mut issued = self.issued()?;
+        match issued.iter_mut().find(|l| l.file == leaf.file) {
+            Some(held) => *held = leaf.clone(),
+            None => issued.push(leaf.clone()),
+        }
+        issued.sort_by(|a, b| a.file.cmp(&b.file));
+        write(
+            &self.root.join(ISSUED),
+            &serde_json::to_string_pretty(&issued)?,
+            0o644,
+        )
+    }
+
+    /// Every recorded certificate that is missing, lapsed or past half its life (or every one, if `force`), issued
+    /// again from its record with a new key, for `days`; the ones issued. Renewing at half the life leaves the other
+    /// half for a renewal that fails to be tried again.
+    pub fn renew(&self, now: OffsetDateTime, days: i64, force: bool) -> Result<Vec<Leaf>> {
+        self.renew_where(now, days, force, |_| true)
+    }
+
+    /// As [`Pki::renew`], of the recorded certificates whose file `chosen` accepts.
+    pub fn renew_where(
+        &self,
+        now: OffsetDateTime,
+        days: i64,
+        force: bool,
+        chosen: impl Fn(&str) -> bool,
+    ) -> Result<Vec<Leaf>> {
+        let mut renewed = Vec::new();
+        for leaf in self.issued()?.into_iter().filter(|l| chosen(&l.file)) {
+            if force || self.due(&leaf.file, now)? {
+                let (cert, key) = self.sign(&leaf, now, Duration::days(days))?;
+                self.write_pair(&leaf.file, &cert, &key)?;
+                renewed.push(leaf);
+            }
+        }
+        Ok(renewed)
+    }
+
+    /// Whether `file`'s certificate is missing, lapsed or past half its life at `now`.
+    pub fn due(&self, file: &str, now: OffsetDateTime) -> Result<bool> {
+        let Ok(text) = fs::read_to_string(self.path(file, "crt")) else {
+            return Ok(true);
+        };
+        let (_, pem) = x509_parser::pem::parse_x509_pem(text.as_bytes())
+            .map_err(|e| anyhow!("{file}: {e}"))?;
+        let cert = pem.parse_x509().map_err(|e| anyhow!("{file}: {e}"))?;
+        let (start, end) = (
+            cert.validity().not_before.timestamp(),
+            cert.validity().not_after.timestamp(),
+        );
+        Ok(now.unix_timestamp() - start > (end - start) / 2)
     }
 
     /// A certificate in `system:masters` for `hours`, and its key, for the one act that needs it: binding
