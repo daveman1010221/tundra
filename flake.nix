@@ -25,7 +25,23 @@
         pkgs = import nixpkgs {
           inherit system;
           config.allowUnfree = false;
+          overlays = [ fips ];
         };
+
+        # ── the Go programs the node runs, FIPS 140-3 ─────────────────────────
+        # Built with Go's CMVP-certified FIPS 140-3 module (GOFIPS140; Go lists it in lib/fips140/certified.txt), which
+        # also makes FIPS mode their default (fips140=on): only approved algorithms, TLS 1.2 and 1.3 with AES-GCM.
+        # Kubernetes's own build sets it below; nixpkgs's etcd, containerd and runc, built with the same Go, are
+        # replaced here, so that the images, the scripts and everything else name the one build. u7s-check reads it back
+        # from each running binary (U7S-007).
+        fipsModule = "v1.0.0-c2097c7c";
+        fips = final: prev:
+          let withFips = p: p.overrideAttrs (o: { env = (o.env or { }) // { GOFIPS140 = fipsModule; }; });
+          in {
+            etcd       = withFips prev.etcd;
+            containerd = withFips prev.containerd;
+            runc       = withFips prev.runc;
+          };
 
         # ── versioning ────────────────────────────────────────────────────────
         # Kubernetes vendors cAdvisor, which only reports filesystems of a type
@@ -126,6 +142,7 @@
           GOPROXY      = "off";
           GOPATH       = "/build/gopath";
           CGO_ENABLED  = "0";
+          GOFIPS140    = fipsModule;
 
           KUBE_GIT_VERSION    = k8sTag;
           KUBE_GIT_MAJOR      = "1";
@@ -311,6 +328,7 @@
             --profiling=false \
             --request-timeout=60s \
             --tls-cert-file=/etc/kubernetes/pki/apiserver.crt \
+            --tls-curve-preferences=4589,24 \
             --tls-min-version=VersionTLS13 \
             --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
         '';
@@ -331,6 +349,7 @@
             --root-ca-file=/etc/kubernetes/pki/ca.crt \
             --service-account-private-key-file=/etc/kubernetes/pki/sa.key \
             --service-cluster-ip-range=10.96.0.0/16 \
+            --tls-curve-preferences=4589,24 \
             --tls-min-version=VersionTLS13 \
             --use-service-account-credentials=true
         '';
@@ -343,6 +362,7 @@
             --kubeconfig=/etc/kubernetes/scheduler.conf \
             --leader-elect=false \
             --profiling=false \
+            --tls-curve-preferences=4589,24 \
             --tls-min-version=VersionTLS13
         '';
 
@@ -435,6 +455,10 @@
           clusterDomain: cluster.local
           # No static pods (Kubernetes STIG V-242397), and no read-only port (V-242387), said rather than defaulted.
           readOnlyPort: 0
+          # As the control plane's servers: TLS 1.3, and key exchange by SecP384r1MLKEM1024 (4589), else P-384 (24), the
+          # groups Polar's own provider offers too; never X25519 or X25519MLKEM768, which Go's FIPS mode would put first.
+          tlsMinVersion: VersionTLS13
+          tlsCurvePreferences: [4589, 24]
           # An idle exec, attach or port-forward stream is closed after five minutes (V-245541).
           streamingConnectionIdleTimeout: 5m
           # Callers are authenticated by client certificate alone, from a CA of the kubelet's own that issues one

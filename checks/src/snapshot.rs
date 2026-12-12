@@ -3,6 +3,7 @@
 
 use crate::certificate::Certificate;
 use crate::flags::Flags;
+use crate::gobuild::GoBuild;
 
 /// A process of the node: its program and its arguments after the program name.
 #[derive(Debug, Clone)]
@@ -12,6 +13,8 @@ pub struct Process {
     /// characters (`kube-controller` for the controller manager).
     pub program: String,
     pub args: Vec<String>,
+    /// What its binary records of its build, for a Go program (read from `/proc/<pid>/exe`).
+    pub go_build: Option<GoBuild>,
 }
 
 impl Process {

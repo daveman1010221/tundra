@@ -59,7 +59,17 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        processes.push(Process { pid, program, args });
+        // The binary the process runs, not the one at its path now; a process whose binary cannot be read (it ended)
+        // is judged as no Go program.
+        let go_build = crate::gobuild::read(&entry.path().join("exe"))
+            .ok()
+            .flatten();
+        processes.push(Process {
+            pid,
+            program,
+            args,
+            go_build,
+        });
     }
     processes.sort_by_key(|p| p.pid);
     let kubelet_config = match processes.iter().find(|p| p.program == "kubelet") {

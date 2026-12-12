@@ -11,6 +11,7 @@
 pub mod certificate;
 pub mod duration;
 pub mod flags;
+pub mod gobuild;
 pub mod host;
 pub mod kubernetes;
 pub mod report;

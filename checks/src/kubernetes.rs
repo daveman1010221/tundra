@@ -116,6 +116,10 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// The Go FIPS 140-3 modules certified by NIST's CMVP that Go can be built with (GOFIPS140): Go's own list
+/// (lib/fips140/certified.txt in Go 1.26.10).
+pub const CERTIFIED_FIPS_MODULES: &[&str] = &["v1.0.0-c2097c7c"];
+
 /// The longest a component's certificate may live: seven days, and five minutes' allowance for clock skew at issue.
 pub const MAX_LEAF_LIFE: i64 = 7 * 86_400 + 300;
 
@@ -894,6 +898,65 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-007",
+            rule: "U7S-007",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "Every Go program the node runs is built with a CMVP-certified Go FIPS module, in FIPS mode by default.",
+            ccis: &["CCI-002450", "CCI-000803"],
+        },
+        judge: |s| {
+            let go: Vec<&crate::snapshot::Process> = s
+                .processes
+                .iter()
+                .filter(|p| p.go_build.is_some())
+                .collect();
+            if go.is_empty() {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no Go program".to_string(),
+                );
+            }
+            let mut faults: Vec<String> = Vec::new();
+            for p in &go {
+                let build = p.go_build.as_ref().unwrap();
+                let module = build.setting("GOFIPS140").unwrap_or("unset");
+                let mode = build
+                    .setting("DefaultGODEBUG")
+                    .unwrap_or("")
+                    .split(',')
+                    .any(|d| d == "fips140=on" || d == "fips140=only");
+                if !CERTIFIED_FIPS_MODULES.contains(&module) || !mode {
+                    faults.push(format!(
+                        "{} (GOFIPS140 {module}, FIPS mode {})",
+                        p.program,
+                        if mode { "on" } else { "off" }
+                    ));
+                }
+            }
+            faults.sort();
+            faults.dedup();
+            if faults.is_empty() {
+                let mut names: Vec<&str> = go.iter().map(|p| p.program.as_str()).collect();
+                names.sort();
+                names.dedup();
+                (
+                    Status::Met,
+                    format!(
+                        "{} built with a certified module, in FIPS mode",
+                        names.join(", ")
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("not so built: {}", faults.join(", ")),
+                )
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -906,6 +969,17 @@ mod tests {
             pid,
             program: program.to_string(),
             args: args.iter().map(|s| s.to_string()).collect(),
+            go_build: Some(fips_build()),
+        }
+    }
+
+    fn fips_build() -> crate::gobuild::GoBuild {
+        crate::gobuild::GoBuild {
+            go_version: "go1.26.10".into(),
+            settings: vec![
+                ("GOFIPS140".into(), "v1.0.0-c2097c7c".into()),
+                ("DefaultGODEBUG".into(), "fips140=on".into()),
+            ],
         }
     }
 
@@ -1195,6 +1269,39 @@ mod tests {
         successor.not_after = successor.not_before + 3650 * 86_400;
         snapshot.pki[0].certificates.push(successor);
         assert_eq!(check.run(&snapshot).status, Status::Met);
+    }
+
+    #[test]
+    fn a_go_program_built_without_the_certified_module_or_fips_mode_is_named() {
+        let mut snapshot = hardened();
+        let check = checks().iter().find(|c| c.rule.vuln == "U7S-007").unwrap();
+        assert_eq!(check.run(&snapshot).status, Status::Met);
+        snapshot.processes[0].go_build = Some(crate::gobuild::GoBuild {
+            go_version: "go1.26.10".into(),
+            settings: vec![
+                ("GOFIPS140".into(), "latest".into()),
+                ("DefaultGODEBUG".into(), "fips140=on".into()),
+            ],
+        });
+        let program = snapshot.processes[0].program.clone();
+        let finding = check.run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding
+                .evidence
+                .contains(&format!("{program} (GOFIPS140 latest")),
+            "{}",
+            finding.evidence
+        );
+        snapshot.processes[0].go_build = Some(crate::gobuild::GoBuild {
+            go_version: "go1.26.10".into(),
+            settings: vec![("GOFIPS140".into(), "v1.0.0-c2097c7c".into())],
+        });
+        assert!(check.run(&snapshot).evidence.contains("FIPS mode off"));
+        for p in &mut snapshot.processes {
+            p.go_build = None;
+        }
+        assert_eq!(check.run(&snapshot).status, Status::NotApplicable);
     }
 
     #[test]

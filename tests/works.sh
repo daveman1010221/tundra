@@ -187,6 +187,27 @@ test_kubelet_refuses_anonymous() {
     esac
 }
 
+# The API server's and the kubelet's key exchange: P-384 is accepted, and a client offering only X25519, or only the
+# X25519MLKEM768 hybrid, is refused (they offer SecP384r1MLKEM1024 and P-384 only).
+test_key_exchange() {
+    local where=() problems=""
+    hello() { podman exec "$1" openssl s_client -connect "127.0.0.1:$2" -groups "$3" -brief </dev/null 2>&1; }
+    for where in "$control 6443 API server" "$node 10250 kubelet"; do
+        set -- $where
+        local c=$1 port=$2 name="$3 ${4:-}"
+        hello "$c" "$port" P-384 | grep -q "Negotiated TLS1.3 group: secp384r1\|Server Temp Key: ECDH, secp384r1\|CONNECTION ESTABLISHED" \
+            || problems+="$name refused P-384; "
+        for group in X25519 X25519MLKEM768; do
+            hello "$c" "$port" "$group" | grep -q "CONNECTION ESTABLISHED" && problems+="$name accepted $group; "
+        done
+    done
+    if [ -z "$problems" ]; then
+        pass "the API server and the kubelet accept P-384 and refuse X25519 and X25519MLKEM768"
+    else
+        fail "key exchange" "$problems"
+    fi
+}
+
 # A pod's CPU resized in place (the resize subresource), and the kubelet applying it to the running container, unrestarted.
 test_resize() {
     kin apply -f - >/dev/null <<EOF
@@ -250,6 +271,7 @@ test_network_policy
 test_exec_and_logs
 test_port_forward
 test_kubelet_refuses_anonymous
+test_key_exchange
 test_resize
 test_restart
 [ "$failed" -eq 0 ] && k delete namespace "$ns" --wait=false >/dev/null 2>&1
