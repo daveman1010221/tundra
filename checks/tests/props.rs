@@ -77,4 +77,25 @@ proptest! {
         let expected = if modes.iter().all(|m| m & !0o600 == 0) { Status::Met } else { Status::NotMet };
         prop_assert_eq!(check.run(&snapshot).status, expected);
     }
+
+    /// Renewal is judged by the clock: a certificate is past half its life exactly when more than half of it has gone.
+    #[test]
+    fn half_life_is_judged_by_the_clock(lives in prop::collection::vec((0i64..1_000_000, 3600i64..1_000_000), 1..5),
+                                        now in 0i64..3_000_000) {
+        let snapshot = Snapshot {
+            pki: vec![PkiFile {
+                path: "/etc/kubernetes/pki/x.crt".into(),
+                mode: 0o644,
+                certificates: lives.iter().map(|(start, life)| u7s_check::Certificate {
+                    common_name: "c".into(), issuer: "ca".into(), not_before: *start, not_after: start + life,
+                    ..Default::default()
+                }).collect(),
+            }],
+            now,
+            ..Default::default()
+        };
+        let check = checks().iter().find(|c| c.rule.vuln == "U7S-005").unwrap();
+        let fresh = lives.iter().all(|(start, life)| now - start <= life / 2);
+        prop_assert_eq!(check.run(&snapshot).status, if fresh { Status::Met } else { Status::NotMet });
+    }
 }

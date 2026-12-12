@@ -13,6 +13,11 @@ pub struct Certificate {
     pub issuer: String,
     /// Whether its issuer is its subject: a CA's own certificate, or a certificate no CA vouches for.
     pub self_signed: bool,
+    /// Whether it is a CA's (basic constraints).
+    pub is_ca: bool,
+    /// When it becomes valid, and when it lapses, in seconds since the epoch.
+    pub not_before: i64,
+    pub not_after: i64,
 }
 
 /// Every certificate in the PEM `text`, in order; what does not parse is left out.
@@ -38,6 +43,9 @@ pub fn parse_pem(text: &str) -> Vec<Certificate> {
                     .collect(),
                 issuer: names(cert.issuer()).join(","),
                 self_signed: cert.subject() == cert.issuer(),
+                is_ca: cert.is_ca(),
+                not_before: cert.validity().not_before.timestamp(),
+                not_after: cert.validity().not_after.timestamp(),
             })
         })
         .collect()

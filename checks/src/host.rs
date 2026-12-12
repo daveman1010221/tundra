@@ -107,6 +107,10 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         cluster_ca,
         pki,
         kubelet_serving,
+        now: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0),
     })
 }
 

@@ -37,6 +37,8 @@ pub struct Snapshot {
     pub pki: Vec<PkiFile>,
     /// The certificate the kubelet serves with (its `tlsCertFile`), when it names one.
     pub kubelet_serving: Option<Certificate>,
+    /// When the snapshot was taken, in seconds since the epoch: what a certificate's life is judged against.
+    pub now: i64,
 }
 
 /// A file under the node's PKI directory.

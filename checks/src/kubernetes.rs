@@ -116,6 +116,23 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// The longest a component's certificate may live: seven days, and five minutes' allowance for clock skew at issue.
+pub const MAX_LEAF_LIFE: i64 = 7 * 86_400 + 300;
+
+/// Every component certificate (not a CA's) in the node's PKI, with its file.
+fn leaf_certificates(snapshot: &Snapshot) -> Vec<(&str, &crate::certificate::Certificate)> {
+    snapshot
+        .pki
+        .iter()
+        .flat_map(|f| {
+            f.certificates
+                .iter()
+                .filter(|c| !c.is_ca)
+                .map(move |c| (f.path.as_str(), c))
+        })
+        .collect()
+}
+
 /// The common name of the CA that issues kubelets' serving certificates, and nothing else.
 pub const KUBELET_SERVING_CA: &str = "kubelet-serving-ca";
 
@@ -747,6 +764,88 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "U7S-004",
+            rule: "U7S-004",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "Every component's certificate lives seven days at most: a short life is the revocation client certificates lack.",
+            ccis: &["CCI-000185", "CCI-002450"],
+        },
+        judge: |s| {
+            let leaves = leaf_certificates(s);
+            if leaves.is_empty() {
+                return (
+                    Status::NotApplicable,
+                    "this node's PKI holds no component certificate".to_string(),
+                );
+            }
+            let long: Vec<String> = leaves
+                .iter()
+                .filter(|(_, c)| c.not_after - c.not_before > MAX_LEAF_LIFE)
+                .map(|(path, c)| format!("{path} ({} days)", (c.not_after - c.not_before) / 86_400))
+                .collect();
+            if long.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "all {} component certificates live seven days or less",
+                        leaves.len()
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("longer than seven days: {}", long.join(", ")),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "U7S-005",
+            rule: "U7S-005",
+            stig_id: "nix-usernetes policy",
+            severity: Severity::CatII,
+            title: "No component's certificate is past half its life: renewal keeps up.",
+            ccis: &["CCI-000185"],
+        },
+        judge: |s| {
+            let leaves = leaf_certificates(s);
+            if leaves.is_empty() {
+                return (
+                    Status::NotApplicable,
+                    "this node's PKI holds no component certificate".to_string(),
+                );
+            }
+            let stale: Vec<String> = leaves
+                .iter()
+                .filter(|(_, c)| s.now - c.not_before > (c.not_after - c.not_before) / 2)
+                .map(|(path, c)| {
+                    if s.now >= c.not_after {
+                        format!("{path} (lapsed)")
+                    } else {
+                        format!("{path} ({} h left)", (c.not_after - s.now) / 3600)
+                    }
+                })
+                .collect();
+            if stale.is_empty() {
+                (
+                    Status::Met,
+                    format!(
+                        "all {} component certificates have more than half their life left",
+                        leaves.len()
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("past half their life: {}", stale.join(", ")),
+                )
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -762,13 +861,26 @@ mod tests {
         }
     }
 
-    fn cert(cn: &str, groups: &[&str], issuer: &str) -> crate::certificate::Certificate {
+    /// A certificate valid from 0 for `days`; a CA's when it is its own issuer.
+    fn cert_for(
+        cn: &str,
+        groups: &[&str],
+        issuer: &str,
+        days: i64,
+    ) -> crate::certificate::Certificate {
         crate::certificate::Certificate {
             common_name: cn.to_string(),
             organizations: groups.iter().map(|g| g.to_string()).collect(),
             issuer: issuer.to_string(),
             self_signed: cn == issuer,
+            is_ca: cn == issuer,
+            not_before: 0,
+            not_after: days * 86_400,
         }
+    }
+
+    fn cert(cn: &str, groups: &[&str], issuer: &str) -> crate::certificate::Certificate {
+        cert_for(cn, groups, issuer, if cn == issuer { 3650 } else { 7 })
     }
 
     fn file(
@@ -812,7 +924,7 @@ mod tests {
             pki: vec![
                 file("/etc/kubernetes/pki/ca.crt", 0o644, vec![cert("ca", &[], "ca")]),
                 file("/etc/kubernetes/pki/ca.key", 0o600, vec![]),
-                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert("kubernetes-admin", &["system:masters"], "ca")]),
+                file("/etc/kubernetes/pki/admin.crt", 0o644, vec![cert_for("kubernetes-admin", &["system:masters"], "ca", 3650)]),
             ],
             ..Default::default()
         }
@@ -861,6 +973,8 @@ mod tests {
                 file("/etc/kubernetes/pki/kubelet-serving.crt", 0o644, vec![cert("node", &[], KUBELET_SERVING_CA)]),
             ],
             kubelet_serving: Some(cert("node", &[], KUBELET_SERVING_CA)),
+            // A day into the certificates' seven.
+            now: 86_400,
         }
     }
 
@@ -883,7 +997,7 @@ mod tests {
         for vuln in [
             "V-242376", "V-242377", "V-242378", "V-242379", "V-242380", "V-242384", "V-242385",
             "V-242390", "V-242391", "V-242392", "V-242397", "V-242409", "V-242420", "V-242424",
-            "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003",
+            "V-242425", "V-242438", "V-245541", "U7S-001", "U7S-002", "U7S-003", "U7S-004",
         ] {
             assert_eq!(status(&snapshot, vuln), Status::NotMet, "{vuln}");
         }
@@ -993,6 +1107,30 @@ mod tests {
             "{}",
             finding.evidence
         );
+    }
+
+    #[test]
+    fn a_certificate_past_half_its_life_or_lapsed_is_named() {
+        let mut snapshot = hardened();
+        snapshot.now = 4 * 86_400;
+        let finding = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "U7S-005")
+            .unwrap()
+            .run(&snapshot);
+        assert_eq!(finding.status, Status::NotMet);
+        assert!(
+            finding.evidence.contains("72 h left"),
+            "{}",
+            finding.evidence
+        );
+        snapshot.now = 8 * 86_400;
+        let finding = checks()
+            .iter()
+            .find(|c| c.rule.vuln == "U7S-005")
+            .unwrap()
+            .run(&snapshot);
+        assert!(finding.evidence.contains("lapsed"), "{}", finding.evidence);
     }
 
     #[test]
