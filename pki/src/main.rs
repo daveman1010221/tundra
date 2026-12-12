@@ -19,68 +19,91 @@ use u7s_pki::{
     node, services_for, write,
 };
 
-/// The API server restarted through vigil, and waited for until it is ready (two minutes at most).
-fn restart_apiserver(dir: &std::path::Path) -> Result<()> {
-    let status = std::process::Command::new("vigil")
-        .args(["services", "restart", "kube-apiserver"])
-        .status()?;
-    anyhow::ensure!(status.success(), "vigil could not restart kube-apiserver");
+/// The API server waited for until it is ready, two minutes at most: vigil answers a restart once the process has
+/// started, and at a node's start the API server is still starting when this runs.
+fn apiserver_ready(dir: &std::path::Path) -> Result<()> {
     for _ in 0..60 {
         if kubectl(dir, &["get", "--raw", "/readyz"]).is_ok() {
             return Ok(());
         }
         std::thread::sleep(std::time::Duration::from_secs(2));
     }
-    anyhow::bail!("kube-apiserver was not ready two minutes after its restart")
+    anyhow::bail!("kube-apiserver was not ready within two minutes")
 }
 
-/// Secrets at rest, on a node that runs the API server: its encryption configuration made if need be; a new key put
-/// first once the one that encrypts is a week old (or `now_regardless`); and, on a running node (`live`), every Secret
-/// rewritten under the first key, recorded, and the old key dropped. A rewrite that fails is tried again at the next
-/// run, both keys kept meanwhile, so every Secret stays readable.
-fn secrets_at_rest(
-    pki: &Pki,
-    dir: &std::path::Path,
-    now: OffsetDateTime,
-    now_regardless: bool,
-    live: bool,
-) -> Result<()> {
+/// Secrets at rest, the configuration's part: made if it is not there, and a new key put first once the one that
+/// encrypts is a week old (or `now_regardless`). Whether it changed, so that the API server restarts to read it.
+fn encryption_keys(pki: &Pki, now: OffsetDateTime, now_regardless: bool) -> Result<bool> {
+    let mut changed = false;
     if pki.ensure_encryption(now)? {
         println!("encryption: a key made");
-        if live {
-            restart_apiserver(dir)?;
-        }
+        changed = true;
     }
     if pki.encryption_due(now, now_regardless)? {
         pki.add_encryption_key(now)?;
         println!("encryption: a new key encrypts");
-        if live {
-            restart_apiserver(dir)?;
-        }
+        changed = true;
     }
-    if live && pki.rewrite_pending()? {
-        let secrets = kubectl(dir, &["get", "secrets", "--all-namespaces", "-o", "json"])?;
-        let mut replace = std::process::Command::new("kubectl")
-            .arg("--kubeconfig")
-            .arg(dir.join("admin.conf"))
-            .args(["replace", "-f", "-"])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()?;
-        std::io::Write::write_all(replace.stdin.as_mut().unwrap(), secrets.as_bytes())?;
-        drop(replace.stdin.take());
+    Ok(changed)
+}
+
+/// Secrets at rest, the rewrite's part, once the API server reads the first key: every Secret rewritten under it,
+/// recorded, and the old key dropped from the file. Dropping it needs no restart: nothing is stored under it any more,
+/// and the API server forgets it at its next. A rewrite that fails is tried again at the next run, both keys kept
+/// meanwhile, so every Secret stays readable.
+fn rewrite_secrets(pki: &Pki, dir: &std::path::Path) -> Result<()> {
+    if !pki.rewrite_pending()? {
+        return Ok(());
+    }
+    apiserver_ready(dir)?;
+    let secrets = kubectl(dir, &["get", "secrets", "--all-namespaces", "-o", "json"])?;
+    let mut replace = std::process::Command::new("kubectl")
+        .arg("--kubeconfig")
+        .arg(dir.join("admin.conf"))
+        .args(["replace", "-f", "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()?;
+    std::io::Write::write_all(replace.stdin.as_mut().unwrap(), secrets.as_bytes())?;
+    drop(replace.stdin.take());
+    anyhow::ensure!(
+        replace.wait()?.success(),
+        "the Secrets could not all be rewritten; tried again next run"
+    );
+    pki.mark_rewritten()?;
+    println!("encryption: every Secret rewritten under the new key");
+    if pki.encryption_keys()?.len() > 1 {
+        pki.drop_old_encryption_keys()?;
+        println!("encryption: the old key dropped");
+    }
+    Ok(())
+}
+
+/// `services` restarted through vigil, the servers first: etcd and the API server, and then, once the API server is
+/// ready, its clients, which so connect at their first try. Restarted together, the clients would meet an API server
+/// still starting and back off, catching up a minute late.
+fn restart_services(dir: &std::path::Path, services: &[&str]) -> Result<()> {
+    let (servers, clients): (Vec<&str>, Vec<&str>) = services
+        .iter()
+        .partition(|s| matches!(**s, "etcd" | "kube-apiserver"));
+    for group in [&servers, &clients] {
+        if group.is_empty() {
+            continue;
+        }
+        let status = std::process::Command::new("vigil")
+            .args(["services", "restart"])
+            .args(group.iter())
+            .status()?;
         anyhow::ensure!(
-            replace.wait()?.success(),
-            "the Secrets could not all be rewritten; tried again next run"
+            status.success(),
+            "vigil could not restart {}",
+            group.join(", ")
         );
-        pki.mark_rewritten()?;
-        println!("encryption: every Secret rewritten under the new key");
-        if pki.encryption_keys()?.len() > 1 {
-            pki.drop_old_encryption_keys()?;
-            restart_apiserver(dir)?;
-            println!("encryption: the old key dropped");
+        if group.contains(&"kube-apiserver") {
+            apiserver_ready(dir)?;
         }
     }
+    println!("restarted {}", services.join(", "));
     Ok(())
 }
 
@@ -255,6 +278,11 @@ fn main() -> Result<()> {
                 }
             }
             let renewed = pki.renew_where(now, LEAF_DAYS, force, own)?;
+            // Secrets at rest, where the API server runs (its certificate is this node's own): the key changed with
+            // the rest, so that the API server restarts once.
+            let serves_api =
+                scope == Scope::Own && pki.issued()?.iter().any(|l| l.file == "apiserver");
+            let keys_changed = serves_api && encryption_keys(&pki, now, rotate_now)?;
             // A CA's step changes what every service on the node trusts or holds: all of them restart. Otherwise,
             // those that hold a renewed certificate.
             let held: Vec<String> = if steps.is_empty() {
@@ -271,23 +299,16 @@ fn main() -> Result<()> {
             }
             let services: Vec<&str> = SERVICE_ORDER
                 .into_iter()
-                .filter(|s| held.iter().any(|f| services_for(f).contains(s)))
+                .filter(|s| {
+                    held.iter().any(|f| services_for(f).contains(s))
+                        || (*s == "kube-apiserver" && keys_changed)
+                })
                 .collect();
             if restart && !services.is_empty() {
-                let status = std::process::Command::new("vigil")
-                    .args(["services", "restart"])
-                    .args(&services)
-                    .status()?;
-                anyhow::ensure!(
-                    status.success(),
-                    "vigil could not restart {}",
-                    services.join(", ")
-                );
-                println!("restarted {}", services.join(", "));
+                restart_services(&args.dir, &services)?;
             }
-            // Secrets at rest, where the API server runs (its certificate is this node's own).
-            if scope == Scope::Own && pki.issued()?.iter().any(|l| l.file == "apiserver") {
-                secrets_at_rest(&pki, &args.dir, now, rotate_now, restart)?;
+            if serves_api && restart {
+                rewrite_secrets(&pki, &args.dir)?;
             }
         }
         Command::Init {
