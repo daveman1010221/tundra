@@ -168,8 +168,9 @@ every rule, except 3 that diverge by decisions recorded with the checks (`checks
 - **V-242403, the audit policy:** every request is recorded with its full bodies, except Secrets, service-account
   tokens and token reviews. Those are recorded at Metadata level, because their bodies would carry the secret into the
   record, and a record never carries a secret.
-- **V-242451, the PKI owned by root:** every file is, except etcd's own two keys. etcd runs as a user of its own
-  (`etcd`, which owns its data), so it must be able to read the keys it serves with.
+- **V-242451, the PKI owned by root:** every file is, except etcd's own two keys. The STIG contradicts itself here: it
+  asks for etcd's files to be etcd's (V-242445) and for the PKI to be root's, which hold together only where etcd runs
+  as root. etcd runs as its own user, so the keys it serves with are its own.
 
 **Certificates.** `tundra-pki` makes and keeps the cluster's PKI:
 - Five CAs, one per trust domain (the cluster, etcd, the front proxy, the kubelets' clients, the kubelets' serving
