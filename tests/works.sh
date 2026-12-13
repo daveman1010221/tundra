@@ -17,6 +17,8 @@ control=$1
 node=${2:-$1}
 ns=tundra-test
 image=docker.io/library/tundra-test:latest
+# A port of a node's component, from the node's own register (/etc/tundra/ports.json): port <node> <component> <role>
+port() { podman exec "$1" cat /etc/tundra/ports.json | jq -r ".\"$2\".$3.port"; }
 failed=0
 
 k() { podman exec "$control" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
@@ -186,7 +188,7 @@ test_port_forward() {
 test_kubelet_refuses_anonymous() {
     local answer
     answer=$(printf 'GET /pods HTTP/1.0\r\n\r\n' \
-        | podman exec -i "$node" openssl s_client -quiet -connect 127.0.0.1:10250 2>/dev/null | head -1)
+        | podman exec -i "$node" openssl s_client -quiet -connect "127.0.0.1:$(port "$node" kubelet api)" 2>/dev/null | head -1)
     case "$answer" in
         *" 401"*) pass "the kubelet refuses a request with no certificate ($answer)" ;;
         *) fail "kubelet anonymous access" "answered '${answer:-nothing}'" ;;
@@ -196,7 +198,7 @@ test_kubelet_refuses_anonymous() {
 # A Secret as etcd holds it: AES-GCM ciphertext under the API server's encryption key, not its value.
 test_secret_encrypted() {
     local stored
-    stored=$(podman exec "$control" sh -c "etcdctl --endpoints=https://127.0.0.1:2379 \
+    stored=$(podman exec "$control" sh -c "etcdctl --endpoints=https://127.0.0.1:$(port "$control" etcd client) \
         --cacert=/etc/kubernetes/pki/etcd/ca.crt --cert=/etc/kubernetes/pki/apiserver-etcd-client.crt \
         --key=/etc/kubernetes/pki/apiserver-etcd-client.key get /registry/secrets/$ns/t-secret --print-value-only" 2>&1 \
         | head -c 64 | tr -c '[:print:]' '.')
@@ -261,7 +263,7 @@ test_refusals_recorded() {
 test_key_exchange() {
     local where=() problems=""
     hello() { podman exec "$1" openssl s_client -connect "127.0.0.1:$2" -groups "$3" -brief </dev/null 2>&1; }
-    for where in "$control 6443 API server" "$node 10250 kubelet"; do
+    for where in "$control $(port "$control" kube-apiserver api) API server" "$node $(port "$node" kubelet api) kubelet"; do
         set -- $where
         local c=$1 port=$2 name="$3 ${4:-}"
         local said

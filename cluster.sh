@@ -24,6 +24,13 @@ cd "$(dirname "$0")"
 
 TOPOLOGY=${TOPOLOGY:-cluster.dhall}
 CP_IMAGE=${CP_IMAGE:-localhost/tundra-control-plane:1.37.1}
+
+# The control plane's API port, from its image's own register of ports (/etc/tundra/ports.json), read once when asked.
+api_port() {
+    [ -n "${_API_PORT:-}" ] || _API_PORT=$(podman run --rm --entrypoint cat "$CP_IMAGE" /etc/tundra/ports.json \
+        | jq -r '."kube-apiserver".api.port')
+    echo "$_API_PORT"
+}
 WORKER_IMAGE=${WORKER_IMAGE:-localhost/tundra-worker:1.37.1}
 
 BRIDGE_NET=10.77.0      # the hub is .1, the nodes .11, .12, ... in cluster.dhall's order
@@ -72,7 +79,7 @@ start_hub() {
     # nothing, and its sleep, as PID 1, ignores SIGTERM: it is stopped with SIGKILL.
     podman run -d --rm --name "$HUB" \
         --network slirp4netns:allow_host_loopback=true,port_handler=slirp4netns \
-        --publish "127.0.0.1:$PORT:6443" \
+        --publish "127.0.0.1:$PORT:$(api_port)" \
         --stop-signal KILL \
         --entrypoint /bin/sleep "$CP_IMAGE" infinity >/dev/null
 }
@@ -86,9 +93,9 @@ wire() {
         i=$(index_of "$n")
         spec+="$n $i $(node_ip "$n") $(pod_cidr "$n")"$'\n'
     done
-    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CP")" "$HOST_DNS" "$spec" <<'EOF'
+    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CP")" "$HOST_DNS" "$spec" "$(api_port)" <<'EOF'
 set -euo pipefail
-hub_pid=$1 netns_dir=$2 net=$3 cp_ip=$4 host_dns=$5 spec=$6
+hub_pid=$1 netns_dir=$2 net=$3 cp_ip=$4 host_dns=$5 spec=$6 api=$7
 in_hub() { nsenter --net=/proc/$hub_pid/ns/net "$@"; }
 
 if ! in_hub ip link show br0 >/dev/null 2>&1; then
@@ -128,7 +135,7 @@ in_hub nft -f - <<NFT
 table ip tundra-hub {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
-        iifname "tap0" tcp dport 6443 dnat to $cp_ip:6443
+        iifname "tap0" tcp dport $api dnat to $cp_ip:$api
         ip daddr $net.1 udp dport 53 dnat to $host_dns
         ip daddr $net.1 tcp dport 53 dnat to $host_dns
     }
@@ -282,7 +289,7 @@ fingerprint() {
 refresh_worker() {
     local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no
     c=$(ctr "$w")
-    server="https://$(node_ip "$CP"):6443"
+    server="https://$(node_ip "$CP"):$(api_port)"
     want=$(fingerprint "$w")
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     [ "$want" = "$held" ] && return

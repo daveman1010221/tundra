@@ -26,8 +26,9 @@ NODE_NAME    := "u7s-node"
 POD_SUBNET   := "10.244.0.0/16"
 SVC_SUBNET   := "10.96.0.0/16"
 
-# The apiserver is published on the host's loopback alone; etcd's and the kubelet's ports are not published at all
-# (Kubernetes STIG V-242410 to V-242413).
+# The host's port the apiserver is published on, on the host's loopback alone; etcd's and the kubelet's ports are not
+# published at all (Kubernetes STIG V-242410 to V-242413). The node's own port it forwards to is the image's, read from
+# its register of ports (/etc/tundra/ports.json), as every recipe reads a node's ports.
 PORT_APISERVER := "6443"
 
 # ── core lifecycle ────────────────────────────────────────────────────────────
@@ -62,7 +63,7 @@ up:
         --tmpfs /run \
         --tmpfs /run/lock \
         --tmpfs /tmp \
-        --publish 127.0.0.1:{{PORT_APISERVER}}:{{PORT_APISERVER}} \
+        --publish "127.0.0.1:{{PORT_APISERVER}}:$(podman run --rm --entrypoint cat {{IMAGE}} /etc/tundra/ports.json | jq -r '."kube-apiserver".api.port')" \
         {{MODULES}} \
         --volume u7s-pki:/etc/kubernetes \
         --volume u7s-etcd:/var/lib/etcd \
@@ -365,7 +366,9 @@ _settle control +nodes:
         notready=$(k get nodes --no-headers 2>/dev/null | awk '$2 != "Ready" { print $1 }' | tr '\n' ' ')
         [ -z "$notready" ] || waiting+=("nodes not Ready: $notready")
         for n in {{nodes}}; do
-            code=$(podman exec $n curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:10256/healthz)
+            # kube-proxy's health, where the node's own register (/etc/tundra/ports.json) puts it
+            health=$(podman exec $n cat /etc/tundra/ports.json | jq -r '."kube-proxy".healthz | "\(.bind):\(.port)"')
+            code=$(podman exec $n curl -s -o /dev/null -w '%{http_code}' "http://$health/healthz")
             [ "$code" = 200 ] || waiting+=("$n's kube-proxy (healthz $code)")
         done
         [ ${#waiting[@]} = 0 ] && exit 0
