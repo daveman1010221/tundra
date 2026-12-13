@@ -67,11 +67,15 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         let go_build = crate::gobuild::read(&entry.path().join("exe"))
             .ok()
             .flatten();
+        let exe = fs::read_link(entry.path().join("exe"))
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
         processes.push(Process {
             pid,
             program,
             args,
             go_build,
+            exe,
         });
     }
     processes.sort_by_key(|p| p.pid);
@@ -138,6 +142,11 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         pod_security(&in_root(proc_root, a.pid, &path))
     });
     let files = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
+    let root_on_host = id_map(&proc_root.join(pid.to_string()).join("uid_map"))
+        .iter()
+        .find(|(inside, _, _)| *inside == 0)
+        .map(|(_, outside, _)| *outside);
+    let ssh_servers = ssh_servers(proc_root, pid);
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -156,6 +165,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         // Given by whoever collected it (main's --cluster), never read here.
         cluster: None,
         files,
+        root_on_host,
+        ssh_servers,
     })
 }
 
@@ -368,7 +379,25 @@ fn node_files(
         walk(FileRole::EtcdData, dir);
     }
     walk(FileRole::Manifest, "/etc/kubernetes/manifests".to_string());
+    walk(FileRole::Pki, "/etc/kubernetes/pki".to_string());
     files
+}
+
+/// The SSH servers the node has, by path.
+fn ssh_servers(proc_root: &Path, pid: u32) -> Vec<String> {
+    [
+        "/usr/sbin/sshd",
+        "/sbin/sshd",
+        "/bin/sshd",
+        "/usr/bin/sshd",
+        "/usr/sbin/dropbear",
+        "/usr/bin/dropbear",
+        "/bin/dropbear",
+    ]
+    .iter()
+    .filter(|p| fs::symlink_metadata(in_root(proc_root, pid, p)).is_ok())
+    .map(|p| p.to_string())
+    .collect()
 }
 
 fn node_file(

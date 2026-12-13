@@ -49,6 +49,8 @@ pub struct Pod {
     /// Every Secret its containers take through their environment: `<container>:<variable>` for `env`,
     /// `<container>:envFrom` for `envFrom`.
     pub env_secrets: Vec<String>,
+    /// Its `k8s-app` label, which the dashboard's pods carry (`kubernetes-dashboard`).
+    pub k8s_app: Option<String>,
 }
 
 impl Pod {
@@ -101,6 +103,9 @@ fn pod(item: &Value, namespace: &str, name: &str) -> Pod {
             .flatten()
             .filter_map(|o| o["kind"].as_str().map(str::to_string))
             .collect(),
+        k8s_app: item["metadata"]["labels"]["k8s-app"]
+            .as_str()
+            .map(str::to_string),
         ..Default::default()
     };
     for container in containers {

@@ -41,7 +41,7 @@ proptest! {
     fn anonymous_auth_is_met_only_when_false(value in prop::option::of(flag_value())) {
         let args = value.iter().map(|v| format!("--anonymous-auth={v}")).collect();
         let snapshot = Snapshot {
-            processes: vec![Process { pid: 1, program: "kube-apiserver".into(), args, go_build: None }],
+            processes: vec![Process { pid: 1, program: "kube-apiserver".into(), args, go_build: None, exe: None }],
             kubelet_config: None,
             ..Default::default()
         };
@@ -55,7 +55,7 @@ proptest! {
     fn the_idle_timeout_is_met_from_five_minutes(seconds in 0u64..20_000) {
         let config = serde_yaml::from_str(&format!("streamingConnectionIdleTimeout: {seconds}s")).unwrap();
         let snapshot = Snapshot {
-            processes: vec![Process { pid: 1, program: "kubelet".into(), args: vec![], go_build: None }],
+            processes: vec![Process { pid: 1, program: "kubelet".into(), args: vec![], go_build: None, exe: None }],
             kubelet_config: Some(config),
             ..Default::default()
         };

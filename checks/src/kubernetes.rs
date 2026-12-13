@@ -204,6 +204,69 @@ fn modes(
     }
 }
 
+/// The files of `roles` on a node that runs `program`, each owned by the node's root (`root:root` as the node sees
+/// it: uid and gid 0 in its user namespace, on a rootless node the unprivileged host user that runs it).
+fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> (Status, String) {
+    if snapshot.component(program).is_none() {
+        return (
+            Status::NotApplicable,
+            format!("this node runs no {program}"),
+        );
+    }
+    let files: Vec<&crate::snapshot::NodeFile> = snapshot
+        .files
+        .iter()
+        .filter(|f| roles.contains(&f.role))
+        .collect();
+    if files.is_empty() {
+        if roles == [FileRole::Manifest] {
+            return (
+                Status::NotApplicable,
+                "no static pod manifests: the kubelet runs none (V-242397)".to_string(),
+            );
+        }
+        return (
+            Status::NotMet,
+            format!("{what}: not found where the component says it is"),
+        );
+    }
+    let others: Vec<String> = files
+        .iter()
+        .filter(|f| f.uid != 0 || f.gid != 0)
+        .map(|f| format!("{} ({}:{})", f.path, f.uid, f.gid))
+        .collect();
+    let host = snapshot
+        .root_on_host
+        .map(|u| format!(", host uid {u}"))
+        .unwrap_or_default();
+    if others.is_empty() {
+        (
+            Status::Met,
+            format!(
+                "{what}: {} files, each root:root in the node (uid 0 in its user namespace{host})",
+                files.len()
+            ),
+        )
+    } else {
+        (
+            Status::NotMet,
+            format!("{what} not root:root: {}", listed(&others)),
+        )
+    }
+}
+
+/// The Kubernetes version a component's binary was built as, from the binary it runs: Tundra's live in the Nix store
+/// as `kubernetes-<version>-<output>` (Go records no -ldflags in the build information, where the version is set).
+fn kubernetes_version(process: &crate::snapshot::Process) -> Option<String> {
+    let exe = process.exe.as_ref()?;
+    let rest = exe.split("-kubernetes-").nth(1)?;
+    let version: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    (version.split('.').count() == 3).then(|| format!("v{version}"))
+}
+
 /// A cluster check given no cluster state.
 fn no_cluster() -> (Status, String) {
     (
@@ -1986,6 +2049,344 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242393",
+            rule: "SV-242393r1137639_rule",
+            stig_id: "CNTR-K8-000400",
+            severity: Severity::CatII,
+            title: "Kubernetes Worker Nodes must not have sshd service running.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let running: Vec<String> = s
+                .processes
+                .iter()
+                .filter(|p| p.program == "sshd" || p.program == "dropbear")
+                .map(|p| format!("{} (pid {})", p.program, p.pid))
+                .collect();
+            if running.is_empty() {
+                (Status::Met, "no SSH server runs in the node".to_string())
+            } else {
+                (
+                    Status::NotMet,
+                    format!("an SSH server runs: {}", running.join(", ")),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242394",
+            rule: "SV-242394r1137639_rule",
+            stig_id: "CNTR-K8-000410",
+            severity: Severity::CatII,
+            title: "Kubernetes Worker Nodes must not have the sshd service enabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            if s.ssh_servers.is_empty() {
+                (
+                    Status::Met,
+                    "the node has no SSH server (sshd, dropbear) to enable".to_string(),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("the node has an SSH server: {}", s.ssh_servers.join(", ")),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242395",
+            rule: "SV-242395r1137639_rule",
+            stig_id: "CNTR-K8-000420",
+            severity: Severity::CatII,
+            title: "Kubernetes dashboard must not be enabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let dashboard: Vec<String> = cluster
+                .pods
+                .iter()
+                .filter(|p| p.k8s_app.as_deref() == Some("kubernetes-dashboard"))
+                .map(|p| p.at())
+                .collect();
+            if dashboard.is_empty() {
+                (
+                    Status::Met,
+                    "no pod is the Kubernetes dashboard (k8s-app=kubernetes-dashboard)".to_string(),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("the dashboard runs: {}", listed(&dashboard)),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242396",
+            rule: "SV-242396r1137638_rule",
+            stig_id: "CNTR-K8-000430",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubectl cp command must give expected access and results.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let versions: Vec<String> = s.processes.iter().filter_map(kubernetes_version).collect();
+            let Some(version) = versions.first() else {
+                return (
+                    Status::NotApplicable,
+                    "no Kubernetes component here names its version".to_string(),
+                );
+            };
+            let parts: Vec<u64> = version
+                .trim_start_matches('v')
+                .split(['.', '-', '+'])
+                .take(3)
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (1, 12, 9) {
+                (
+                    Status::Met,
+                    format!(
+                        "kubectl is built with the components, from Kubernetes {version} (1.12.9 or newer)"
+                    ),
+                )
+            } else {
+                (
+                    Status::NotMet,
+                    format!("Kubernetes {version}: kubectl before 1.12.9"),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242399",
+            rule: "SV-242399r1137639_rule",
+            stig_id: "CNTR-K8-000460",
+            severity: Severity::CatII,
+            title: "Kubernetes DynamicKubeletConfig must not be enabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let _ = s;
+            (Status::NotApplicable, "DynamicKubeletConfig was removed in Kubernetes 1.24, so it cannot be enabled on this release".to_string())
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242405",
+            rule: "SV-242405r960960_rule",
+            stig_id: "CNTR-K8-000860",
+            severity: Severity::CatII,
+            title: "The Kubernetes manifests must be owned by root.",
+            ccis: &["CCI-001499"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::Manifest],
+                KUBELET,
+                "the static pod manifests",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242406",
+            rule: "SV-242406r960960_rule",
+            stig_id: "CNTR-K8-000880",
+            severity: Severity::CatII,
+            title: "The Kubernetes KubeletConfiguration file must be owned by root.",
+            ccis: &["CCI-001499"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::KubeletConfig],
+                KUBELET,
+                "the kubelet's configuration",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242437",
+            rule: "SV-242437r961359_rule",
+            stig_id: "CNTR-K8-002010",
+            severity: Severity::CatI,
+            title: "Kubernetes must have a pod security policy set.",
+            ccis: &["CCI-002263"],
+        },
+        judge: |s| {
+            let _ = s;
+            (Status::NotApplicable, "PodSecurityPolicy was removed in Kubernetes 1.25; Pod Security admission holds pods instead (V-254800)".to_string())
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242444",
+            rule: "SV-242444r961863_rule",
+            stig_id: "CNTR-K8-003110",
+            severity: Severity::CatII,
+            title: "The Kubernetes component manifests must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| owned(s, &[FileRole::Manifest], KUBELET, "the component manifests"),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242446",
+            rule: "SV-242446r961863_rule",
+            stig_id: "CNTR-K8-003130",
+            severity: Severity::CatII,
+            title: "The Kubernetes conf files must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::ControlPlaneKubeconfig],
+                APISERVER,
+                "the control plane's kubeconfigs",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242448",
+            rule: "SV-242448r961863_rule",
+            stig_id: "CNTR-K8-003150",
+            severity: Severity::CatII,
+            title: "The Kubernetes Kube Proxy kubeconfig must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::KubeProxyKubeconfig],
+                KUBE_PROXY,
+                "kube-proxy's kubeconfig",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242450",
+            rule: "SV-242450r961863_rule",
+            stig_id: "CNTR-K8-003170",
+            severity: Severity::CatII,
+            title: "The Kubernetes Kubelet certificate authority must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            if let Some(k) = s.component(KUBELET)
+                && k.flags().has("client-ca-file")
+            {
+                return (Status::NotMet, "the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string());
+            }
+            owned(
+                s,
+                &[FileRole::KubeletClientCa],
+                KUBELET,
+                "the kubelet's client CA",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242451",
+            rule: "SV-242451r961863_rule",
+            stig_id: "CNTR-K8-003180",
+            severity: Severity::CatII,
+            title: "The Kubernetes component PKI must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            if !s.files.iter().any(|f| f.role == FileRole::Pki) {
+                return (Status::NotApplicable, "this node has no PKI".to_string());
+            }
+            let program = if s.component(APISERVER).is_some() {
+                APISERVER
+            } else {
+                KUBELET
+            };
+            owned(s, &[FileRole::Pki], program, "the PKI")
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242453",
+            rule: "SV-242453r961863_rule",
+            stig_id: "CNTR-K8-003200",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubelet KubeConfig file must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::KubeletKubeconfig],
+                KUBELET,
+                "the kubelet's kubeconfig",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242454",
+            rule: "SV-242454r961863_rule",
+            stig_id: "CNTR-K8-003210",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubeadm.conf must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let _ = s;
+            (Status::NotApplicable, "no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242455",
+            rule: "SV-242455r961863_rule",
+            stig_id: "CNTR-K8-003220",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubeadm.conf must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let _ = s;
+            (Status::NotApplicable, "no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242457",
+            rule: "SV-242457r961863_rule",
+            stig_id: "CNTR-K8-003240",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubelet config must be owned by root.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            owned(
+                s,
+                &[FileRole::KubeletConfig],
+                KUBELET,
+                "the kubelet's configuration (its --config)",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -2393,6 +2794,9 @@ mod tests {
             program: program.to_string(),
             args: args.iter().map(|s| s.to_string()).collect(),
             go_build: Some(fips_build()),
+            exe: Some(format!(
+                "/nix/store/0000-kubernetes-1.37.1-{program}/bin/{program}"
+            )),
         }
     }
 
@@ -2447,6 +2851,8 @@ mod tests {
             ),
             f(EtcdData, "/var/lib/etcd/member", 0o700, true),
             f(EtcdData, "/var/lib/etcd/member/snap/db", 0o600, false),
+            f(Pki, "/etc/kubernetes/pki/ca.crt", 0o644, false),
+            f(Pki, "/etc/kubernetes/pki/ca.key", 0o600, false),
         ]
     }
 
@@ -2495,6 +2901,10 @@ mod tests {
             settings: vec![
                 ("GOFIPS140".into(), "v1.0.0-c2097c7c".into()),
                 ("DefaultGODEBUG".into(), "fips140=on".into()),
+                (
+                    "-ldflags".into(),
+                    "-X k8s.io/component-base/version.gitVersion=v1.37.1 -w -s".into(),
+                ),
             ],
         }
     }
@@ -2671,6 +3081,8 @@ mod tests {
             }),
             cluster: Some(crate::cluster::parse(HARDENED_CLUSTER).unwrap()),
             files: hardened_files(),
+            root_on_host: Some(1000),
+            ssh_servers: vec![],
         }
     }
 
@@ -2738,7 +3150,11 @@ mod tests {
         for finding in run_all(&snapshot) {
             let expected = if ["V-242392", "V-242403"].contains(&finding.rule.vuln) {
                 Status::Divergence
-            } else if finding.rule.vuln == "V-242408" {
+            } else if [
+                "V-242408", "V-242405", "V-242444", "V-242399", "V-242437", "V-242454", "V-242455",
+            ]
+            .contains(&finding.rule.vuln)
+            {
                 Status::NotApplicable
             } else {
                 Status::Met
@@ -3287,6 +3703,51 @@ mod tests {
             dir: false,
         });
         assert!(said(&snapshot, "V-242408").contains("x.yaml (666)"));
+    }
+
+    #[test]
+    fn ownership_is_the_node_s_root_and_what_else_owns_a_file_is_named() {
+        let mut snapshot = hardened();
+        let f = judged(&snapshot, "V-242451");
+        assert_eq!(f.status, Status::Met, "{}", f.evidence);
+        assert!(
+            f.evidence.contains("host uid 1000"),
+            "the mapping is named: {}",
+            f.evidence
+        );
+        for f in &mut snapshot.files {
+            if f.path.ends_with("ca.key") {
+                f.uid = 970;
+            }
+            if f.path.ends_with("kube-proxy.conf") {
+                f.gid = 5;
+            }
+        }
+        assert!(
+            judged(&snapshot, "V-242451")
+                .evidence
+                .contains("ca.key (970:0)")
+        );
+        assert_eq!(
+            judged(&snapshot, "V-242448").status,
+            Status::NotMet,
+            "a group but root's is not root:root"
+        );
+        snapshot.ssh_servers = vec!["/usr/sbin/sshd".into()];
+        snapshot.processes.push(process(40, "sshd", &[]));
+        assert_eq!(judged(&snapshot, "V-242394").status, Status::NotMet);
+        assert!(
+            judged(&snapshot, "V-242393")
+                .evidence
+                .contains("sshd (pid 40)")
+        );
+        for p in &mut snapshot.processes {
+            p.exe = Some(format!(
+                "/nix/store/0000-kubernetes-1.11.0-{0}/bin/{0}",
+                p.program
+            ));
+        }
+        assert_eq!(judged(&snapshot, "V-242396").status, Status::NotMet);
     }
 
     #[test]

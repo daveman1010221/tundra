@@ -15,6 +15,8 @@ pub struct Process {
     pub args: Vec<String>,
     /// What its binary records of its build, for a Go program (read from `/proc/<pid>/exe`).
     pub go_build: Option<GoBuild>,
+    /// The path of the binary it runs (`/proc/<pid>/exe`), as the node has it.
+    pub exe: Option<String>,
 }
 
 impl Process {
@@ -58,6 +60,10 @@ pub struct Snapshot {
     /// The files the STIG names by what they are, as the node has them: each with its mode and owner (as the node
     /// sees it).
     pub files: Vec<NodeFile>,
+    /// The host's uid that the node's root (uid 0 in its user namespace) is, when it is one.
+    pub root_on_host: Option<u32>,
+    /// The SSH servers the node has (sshd, dropbear), by path: none, on a Tundra node.
+    pub ssh_servers: Vec<String>,
 }
 
 /// What a file the STIG names is.
@@ -77,6 +83,8 @@ pub enum FileRole {
     EtcdData,
     /// A static pod manifest (`/etc/kubernetes/manifests`).
     Manifest,
+    /// A file or directory under the PKI (`/etc/kubernetes/pki`).
+    Pki,
 }
 
 /// A file of the node's.
