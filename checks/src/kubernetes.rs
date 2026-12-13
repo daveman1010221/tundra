@@ -499,6 +499,122 @@ fn looks_secret(at: &str) -> bool {
     .any(|word| name.contains(word))
 }
 
+/// A component's listeners held to the ports its image registers (V-242410 to V-242413): the same both ways, each where
+/// the register binds it. The register is the system's documentation of its ports, protocols and services; the STIG
+/// also asks each be held to DoD's PPSM Category Assurance List, which by decision does not apply
+/// (`ppsm-cal-not-applicable`), so a component as registered diverges rather than meets.
+fn ports_as_registered(snapshot: &Snapshot, component: &str) -> Judgement {
+    if snapshot.component(component).is_none() {
+        return not_applicable(format!("this node runs no {component}"));
+    }
+    let Some(register) = &snapshot.registered_ports else {
+        return no_register();
+    };
+    let registered: Vec<&crate::snapshot::RegisteredPort> = register
+        .iter()
+        .filter(|r| r.component == component)
+        .collect();
+    let listening: Vec<&crate::snapshot::Listener> = snapshot
+        .listeners
+        .iter()
+        .filter(|l| l.program == component)
+        .collect();
+    let unregistered: Vec<&&crate::snapshot::Listener> = listening
+        .iter()
+        .filter(|l| !registered.iter().any(|r| registers(r, l)))
+        .collect();
+    let silent: Vec<&&crate::snapshot::RegisteredPort> = registered
+        .iter()
+        .filter(|r| !listening.iter().any(|l| registers(r, l)))
+        .collect();
+    if unregistered.is_empty() && silent.is_empty() {
+        let ports: Vec<String> = registered
+            .iter()
+            .map(|r| {
+                format!(
+                    "{}/{} on {} ({}: {}; from {})",
+                    r.port, r.protocol, r.bind, r.service, r.purpose, r.from
+                )
+            })
+            .collect();
+        return diverges(
+            format!(
+                "{component} listens on exactly what the register names: {}; held to the register, not to DoD's PPSM \
+                 list, by decision",
+                if ports.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    ports.join("; ")
+                }
+            ),
+            "ppsm-cal-not-applicable",
+        );
+    }
+    let mut said: Vec<String> = unregistered
+        .iter()
+        .map(|l| format!("listening, not registered: {}", said_listener(l)))
+        .collect();
+    said.extend(silent.iter().map(|r| {
+        format!(
+            "registered, not listening: {}/{} on {}",
+            r.port, r.protocol, r.bind
+        )
+    }));
+    let faults = unregistered
+        .iter()
+        .map(|l| listener_fault(l, true))
+        .chain(silent.iter().map(|r| Subject::Listener {
+            program: component.to_string(),
+            protocol: r.protocol.clone(),
+            address: r.bind.clone(),
+            port: r.port,
+            found: false,
+        }));
+    not_met(format!("{component}: {}", said.join("; ")), faults)
+}
+
+/// Whether a register entry names a listener: its component's, its protocol, its address and its port.
+fn registers(r: &crate::snapshot::RegisteredPort, l: &crate::snapshot::Listener) -> bool {
+    r.component == l.program && r.protocol == l.protocol && r.bind == l.address && r.port == l.port
+}
+
+fn said_listener(l: &crate::snapshot::Listener) -> String {
+    format!(
+        "{}/{} on {} ({})",
+        l.port,
+        l.protocol,
+        l.address,
+        if l.program.is_empty() {
+            "no process of the node's"
+        } else {
+            &l.program
+        }
+    )
+}
+
+fn listener_fault(l: &crate::snapshot::Listener, found: bool) -> Subject {
+    Subject::Listener {
+        program: l.program.clone(),
+        protocol: l.protocol.clone(),
+        address: l.address.clone(),
+        port: l.port,
+        found,
+    }
+}
+
+/// No register of the node's ports: none of them is documented.
+fn no_register() -> Judgement {
+    not_met(
+        format!(
+            "the node's image registers no ports ({}): a port not documented is a finding",
+            crate::host::PORTS_REGISTER
+        ),
+        [Subject::FileMissing {
+            path: crate::host::PORTS_REGISTER.to_string(),
+        }],
+    )
+}
+
 /// A cluster check given no cluster state.
 fn no_cluster() -> Judgement {
     not_applicable(
@@ -3009,6 +3125,50 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242410",
+            rule: "SV-242410r1043177_rule",
+            stig_id: "CNTR-K8-000920",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must enforce ports, protocols, and services (PPS) that adhere to the Ports, Protocols, and Services Management Category Assurance List (PPSM CAL).",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| ports_as_registered(s, APISERVER),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242411",
+            rule: "SV-242411r1043177_rule",
+            stig_id: "CNTR-K8-000930",
+            severity: Severity::CatII,
+            title: "The Kubernetes Scheduler must enforce ports, protocols, and services (PPS) that adhere to the Ports, Protocols, and Services Management Category Assurance List (PPSM CAL).",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| ports_as_registered(s, SCHEDULER),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242412",
+            rule: "SV-242412r1043177_rule",
+            stig_id: "CNTR-K8-000940",
+            severity: Severity::CatII,
+            title: "The Kubernetes Controllers must enforce ports, protocols, and services (PPS) that adhere to the Ports, Protocols, and Services Management Category Assurance List (PPSM CAL).",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| ports_as_registered(s, CONTROLLER_MANAGER),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242413",
+            rule: "SV-242413r1043177_rule",
+            stig_id: "CNTR-K8-000950",
+            severity: Severity::CatII,
+            title: "The Kubernetes etcd must enforce ports, protocols, and services (PPS) that adhere to the Ports, Protocols, and Services Management Category Assurance List (PPSM CAL).",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| ports_as_registered(s, ETCD),
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -3419,6 +3579,49 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "TUNDRA-010",
+            rule: "TUNDRA-010",
+            stig_id: "tundra policy",
+            severity: Severity::CatII,
+            title: "Nothing listens on a node but the ports its image registers.",
+            ccis: &["CCI-000382"],
+        },
+        judge: |s| {
+            let Some(register) = &s.registered_ports else {
+                return no_register();
+            };
+            let unregistered: Vec<&crate::snapshot::Listener> = s
+                .listeners
+                .iter()
+                .filter(|l| !register.iter().any(|r| registers(r, l)))
+                .collect();
+            if unregistered.is_empty() {
+                met(format!(
+                    "every one of the node's {} listeners is registered: {}",
+                    s.listeners.len(),
+                    s.listeners
+                        .iter()
+                        .map(said_listener)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            } else {
+                not_met(
+                    format!(
+                        "listening, not registered: {}",
+                        unregistered
+                            .iter()
+                            .map(|l| said_listener(l))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    unregistered.iter().map(|l| listener_fault(l, true)),
+                )
+            }
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -3445,6 +3648,61 @@ mod tests {
             )),
             user: Some(if program == "etcd" { ETCD_USER } else { (0, 0) }),
         }
+    }
+
+    /// The node's listeners as a hardened single node has them (read from one, 2026-12-13), but containerd's, which the
+    /// fixture does not run.
+    fn hardened_listeners() -> Vec<crate::snapshot::Listener> {
+        [
+            ("etcd", 10, "127.0.0.1", 2379),
+            ("etcd", 10, "127.0.0.1", 2380),
+            ("kube-apiserver", 11, "0.0.0.0", 6443),
+            ("kubelet", 14, "127.0.0.1", 10248),
+            ("kube-proxy", 15, "127.0.0.1", 10249),
+            ("kubelet", 14, "0.0.0.0", 10250),
+            ("kube-proxy", 15, "127.0.0.1", 10256),
+            ("kube-controller-manager", 12, "127.0.0.1", 10257),
+            ("kube-scheduler", 13, "127.0.0.1", 10259),
+        ]
+        .iter()
+        .map(|(program, pid, address, port)| crate::snapshot::Listener {
+            protocol: "tcp".into(),
+            address: address.to_string(),
+            port: *port,
+            program: program.to_string(),
+            pid: Some(*pid),
+        })
+        .collect()
+    }
+
+    /// The register as the flake's ports table makes it.
+    fn hardened_register() -> Vec<crate::snapshot::RegisteredPort> {
+        [
+            ("kube-apiserver", "api", "0.0.0.0", 6443),
+            ("etcd", "client", "127.0.0.1", 2379),
+            ("etcd", "peer", "127.0.0.1", 2380),
+            ("kube-controller-manager", "secure", "127.0.0.1", 10257),
+            ("kube-scheduler", "secure", "127.0.0.1", 10259),
+            ("kubelet", "api", "0.0.0.0", 10250),
+            ("kubelet", "healthz", "127.0.0.1", 10248),
+            ("kube-proxy", "healthz", "127.0.0.1", 10256),
+            ("kube-proxy", "metrics", "127.0.0.1", 10249),
+            ("containerd", "streaming", "127.0.0.1", 10010),
+        ]
+        .iter()
+        .map(
+            |(component, role, bind, port)| crate::snapshot::RegisteredPort {
+                component: component.to_string(),
+                role: role.to_string(),
+                protocol: "tcp".into(),
+                bind: bind.to_string(),
+                port: *port,
+                service: "https".into(),
+                purpose: "a purpose".into(),
+                from: "someone".into(),
+            },
+        )
+        .collect()
     }
 
     /// The user Tundra runs etcd as (node-common.dhall).
@@ -3779,6 +4037,8 @@ mod tests {
                 ("etcd".into(), ETCD_USER.0, ETCD_USER.1),
             ],
             unreadable: vec![],
+            listeners: hardened_listeners(),
+            registered_ports: Some(hardened_register()),
         }
     }
 
@@ -3844,7 +4104,11 @@ mod tests {
     fn the_hardened_node_meets_every_rule_and_diverges_only_where_decided() {
         let snapshot = hardened();
         for finding in run_all(&snapshot) {
-            let expected = if ["V-242392", "V-242403", "V-242451"].contains(&finding.rule.vuln) {
+            let expected = if [
+                "V-242392", "V-242403", "V-242451", "V-242410", "V-242411", "V-242412", "V-242413",
+            ]
+            .contains(&finding.rule.vuln)
+            {
                 Status::Divergence
             } else if [
                 "V-242408", "V-242405", "V-242444", "V-242399", "V-242437", "V-242454", "V-242455",
@@ -4679,6 +4943,89 @@ mod tests {
         let mut identity = hardened.clone();
         identity.encryption.as_mut().unwrap().providers = vec!["identity".into(), "aesgcm".into()];
         assert_eq!(judged(&identity, "V-274882").status, Status::NotMet);
+    }
+
+    #[test]
+    fn each_component_listens_on_exactly_what_the_register_names() {
+        let hardened = hardened();
+        for vuln in ["V-242410", "V-242411", "V-242412", "V-242413"] {
+            let f = judged(&hardened, vuln);
+            assert_eq!(f.status, Status::Divergence, "{vuln}: {}", f.evidence);
+            assert_eq!(f.decided, Some("ppsm-cal-not-applicable"));
+        }
+        assert_eq!(judged(&hardened, "TUNDRA-010").status, Status::Met);
+        assert!(
+            judged(&hardened, "V-242413")
+                .evidence
+                .contains("2379/tcp on 127.0.0.1")
+        );
+
+        // A port the API server listens on that the register does not name: only an image changes that.
+        let mut stray = hardened.clone();
+        stray.listeners.push(crate::snapshot::Listener {
+            protocol: "tcp".into(),
+            address: "0.0.0.0".into(),
+            port: 8080,
+            program: "kube-apiserver".into(),
+            pid: Some(11),
+        });
+        let f = judged(&stray, "V-242410");
+        assert_eq!(f.status, Status::NotMet);
+        assert_eq!(
+            f.faults[0].subject,
+            Subject::Listener {
+                program: "kube-apiserver".into(),
+                protocol: "tcp".into(),
+                address: "0.0.0.0".into(),
+                port: 8080,
+                found: true
+            }
+        );
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::Image);
+        assert_eq!(judged(&stray, "TUNDRA-010").status, Status::NotMet);
+        assert_eq!(
+            judged(&stray, "V-242413").status,
+            Status::Divergence,
+            "etcd is untouched"
+        );
+
+        // A registered port nothing listens on: the register is wrong, or the component is.
+        let mut silent = hardened.clone();
+        silent.listeners.retain(|l| l.program != "kube-scheduler");
+        let f = judged(&silent, "V-242411");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(matches!(
+            f.faults[0].subject,
+            Subject::Listener {
+                found: false,
+                port: 10259,
+                ..
+            }
+        ));
+
+        // Wider than registered: kube-proxy's health on every address, registered on the loopback.
+        let mut wide = hardened.clone();
+        for l in &mut wide.listeners {
+            if l.port == 10256 {
+                l.address = "0.0.0.0".into();
+            }
+        }
+        let f = judged(&wide, "TUNDRA-010");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            f.evidence.contains("10256/tcp on 0.0.0.0 (kube-proxy)"),
+            "{}",
+            f.evidence
+        );
+
+        // No register: nothing is documented.
+        let mut none = hardened.clone();
+        none.registered_ports = None;
+        for vuln in ["V-242410", "V-242411", "V-242412", "V-242413", "TUNDRA-010"] {
+            let f = judged(&none, vuln);
+            assert_eq!(f.status, Status::NotMet, "{vuln}");
+            assert!(matches!(f.faults[0].subject, Subject::FileMissing { .. }));
+        }
     }
 
     #[test]

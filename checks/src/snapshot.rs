@@ -70,6 +70,34 @@ pub struct Snapshot {
     pub users: Vec<(String, u32, u32)>,
     /// The directories the checker could not read (permission denied): its files there are unseen, not missing.
     pub unreadable: Vec<String>,
+    /// Every socket listening in the node's network namespace (TCP listening, UDP bound), with the process holding it.
+    pub listeners: Vec<Listener>,
+    /// The ports the node's image registers (`/etc/tundra/ports.json`), or none when it carries no register.
+    pub registered_ports: Option<Vec<RegisteredPort>>,
+}
+
+/// A socket listening in the node: its protocol (`tcp`, `udp`), address and port, and the process that holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listener {
+    pub protocol: String,
+    pub address: String,
+    pub port: u16,
+    /// The program holding it (`kube-apiserver`), or empty when no process of the node's holds it.
+    pub program: String,
+    pub pid: Option<u32>,
+}
+
+/// A port the image registers: the component that listens on it, under what name, and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredPort {
+    pub component: String,
+    pub role: String,
+    pub protocol: String,
+    pub bind: String,
+    pub port: u16,
+    pub service: String,
+    pub purpose: String,
+    pub from: String,
 }
 
 /// What a file the STIG names is.

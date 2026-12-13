@@ -134,7 +134,8 @@ impl Fault {
             Subject::Flag { .. }
             | Subject::Setting { .. }
             | Subject::FileMissing { .. }
-            | Subject::Program { .. } => Remedy::Image,
+            | Subject::Program { .. }
+            | Subject::Listener { .. } => Remedy::Image,
             Subject::Object { .. } => Remedy::ClusterHalf,
         };
         Fault { subject, remedy }
@@ -181,6 +182,15 @@ pub enum Subject {
     Certificate { path: String },
     /// A program the node has or runs, as built into its image.
     Program { program: String, pid: Option<u32> },
+    /// A port a component listens on that the register does not name, or one the register names that nothing listens
+    /// on (`found` false). Only a new image changes what listens, and the register with it.
+    Listener {
+        program: String,
+        protocol: String,
+        address: String,
+        port: u16,
+        found: bool,
+    },
     /// An object in the cluster.
     Object {
         kind: String,

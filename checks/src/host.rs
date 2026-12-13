@@ -13,8 +13,8 @@ use anyhow::{Context, Result};
 
 use crate::certificate::parse_pem;
 use crate::snapshot::{
-    AuditPolicy, AuditRule, Encryption, FileRole, NodeFile, PkiFile, PodSecurityDefaults, Process,
-    Snapshot,
+    AuditPolicy, AuditRule, Encryption, FileRole, Listener, NodeFile, PkiFile, PodSecurityDefaults,
+    Process, RegisteredPort, Snapshot,
 };
 
 /// Where tundra keeps the cluster's CA certificate, in every node.
@@ -155,6 +155,10 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         pod_security(&in_root(proc_root, a.pid, &path))
     });
     let (files, unreadable) = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
+    let listeners = listeners(proc_root, pid, &processes);
+    let registered_ports = fs::read_to_string(in_root(proc_root, pid, PORTS_REGISTER))
+        .ok()
+        .and_then(|text| registered_ports_from(&text));
     let root_on_host = id_map(&proc_root.join(pid.to_string()).join("uid_map"))
         .iter()
         .find(|(inside, _, _)| *inside == 0)
@@ -194,6 +198,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         ssh_servers,
         users,
         unreadable,
+        listeners,
+        registered_ports,
     })
 }
 
@@ -430,6 +436,111 @@ fn node_files(
     (files, unreadable)
 }
 
+/// Where the node's image registers the ports its components listen on.
+pub const PORTS_REGISTER: &str = "/etc/tundra/ports.json";
+
+/// The register's ports, from its text: `{ component: { role: { port, protocol, bind, service, purpose, from } } }`.
+pub fn registered_ports_from(text: &str) -> Option<Vec<RegisteredPort>> {
+    let json: serde_json::Value = serde_json::from_str(text).ok()?;
+    let mut out = Vec::new();
+    for (component, roles) in json.as_object()? {
+        for (role, p) in roles.as_object()? {
+            let text = |k: &str| p[k].as_str().unwrap_or("").to_string();
+            out.push(RegisteredPort {
+                component: component.clone(),
+                role: role.clone(),
+                protocol: text("protocol"),
+                bind: text("bind"),
+                port: u16::try_from(p["port"].as_u64()?).ok()?,
+                service: text("service"),
+                purpose: text("purpose"),
+                from: text("from"),
+            });
+        }
+    }
+    out.sort_by(|a, b| (&a.component, a.port).cmp(&(&b.component, b.port)));
+    Some(out)
+}
+
+/// Every socket listening in the node's network namespace, from its `/proc/<pid>/net` tables (TCP listening, UDP bound;
+/// the IPv6 tables where the node has them), each with the node's process holding it, found by its socket's inode.
+fn listeners(proc_root: &Path, pid: u32, processes: &[Process]) -> Vec<Listener> {
+    let mut found = Vec::new();
+    for (table, protocol, v6, state) in [
+        ("tcp", "tcp", false, "0A"),
+        ("tcp6", "tcp", true, "0A"),
+        ("udp", "udp", false, "07"),
+        ("udp6", "udp", true, "07"),
+    ] {
+        let Ok(text) = fs::read_to_string(proc_root.join(pid.to_string()).join("net").join(table))
+        else {
+            continue;
+        };
+        for line in text.lines().skip(1) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            if f.len() < 10 || f[3] != state {
+                continue;
+            }
+            if let Some((address, port)) = socket_address(f[1], v6) {
+                found.push((protocol.to_string(), address, port, f[9].to_string()));
+            }
+        }
+    }
+    let mut holders = std::collections::HashMap::new();
+    for p in processes {
+        let Ok(fds) = fs::read_dir(proc_root.join(p.pid.to_string()).join("fd")) else {
+            continue;
+        };
+        for fd in fds.flatten() {
+            if let Some(inode) = fs::read_link(fd.path()).ok().and_then(|l| {
+                l.to_str()?
+                    .strip_prefix("socket:[")?
+                    .strip_suffix(']')
+                    .map(str::to_string)
+            }) {
+                holders.entry(inode).or_insert((p.program.clone(), p.pid));
+            }
+        }
+    }
+    let mut out: Vec<Listener> = found
+        .into_iter()
+        .map(|(protocol, address, port, inode)| {
+            let holder = holders.get(&inode);
+            Listener {
+                protocol,
+                address,
+                port,
+                program: holder.map(|(p, _)| p.clone()).unwrap_or_default(),
+                pid: holder.map(|(_, pid)| *pid),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| (a.port, &a.protocol, &a.address).cmp(&(b.port, &b.protocol, &b.address)));
+    out.dedup();
+    out
+}
+
+/// A `/proc/net` address (`0100007F:0959`, the IPv4 or IPv6 address in the kernel's byte order, the port in hex).
+fn socket_address(hex: &str, v6: bool) -> Option<(String, u16)> {
+    let (ip, port) = hex.split_once(':')?;
+    let port = u16::from_str_radix(port, 16).ok()?;
+    let bytes: Vec<u8> = (0..ip.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(ip.get(i..i + 2)?, 16).ok())
+        .collect::<Option<_>>()?;
+    // Each 32-bit word is in the host's byte order: little-endian on the machines Tundra runs on.
+    let words: Vec<u8> = bytes
+        .chunks(4)
+        .flat_map(|w| w.iter().rev().copied())
+        .collect();
+    let address = if v6 {
+        std::net::Ipv6Addr::from(<[u8; 16]>::try_from(words).ok()?).to_string()
+    } else {
+        std::net::Ipv4Addr::from(<[u8; 4]>::try_from(words).ok()?).to_string()
+    };
+    Some((address, port))
+}
+
 /// The SSH servers the node has, by path.
 fn ssh_servers(proc_root: &Path, pid: u32) -> Vec<String> {
     [
@@ -515,4 +626,73 @@ fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {
         .join(pid.to_string())
         .join("root")
         .join(path.trim_start_matches('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proc_net_address_reads_as_its_address_and_port() {
+        assert_eq!(
+            socket_address("0100007F:0959", false),
+            Some(("127.0.0.1".into(), 2393))
+        );
+        assert_eq!(
+            socket_address("00000000:192B", false),
+            Some(("0.0.0.0".into(), 6443))
+        );
+        assert_eq!(
+            socket_address("00000000000000000000000001000000:2382", true),
+            Some(("::1".into(), 9090))
+        );
+        assert_eq!(socket_address("0100007F", false), None);
+        assert_eq!(socket_address("XX00007F:0959", false), None);
+    }
+
+    /// An address and port as the kernel writes them: each 32-bit word of the address in little-endian order.
+    fn kernel_hex(address: &[u8], port: u16) -> String {
+        let words: String = address
+            .chunks(4)
+            .flat_map(|w| w.iter().rev())
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        format!("{words}:{port:04X}")
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_address_and_port_read_back_as_written(v4 in proptest::array::uniform4(0u8..), v6 in proptest::array::uniform16(0u8..), port in 0u16..) {
+            proptest::prop_assert_eq!(
+                socket_address(&kernel_hex(&v4, port), false),
+                Some((std::net::Ipv4Addr::from(v4).to_string(), port))
+            );
+            proptest::prop_assert_eq!(
+                socket_address(&kernel_hex(&v6, port), true),
+                Some((std::net::Ipv6Addr::from(v6).to_string(), port))
+            );
+        }
+    }
+
+    #[test]
+    fn the_register_reads_by_component_and_role() {
+        let text = r#"{"etcd":{"client":{"port":2379,"protocol":"tcp","bind":"127.0.0.1","service":"s","purpose":"p","from":"f"}},
+                       "kubelet":{"api":{"port":10250,"protocol":"tcp","bind":"0.0.0.0","service":"https","purpose":"p","from":"f"}}}"#;
+        let ports = registered_ports_from(text).unwrap();
+        assert_eq!(ports.len(), 2);
+        assert_eq!(
+            (
+                ports[0].component.as_str(),
+                ports[0].role.as_str(),
+                ports[0].port
+            ),
+            ("etcd", "client", 2379)
+        );
+        assert_eq!(ports[1].bind, "0.0.0.0");
+        assert!(
+            registered_ports_from("{\"etcd\":{\"client\":{\"port\":70000}}}").is_none(),
+            "no port past 65535"
+        );
+        assert!(registered_ports_from("[]").is_none());
+    }
 }

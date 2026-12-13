@@ -53,6 +53,16 @@ pub static DECISIONS: &[Decision] = &[
                  etcd's, mode 600, and every other file of the PKI is root's.",
         settled: Settled::Decided { on: "2026-12-12" },
     },
+    Decision {
+        id: "ppsm-cal-not-applicable",
+        rules: &["V-242410", "V-242411", "V-242412", "V-242413"],
+        reason: "Each component's ports, protocols and services are documented in the register the image carries \
+                 (/etc/tundra/ports.json, made from the one table every component's settings are built from), and each \
+                 component listens on exactly what it names. They are not held to DoD's PPSM Category Assurance List: \
+                 the system is SEI's own, under NIST SP 800-171, whose least-functionality requirements (3.4.6, 3.4.7) \
+                 the register and its checks meet; DoD's registration does not apply to it.",
+        settled: Settled::Decided { on: "2026-12-13" },
+    },
 ];
 
 /// The decision with `id`.

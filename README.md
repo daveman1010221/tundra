@@ -157,12 +157,12 @@ range through that node, so pods reach each other directly, without NAT.
 ## Security
 
 `tundra-check` checks a running node against DISA's Kubernetes STIG and Tundra's own policy rules. It reads the node
-through `/proc` and runs nothing inside it. Today it covers 85 of the STIG's 92 rules and 9 of Tundra's own
-(`TUNDRA-001` to `TUNDRA-009`). Each finding is written for a person and for a program: its JSON names what is at fault
+through `/proc` and runs nothing inside it. Today it covers 89 of the STIG's 92 rules and 10 of Tundra's own
+(`TUNDRA-001` to `TUNDRA-010`). Each finding is written for a person and for a program: its JSON names what is at fault
 (a file's mode or owner, a flag, a setting, a certificate, a cluster object) and who can remedy it (the node, the
 cluster, or only a new image), so an agent on the node can report it and propose a fix. A rule the STIG leaves to a person's judgement (V-274883,
 sensitive information outside Secrets) is reported `for review`, naming what to look at by name only, never a value. A hardened single node meets
-every rule, except 3 that diverge by decisions recorded with the checks (`checks/src/decision.rs`):
+every rule, except 7 that diverge by decisions recorded with the checks (`checks/src/decision.rs`):
 
 - **V-242392, the kubelet's authorization:** `AlwaysAllow`, with no webhook. Anonymous access is off, and the kubelet
   accepts only client certificates from a CA of its own, which issues exactly one certificate: the API server's.
@@ -174,6 +174,10 @@ every rule, except 3 that diverge by decisions recorded with the checks (`checks
 - **V-242451, the PKI owned by root:** every file is, except etcd's own two keys. The STIG contradicts itself here: it
   asks for etcd's files to be etcd's (V-242445) and for the PKI to be root's, which hold together only where etcd runs
   as root. etcd runs as its own user, so the keys it serves with are its own.
+- **V-242410 to V-242413, ports and protocols:** every port a node's components listen on is set in one table in the
+  flake, which their settings are built from and every image carries (`/etc/tundra/ports.json`); each component listens
+  on exactly what it names, and nothing else listens on a node (`TUNDRA-010`). The STIG also asks each port be held to
+  DoD's PPSM list, which does not apply to a system under NIST SP 800-171.
 
 **Certificates.** `tundra-pki` makes and keeps the cluster's PKI:
 - Five CAs, one per trust domain (the cluster, etcd, the front proxy, the kubelets' clients, the kubelets' serving

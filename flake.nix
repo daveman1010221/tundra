@@ -247,6 +247,36 @@
         # ordered `after` are running, not once they have done anything, so what a service needs before it can start
         # (its certificates, its kubeconfig, the preloaded images) it waits for itself, here.
         servicePath = "/bin:/sbin:/usr/bin:/usr/sbin";
+
+        # Every port a node's components listen on, the one place each is set (stage 7; DISA's Kubernetes STIG, V-242410
+        # to V-242413): each service's flags and settings are built from it, and every image carries it as
+        # /etc/tundra/ports.json, which tundra-check holds each component's real listeners to. Nothing listens that is
+        # not here. A port is bound to the loopback unless another node must reach it; no UDP, no IPv6.
+        ports = {
+          kube-apiserver.api = { port = 6443; protocol = "tcp"; bind = "0.0.0.0"; service = "https";
+            purpose = "the Kubernetes API"; from = "kubectl, every component, every node"; };
+          etcd.client = { port = 2379; protocol = "tcp"; bind = "127.0.0.1"; service = "etcd client, gRPC over TLS";
+            purpose = "the cluster's store"; from = "the API server, on the same node"; };
+          etcd.peer = { port = 2380; protocol = "tcp"; bind = "127.0.0.1"; service = "etcd peer, TLS";
+            purpose = "etcd's own consensus"; from = "no one: the cluster's etcd is one member"; };
+          kube-controller-manager.secure = { port = 10257; protocol = "tcp"; bind = "127.0.0.1"; service = "https";
+            purpose = "health and metrics"; from = "the node itself"; };
+          kube-scheduler.secure = { port = 10259; protocol = "tcp"; bind = "127.0.0.1"; service = "https";
+            purpose = "health and metrics"; from = "the node itself"; };
+          kubelet.api = { port = 10250; protocol = "tcp"; bind = "0.0.0.0"; service = "https";
+            purpose = "the kubelet's API: logs, exec, attach, port-forward, metrics"; from = "the API server"; };
+          kubelet.healthz = { port = 10248; protocol = "tcp"; bind = "127.0.0.1"; service = "http";
+            purpose = "the kubelet's health"; from = "the node itself"; };
+          kube-proxy.healthz = { port = 10256; protocol = "tcp"; bind = "127.0.0.1"; service = "http";
+            purpose = "kube-proxy's health (for a cloud load balancer, which Tundra has none of)"; from = "the node itself"; };
+          kube-proxy.metrics = { port = 10249; protocol = "tcp"; bind = "127.0.0.1"; service = "http";
+            purpose = "kube-proxy's metrics"; from = "the node itself"; };
+          # Random at each start until it was set here: a port that changes cannot be registered.
+          containerd.streaming = { port = 10010; protocol = "tcp"; bind = "127.0.0.1"; service = "http";
+            purpose = "the CRI's streaming server: exec, attach, port-forward"; from = "the kubelet, on the same node"; };
+        };
+        hostPort = p: "${p.bind}:${toString p.port}";
+        portsJson = pkgs.writeText "ports.json" (builtins.toJSON ports);
         waitFor = path: ''until [ -e ${path} ]; do sleep 2; done'';
 
         # The node's address, in NODE_IP: a cluster's node is given its own (cluster.sh, its veth on the hub's bridge);
@@ -274,11 +304,11 @@
           ${waitFor "/etc/kubernetes/pki/etcd/server.crt"}
           exec ${etcd}/bin/etcd \
             --data-dir=/var/lib/etcd \
-            --listen-client-urls=https://127.0.0.1:2379 \
-            --advertise-client-urls=https://127.0.0.1:2379 \
-            --listen-peer-urls=https://127.0.0.1:2380 \
-            --initial-advertise-peer-urls=https://127.0.0.1:2380 \
-            --initial-cluster=default=https://127.0.0.1:2380 \
+            --listen-client-urls=https://${hostPort ports.etcd.client} \
+            --advertise-client-urls=https://${hostPort ports.etcd.client} \
+            --listen-peer-urls=https://${hostPort ports.etcd.peer} \
+            --initial-advertise-peer-urls=https://${hostPort ports.etcd.peer} \
+            --initial-cluster=default=https://${hostPort ports.etcd.peer} \
             --cert-file=/etc/kubernetes/pki/etcd/server.crt \
             --key-file=/etc/kubernetes/pki/etcd/server.key \
             --client-cert-auth=true \
@@ -304,7 +334,7 @@
           ${nodeIp}
           exec ${kubernetes.apiserver}/bin/kube-apiserver \
             --advertise-address="$NODE_IP" \
-            --bind-address=0.0.0.0 \
+            --bind-address=${ports.kube-apiserver.api.bind} \
             --allow-privileged=true \
             --anonymous-auth=false \
             --authorization-mode=Node,RBAC \
@@ -314,7 +344,7 @@
             --etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt \
             --etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt \
             --etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key \
-            --etcd-servers=https://127.0.0.1:2379 \
+            --etcd-servers=https://${hostPort ports.etcd.client} \
             --encryption-provider-config=/etc/kubernetes/pki/encryption.yaml \
             --admission-control-config-file=/etc/tundra/admission.yaml \
             --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 \
@@ -334,7 +364,7 @@
             --requestheader-extra-headers-prefix=X-Remote-Extra- \
             --requestheader-group-headers=X-Remote-Group \
             --requestheader-username-headers=X-Remote-User \
-            --secure-port=6443 \
+            --secure-port=${toString ports.kube-apiserver.api.port} \
             --service-account-issuer=https://kubernetes.default.svc.cluster.local \
             --service-account-key-file=/etc/kubernetes/pki/sa.pub \
             --service-account-signing-key-file=/etc/kubernetes/pki/sa.key \
@@ -354,7 +384,8 @@
           # allocated here: one allocated in the order nodes register would not be the range the node uses.
           exec ${kubernetes.controllerManager}/bin/kube-controller-manager \
             --allocate-node-cidrs=false \
-            --bind-address=127.0.0.1 \
+            --bind-address=${ports.kube-controller-manager.secure.bind} \
+            --secure-port=${toString ports.kube-controller-manager.secure.port} \
             --cluster-cidr=${clusterCidr} \
             --cluster-name=kubernetes \
             --kubeconfig=/etc/kubernetes/controller-manager.conf \
@@ -372,7 +403,8 @@
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/scheduler.conf"}
           exec ${kubernetes.scheduler}/bin/kube-scheduler \
-            --bind-address=127.0.0.1 \
+            --bind-address=${ports.kube-scheduler.secure.bind} \
+            --secure-port=${toString ports.kube-scheduler.secure.port} \
             --kubeconfig=/etc/kubernetes/scheduler.conf \
             --leader-elect=false \
             --profiling=false \
@@ -410,6 +442,8 @@
             --kubeconfig="$config" \
             --proxy-mode=nftables \
             --cluster-cidr=${clusterCidr} \
+            --healthz-bind-address=${hostPort ports.kube-proxy.healthz} \
+            --metrics-bind-address=${hostPort ports.kube-proxy.metrics} \
             --conntrack-max-per-core=0
         '';
 
@@ -469,6 +503,11 @@
           clusterDomain: cluster.local
           # No static pods (Kubernetes STIG V-242397), and no read-only port (V-242387), said rather than defaulted.
           readOnlyPort: 0
+          # Its API and its health, as the ports table sets them.
+          address: "${ports.kubelet.api.bind}"
+          port: ${toString ports.kubelet.api.port}
+          healthzBindAddress: "${ports.kubelet.healthz.bind}"
+          healthzPort: ${toString ports.kubelet.healthz.port}
           # As the control plane's servers: TLS 1.3, and key exchange by SecP384r1MLKEM1024 (4589), else P-384 (24), the
           # groups Polar's own provider offers too; never X25519 or X25519MLKEM768, which Go's FIPS mode would put first.
           tlsMinVersion: VersionTLS13
@@ -500,6 +539,11 @@
 
         containerdConfig = pkgs.writeText "containerd-config.toml" ''
           version = 4
+          # The CRI's streaming server (exec, attach, port-forward), on the port the ports table sets: a random one
+          # otherwise, at each start.
+          [plugins."io.containerd.grpc.v1.cri"]
+            stream_server_address = "${ports.containerd.streaming.bind}"
+            stream_server_port = "${toString ports.containerd.streaming.port}"
           [plugins."io.containerd.cri.v1.runtime"]
             restrict_oom_score_adj = true
             [plugins."io.containerd.cri.v1.runtime".cni]
@@ -953,7 +997,7 @@
           ${waitFor "/etc/kubernetes/admin.conf"}
           super=/run/tundra/super-admin.conf
           trap 'rm -f "$super"' EXIT
-          tundra-pki super-admin --server https://127.0.0.1:6443 --out "$super" --hours 1
+          tundra-pki super-admin --server https://127.0.0.1:${toString ports.kube-apiserver.api.port} --out "$super" --hours 1
           until kubectl --kubeconfig "$super" get --raw /readyz >/dev/null 2>&1; do
             echo "cluster-bootstrap: waiting for apiserver..."
             sleep 3
@@ -1091,6 +1135,9 @@
 
             # /etc/kubernetes is populated at runtime by just init
             mkdir -p etc/kubernetes/pki
+            # Every port the node's components listen on (ports, above), for tundra-check
+            mkdir -p etc/tundra
+            cp ${portsJson} etc/tundra/ports.json
           '' + pkgs.lib.optionalString runsPods ''
 
             # containerd config
