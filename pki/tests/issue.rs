@@ -259,3 +259,101 @@ proptest! {
         prop_assert_eq!(files.len(), n);
     }
 }
+
+/// The current user's uid, and a group of its own other than its primary one, from /proc: a user may give a file it
+/// owns to any group it is in, so the test can see an owner set without being root.
+fn me_and_another_group() -> Option<(u32, u32)> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| -> Vec<u32> {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .map(|v| {
+                v.split_whitespace()
+                    .filter_map(|x| x.parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (uid, gid) = (*field("Uid:").first()?, *field("Gid:").first()?);
+    field("Groups:")
+        .into_iter()
+        .find(|g| *g != gid)
+        .map(|g| (uid, g))
+}
+
+#[test]
+fn etcd_s_keys_are_etcd_s_when_the_node_has_the_user_and_every_other_key_is_root_s() {
+    let Some((uid, group)) = me_and_another_group() else {
+        eprintln!(
+            "skipped: the user running the tests is in no group but its own, so no owner can be seen to change"
+        );
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let pki = Pki::new(dir.path()).with_passwd(&format!(
+        "root:x:0:0::/root:/bin/sh\netcd:x:{uid}:{group}:etcd service:/var/empty:/sbin/nologin\n"
+    ));
+    let now = OffsetDateTime::now_utc();
+    pki.ensure_cas(now).unwrap();
+    for leaf in control_plane("u7s-node", "10.0.2.100") {
+        pki.issue(&leaf, now, LEAF_DAYS, false).unwrap();
+    }
+    use std::os::unix::fs::MetadataExt as _;
+    let gid_of = |file: &str| fs::metadata(dir.path().join(file)).unwrap().gid();
+    for key in ["etcd/server.key", "etcd/peer.key"] {
+        assert_eq!(gid_of(key), group, "{key} is etcd's");
+        assert_eq!(
+            fs::metadata(dir.path().join(key))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+    for kept in [
+        "etcd/server.crt",
+        "etcd/ca.key",
+        "apiserver-etcd-client.key",
+        "apiserver.key",
+    ] {
+        assert_ne!(gid_of(kept), group, "{kept} is not etcd's");
+    }
+}
+
+#[test]
+fn own_gives_etcd_its_keys_written_before_it_had_a_user_and_nothing_else() {
+    let Some((uid, group)) = me_and_another_group() else {
+        eprintln!("skipped: the user running the tests is in no group but its own");
+        return;
+    };
+    let (dir, before, _) = issued();
+    assert!(
+        before.own().unwrap().is_empty(),
+        "no etcd user, nothing given"
+    );
+    let pki = Pki::new(dir.path())
+        .with_passwd(&format!("etcd:x:{uid}:{group}::/var/empty:/sbin/nologin\n"));
+    let mut owned = pki.own().unwrap();
+    owned.sort();
+    assert_eq!(owned, ["etcd/peer", "etcd/server"]);
+    assert!(
+        pki.own().unwrap().is_empty(),
+        "a second run changes nothing"
+    );
+}
+
+proptest! {
+    /// A user's ids read back from a passwd line as written, whatever else the file holds; a name that is not there
+    /// is no one.
+    #[test]
+    fn a_user_s_ids_read_back_from_passwd(name in "[a-z][a-z0-9_-]{0,12}", uid in 1u32..60000, gid in 1u32..60000,
+                                            others in prop::collection::vec(("[a-z]{1,8}", 0u32..60000), 0..5)) {
+        let mut text: String = others.iter().filter(|(n, _)| *n != name && *n != format!("{name}x"))
+            .map(|(n, id)| format!("{n}:x:{id}:{id}::/home/{n}:/bin/sh\n")).collect();
+        text.push_str(&format!("{name}:x:{uid}:{gid}:{name} service:/var/empty:/sbin/nologin\n"));
+        prop_assert_eq!(tundra_pki::user_ids(&text, &name), Some((uid, gid)));
+        prop_assert_eq!(tundra_pki::user_ids(&text, &format!("{name}x")), None);
+    }
+}

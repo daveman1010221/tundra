@@ -17,6 +17,8 @@ pub struct Process {
     pub go_build: Option<GoBuild>,
     /// The path of the binary it runs (`/proc/<pid>/exe`), as the node has it.
     pub exe: Option<String>,
+    /// The user and group it runs as, as the node sees them (inside its user namespace): (0, 0) is the node's root.
+    pub user: Option<(u32, u32)>,
 }
 
 impl Process {
@@ -64,6 +66,10 @@ pub struct Snapshot {
     pub root_on_host: Option<u32>,
     /// The SSH servers the node has (sshd, dropbear), by path: none, on a Tundra node.
     pub ssh_servers: Vec<String>,
+    /// The node's users, from its `/etc/passwd`: (name, uid, gid).
+    pub users: Vec<(String, u32, u32)>,
+    /// The directories the checker could not read (permission denied): its files there are unseen, not missing.
+    pub unreadable: Vec<String>,
 }
 
 /// What a file the STIG names is.
@@ -150,6 +156,14 @@ pub struct PkiFile {
 }
 
 impl Snapshot {
+    /// The name the node gives `uid`.
+    pub fn user_name(&self, uid: u32) -> Option<&str> {
+        self.users
+            .iter()
+            .find(|(_, u, _)| *u == uid)
+            .map(|(name, _, _)| name.as_str())
+    }
+
     /// The process running `program`, if the node runs one.
     pub fn component(&self, program: &str) -> Option<&Process> {
         self.processes.iter().find(|p| p.program == program)

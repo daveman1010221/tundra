@@ -185,7 +185,10 @@ fn modes(
         .collect();
     if files.is_empty() {
         return not_met(
-            format!("{what}: not found where the component says it is"),
+            format!(
+                "{what}: not found where the component says it is{}",
+                unseen(snapshot)
+            ),
             expected_files(snapshot, roles),
         );
     }
@@ -280,7 +283,10 @@ fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> 
             );
         }
         return not_met(
-            format!("{what}: not found where the component says it is"),
+            format!(
+                "{what}: not found where the component says it is{}",
+                unseen(snapshot)
+            ),
             expected_files(snapshot, roles),
         );
     }
@@ -308,7 +314,21 @@ fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> 
                     path: f.path.clone(),
                     uid: f.uid,
                     gid: f.gid,
+                    wanted: (0, 0),
                 }),
+        )
+    }
+}
+
+/// Where the checker could not read, said: files there are unseen, not missing, so the evidence must not say "not
+/// found" of them. The checks are run as the node's root, which a rootless node's harness runs in its user namespace.
+fn unseen(snapshot: &Snapshot) -> String {
+    if snapshot.unreadable.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "; cannot be read by the checker: {} (run the checks as the node's root)",
+            snapshot.unreadable.join(", ")
         )
     }
 }
@@ -423,6 +443,29 @@ fn fips_built(process: &crate::snapshot::Process) -> bool {
     process.go_build.as_ref().is_some_and(|b| {
         CERTIFIED_FIPS_MODULES.contains(&b.setting("GOFIPS140").unwrap_or("unset")) && fips_mode(b)
     })
+}
+
+/// The user and group etcd runs as, where it runs as other than the node's root.
+fn etcd_user(snapshot: &Snapshot) -> Option<(u32, u32)> {
+    snapshot
+        .component(ETCD)
+        .and_then(|e| e.user)
+        .filter(|(uid, _)| *uid != 0)
+}
+
+/// The keys etcd's flags name: its own, as server and as peer.
+fn etcd_key_files(snapshot: &Snapshot) -> Vec<&str> {
+    let Some(etcd) = snapshot.component(ETCD) else {
+        return Vec::new();
+    };
+    ["key-file", "peer-key-file"]
+        .iter()
+        .filter_map(|flag| {
+            etcd.args
+                .iter()
+                .find_map(|a| a.strip_prefix(&format!("--{flag}=")[..]))
+        })
+        .collect()
 }
 
 /// A cluster check given no cluster state.
@@ -2532,7 +2575,35 @@ static CHECKS: &[Check] = &[
             } else {
                 KUBELET
             };
-            owned(s, &[FileRole::Pki], program, "the PKI")
+            // etcd's own keys, as its flags name them, owned by the user it runs as (V-242445): by decision, the only
+            // files of the PKI not root's.
+            let etcd_keys: Vec<&crate::snapshot::NodeFile> = match etcd_user(s) {
+                Some(user) => {
+                    let named = etcd_key_files(s);
+                    s.files
+                        .iter()
+                        .filter(|f| f.role == FileRole::Pki && named.contains(&f.path.as_str()))
+                        .filter(|f| (f.uid, f.gid) == user)
+                        .collect()
+                }
+                None => Vec::new(),
+            };
+            let mut rest = s.clone();
+            rest.files
+                .retain(|f| !etcd_keys.iter().any(|k| k.path == f.path));
+            let judged = owned(&rest, &[FileRole::Pki], program, "the PKI");
+            if judged.status == crate::rule::Status::Met && !etcd_keys.is_empty() {
+                let keys: Vec<&str> = etcd_keys.iter().map(|f| f.path.as_str()).collect();
+                return diverges(
+                    format!(
+                        "{}; but etcd's own keys, {}, are etcd's: it runs as a user of its own (V-242445) and reads them",
+                        judged.evidence,
+                        keys.join(", ")
+                    ),
+                    "etcd-owns-its-keys",
+                );
+            }
+            judged
         },
     },
     Check {
@@ -2597,6 +2668,79 @@ static CHECKS: &[Check] = &[
                 KUBELET,
                 "the kubelet's configuration (its --config)",
             )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242445",
+            rule: "SV-242445r961863_rule",
+            stig_id: "CNTR-K8-003120",
+            severity: Severity::CatII,
+            title: "The Kubernetes component etcd must be owned by etcd.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            let Some(etcd) = s.component(ETCD) else {
+                return not_applicable("this node runs no etcd".to_string());
+            };
+            let program = Subject::Program {
+                program: etcd.program.clone(),
+                pid: Some(etcd.pid),
+            };
+            let Some(user) = etcd_user(s) else {
+                return not_met(
+                    format!(
+                        "etcd (pid {}) runs as the node's root, not a user of its own",
+                        etcd.pid
+                    ),
+                    [program],
+                );
+            };
+            let name = s.user_name(user.0).unwrap_or("no name");
+            if name != "etcd" {
+                return not_met(
+                    format!("etcd runs as {name} ({}:{}), not etcd", user.0, user.1),
+                    [program],
+                );
+            }
+            let data: Vec<&crate::snapshot::NodeFile> = s
+                .files
+                .iter()
+                .filter(|f| f.role == FileRole::EtcdData)
+                .collect();
+            if data.is_empty() {
+                return not_met(
+                    format!(
+                        "etcd's data: not found where its --data-dir says{}",
+                        unseen(s)
+                    ),
+                    expected_files(s, &[FileRole::EtcdData]),
+                );
+            }
+            let others: Vec<&&crate::snapshot::NodeFile> =
+                data.iter().filter(|f| (f.uid, f.gid) != user).collect();
+            if others.is_empty() {
+                met(format!(
+                    "etcd runs as etcd ({}:{}), and owns its data: {} files",
+                    user.0,
+                    user.1,
+                    data.len()
+                ))
+            } else {
+                let shown: Vec<String> = others
+                    .iter()
+                    .map(|f| format!("{} ({}:{})", f.path, f.uid, f.gid))
+                    .collect();
+                not_met(
+                    format!("etcd's data not etcd:etcd: {}", listed(&shown)),
+                    others.iter().map(|f| Subject::FileOwner {
+                        path: f.path.clone(),
+                        uid: f.uid,
+                        gid: f.gid,
+                        wanted: user,
+                    }),
+                )
+            }
         },
     },
     Check {
@@ -3028,8 +3172,12 @@ mod tests {
             exe: Some(format!(
                 "/nix/store/0000-kubernetes-1.37.1-{program}/bin/{program}"
             )),
+            user: Some(if program == "etcd" { ETCD_USER } else { (0, 0) }),
         }
     }
+
+    /// The user Tundra runs etcd as (node-common.dhall).
+    const ETCD_USER: (u32, u32) = (970, 970);
 
     /// The files the STIG names, as Tundra makes them: the kubelet's configuration from the Nix store (444), the
     /// kubeconfigs tundra-pki writes (600), the CA (644), etcd's data (700 and 600). Owned by the node's root.
@@ -3042,6 +3190,11 @@ mod tests {
             uid: 0,
             gid: 0,
             dir,
+        };
+        let etcd = |role, path: &str, mode, dir| NodeFile {
+            uid: ETCD_USER.0,
+            gid: ETCD_USER.1,
+            ..f(role, path, mode, dir)
         };
         vec![
             f(
@@ -3080,10 +3233,13 @@ mod tests {
                 0o600,
                 false,
             ),
-            f(EtcdData, "/var/lib/etcd/member", 0o700, true),
-            f(EtcdData, "/var/lib/etcd/member/snap/db", 0o600, false),
+            etcd(EtcdData, "/var/lib/etcd/member", 0o700, true),
+            etcd(EtcdData, "/var/lib/etcd/member/snap/db", 0o600, false),
             f(Pki, "/etc/kubernetes/pki/ca.crt", 0o644, false),
             f(Pki, "/etc/kubernetes/pki/ca.key", 0o600, false),
+            etcd(Pki, "/etc/kubernetes/pki/etcd/server.key", 0o600, false),
+            etcd(Pki, "/etc/kubernetes/pki/etcd/peer.key", 0o600, false),
+            f(Pki, "/etc/kubernetes/pki/etcd/server.crt", 0o644, false),
         ]
     }
 
@@ -3325,6 +3481,11 @@ mod tests {
             files: hardened_files(),
             root_on_host: Some(1000),
             ssh_servers: vec![],
+            users: vec![
+                ("root".into(), 0, 0),
+                ("etcd".into(), ETCD_USER.0, ETCD_USER.1),
+            ],
+            unreadable: vec![],
         }
     }
 
@@ -3390,7 +3551,7 @@ mod tests {
     fn the_hardened_node_meets_every_rule_and_diverges_only_where_decided() {
         let snapshot = hardened();
         for finding in run_all(&snapshot) {
-            let expected = if ["V-242392", "V-242403"].contains(&finding.rule.vuln) {
+            let expected = if ["V-242392", "V-242403", "V-242451"].contains(&finding.rule.vuln) {
                 Status::Divergence
             } else if [
                 "V-242408", "V-242405", "V-242444", "V-242399", "V-242437", "V-242454", "V-242455",
@@ -3939,7 +4100,8 @@ mod tests {
     fn ownership_is_the_node_s_root_and_what_else_owns_a_file_is_named() {
         let mut snapshot = hardened();
         let f = judged(&snapshot, "V-242451");
-        assert_eq!(f.status, Status::Met, "{}", f.evidence);
+        // Every file root's but etcd's own two keys, by decision (etcd_must_run_as_etcd_and_own_its_data_…).
+        assert_eq!(f.status, Status::Divergence, "{}", f.evidence);
         assert!(
             f.evidence.contains("host uid 1000"),
             "the mapping is named: {}",
@@ -4053,6 +4215,69 @@ mod tests {
             flagged.faults[0].remedy,
             crate::rule::Remedy::Image,
             "a flag is built into the image"
+        );
+    }
+
+    #[test]
+    fn etcd_must_run_as_etcd_and_own_its_data_and_only_its_own_keys_may_be_its() {
+        let hardened = hardened();
+        let f = judged(&hardened, "V-242445");
+        assert_eq!(f.status, Status::Met, "{}", f.evidence);
+        let pki = judged(&hardened, "V-242451");
+        assert_eq!(pki.decided, Some("etcd-owns-its-keys"));
+        assert!(pki.evidence.contains("etcd/server.key") && pki.evidence.contains("etcd/peer.key"));
+
+        let mut as_root = hardened.clone();
+        as_root
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "etcd")
+            .unwrap()
+            .user = Some((0, 0));
+        let f = judged(&as_root, "V-242445");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            matches!(f.faults[0].subject, Subject::Program { .. }),
+            "only an image runs it as another"
+        );
+        // Run as root, etcd's keys are not its: the PKI's rule is not met, with no decision to rest on.
+        assert_eq!(judged(&as_root, "V-242451").status, Status::NotMet);
+
+        let mut root_data = hardened.clone();
+        for f in &mut root_data.files {
+            if f.path.ends_with("snap/db") {
+                (f.uid, f.gid) = (0, 0);
+            }
+        }
+        let f = judged(&root_data, "V-242445");
+        assert_eq!(f.status, Status::NotMet);
+        assert_eq!(
+            f.faults[0].subject,
+            Subject::FileOwner {
+                path: "/var/lib/etcd/member/snap/db".into(),
+                uid: 0,
+                gid: 0,
+                wanted: ETCD_USER
+            }
+        );
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::NodeHalf);
+
+        // A key etcd's flags do not name, given to etcd, is not excused.
+        let mut stray = hardened.clone();
+        stray.files.push(crate::snapshot::NodeFile {
+            role: FileRole::Pki,
+            path: "/etc/kubernetes/pki/apiserver.key".into(),
+            mode: 0o600,
+            uid: ETCD_USER.0,
+            gid: ETCD_USER.1,
+            dir: false,
+        });
+        let f = judged(&stray, "V-242451");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            f.evidence.contains("apiserver.key") && !f.evidence.contains("server.key,"),
+            "{}",
+            f.evidence
         );
     }
 

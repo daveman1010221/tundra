@@ -12,8 +12,8 @@
 --                files the image carries (containerd's, the kubelet's and CNI's configuration, CoreDNS)
 
 let Lib =
-      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/87f4b8655f0b0675c2f291ada6092f2dcd5beac6/dhall/prelude.dhall
-        sha256:ea90f481013426edc3097ccf7b7d748c79c1bb5c3053e9ff78bb1b4da9592a1b
+      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/9a3494c809ca0eb53361ed4f2f2ea5d2f53757e2/dhall/prelude.dhall
+        sha256:7dda914e46ba46b2949b50a69383b8cef7fa3bcf0ed2e1cfb0c7ed25bbf5f40f
 
 -- A service that fails is restarted, at vigild's backoff limit (30s) once its delay reaches it, for as long as it
 -- fails: never given up, since what a node's service waits on (the API server, etcd, a pod being deleted) comes back on
@@ -112,7 +112,9 @@ let base =
 let services =
       { containerd = service // quiet // { name = "containerd", summary = "containerd container runtime", command = "/bin/tundra-containerd", killDelay = Some "10s" }
       , imagePreload = service // quiet // oneShot // { name = "image-preload", summary = "import the bundled images into containerd", command = "/bin/tundra-image-preload", after = [ "containerd" ] }
-      , etcd = service // quiet // { name = "etcd", summary = "etcd key-value store", command = "/bin/tundra-etcd", killDelay = Some "10s" }
+      -- etcd runs as a user of its own (DISA's Kubernetes STIG, V-242445), which owns its data and its keys: the boot
+      -- step `prepare` gives it them (flake.nix), and tundra-pki writes its keys to it.
+      , etcd = service // quiet // { name = "etcd", summary = "etcd key-value store", command = "/bin/tundra-etcd", killDelay = Some "10s", user = Some { name = "etcd", uid = 970, gid = 970 } }
       , kubeApiserver = service // quiet // { name = "kube-apiserver", summary = "Kubernetes API server", command = "/bin/tundra-kube-apiserver", after = [ "etcd" ], killDelay = Some "10s" }
       , kubeControllerManager = service // quiet // { name = "kube-controller-manager", summary = "Kubernetes controller manager", command = "/bin/tundra-kube-controller-manager", after = [ "kube-apiserver" ] }
       , kubeScheduler = service // quiet // { name = "kube-scheduler", summary = "Kubernetes scheduler", command = "/bin/tundra-kube-scheduler", after = [ "kube-apiserver" ] }

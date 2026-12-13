@@ -1169,6 +1169,16 @@
             sed "s|@NODE_IP@|$NODE_IP|" /etc/tundra/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
           fi
           mkdir -p /run/tundra
+          # etcd's data and keys are etcd's, where the node runs it as its own user (node-common.dhall): its data
+          # directory, and the keys tundra-pki wrote before etcd had a user (it writes new ones to etcd).
+          if grep -q '^etcd:' /etc/passwd; then
+            mkdir -p /var/lib/etcd
+            chown -R etcd:etcd /var/lib/etcd
+            chmod 700 /var/lib/etcd
+            if [ -e /etc/kubernetes/pki/issued.json ]; then
+              ${tundraPki}/bin/tundra-pki own
+            fi
+          fi
           # Polar's runner profile, for the kubelet: only a node that runs pods carries it (a cluster's control plane
           # has no kubelet, and failed this step when the copy was unconditional).
           if [ -e /etc/tundra/seccomp/polar-runner.json ]; then

@@ -84,6 +84,7 @@
       summary = "containerd container runtime";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "containerd" ];
@@ -114,6 +115,7 @@
       summary = "import the bundled images into containerd";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [];
@@ -144,6 +146,7 @@
       summary = "etcd key-value store";
       type = u:
         u.Simple;
+      user = { gid = 970; name = "etcd"; uid = 970; };
     }
     {
       after = [ "etcd" ];
@@ -174,6 +177,7 @@
       summary = "Kubernetes API server";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -204,6 +208,7 @@
       summary = "Kubernetes controller manager";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -234,6 +239,7 @@
       summary = "Kubernetes scheduler";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "containerd" "image-preload" ];
@@ -264,6 +270,7 @@
       summary = "kubelet";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -294,6 +301,7 @@
       summary = "kube-proxy";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -324,6 +332,7 @@
       summary = "NetworkPolicy, enforced in nftables";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -354,6 +363,7 @@
       summary = "apply the cluster's own resources (kube-dns, and a cluster's CoreDNS)";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kube-apiserver" ];
@@ -384,6 +394,7 @@
       summary = "renew the node's certificates at half their life";
       type = u:
         u.Simple;
+      user = null;
     }
   ];
   shell = null;

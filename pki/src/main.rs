@@ -263,13 +263,24 @@ enum Command {
         #[arg(long)]
         rotate_now: bool,
     },
+    /// Each key a user other than root reads given to it, where it is not already: etcd's own, written before etcd
+    /// ran as its own user. Each is printed as `owned <file>`. Run at every start, before etcd.
+    Own,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let pki = Pki::new(args.dir.join("pki"));
+    // The users that read a key of their own (etcd), as the node names them.
+    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
+    let pki = Pki::new(args.dir.join("pki")).with_passwd(&passwd);
     let now = OffsetDateTime::now_utc();
     match args.command {
+        Command::Own => {
+            let _held = pki.lock()?;
+            for file in pki.own()? {
+                println!("owned {file}");
+            }
+        }
         Command::Renew {
             force,
             restart,

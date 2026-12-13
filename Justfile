@@ -136,6 +136,8 @@ check keep="":
     name=u7s-check node=u7s-check-node tag=localhost/tundra-node:check
     nix build .#node-image -o result-node-image-check
     nix build .#tundra-check -o result-tundra-check
+    # The checker runs in the node's user namespace (podman unshare), as its root: from outside it, this user can read
+    # nothing a node's own user keeps to itself (etcd's data, 700).
     nix build .#test-image -o result-test-image
     # podman's own storage, named: skopeo alone reads the system's storage.conf, which is root's.
     store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
@@ -170,7 +172,7 @@ check keep="":
     echo "Waiting for the node's components to run..."
     for i in $(seq 1 90); do
         # tundra-check fails while any rule is not met, which is expected here: only its findings are read.
-        if { result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
+        if { podman unshare result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
             | jq -e 'all(.[]; .evidence | test("this node runs no") | not)' >/dev/null 2>&1; then
             break
         fi
@@ -182,8 +184,8 @@ check keep="":
     status=0
     just _cluster-state $name "check-results/$stamp-cluster.json"
     cluster=(--cluster "check-results/$stamp-cluster.json")
-    result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp.json" || status=$?
-    result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp.txt" || true
+    podman unshare result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp.json" || status=$?
+    podman unshare result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp.txt" || true
     echo "Findings: check-results/$stamp.txt and .json"
     # The node must still work, not only be configured (tests/works.sh): its pods run, from the test image loaded here.
     echo "Checking that the node works..."
@@ -242,7 +244,7 @@ check-cluster keep="":
         pid=$(podman inspect -f '{{{{.State.Pid}}' $name-$n)
         rule=V-242391; [ $n = cp ] && rule=V-242390
         for i in $(seq 1 90); do
-            if { result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
+            if { podman unshare result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
                 | jq -e --arg r $rule '.[] | select(.vuln == $r) | .evidence | test("this node runs no") | not' >/dev/null 2>&1; then
                 break
             fi
@@ -256,8 +258,8 @@ check-cluster keep="":
             just _cluster-state $name-cp "check-results/$stamp-cluster.json"
             cluster=(--cluster "check-results/$stamp-cluster.json")
         fi
-        result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp-$n.json" || status=1
-        result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp-$n.txt" | tail -1 || true
+        podman unshare result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" --format json > "check-results/$stamp-$n.json" || status=1
+        podman unshare result-tundra-check/bin/tundra-check --pid "$pid" "${cluster[@]}" | tee "check-results/$stamp-$n.txt" | tail -1 || true
     done
     echo "Findings: check-results/$stamp-{cp,w1,w2}.txt and .json"
     echo "Checking that the cluster works..."

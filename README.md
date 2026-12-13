@@ -161,13 +161,15 @@ through `/proc` and runs nothing inside it. Today it covers 81 of the STIG's 92 
 (`TUNDRA-001` to `TUNDRA-009`). Each finding is written for a person and for a program: its JSON names what is at fault
 (a file's mode or owner, a flag, a setting, a certificate, a cluster object) and who can remedy it (the node, the
 cluster, or only a new image), so an agent on the node can report it and propose a fix. A hardened single node meets
-every rule, except 2 that diverge by decisions recorded with the checks (`checks/src/decision.rs`):
+every rule, except 3 that diverge by decisions recorded with the checks (`checks/src/decision.rs`):
 
 - **V-242392, the kubelet's authorization:** `AlwaysAllow`, with no webhook. Anonymous access is off, and the kubelet
   accepts only client certificates from a CA of its own, which issues exactly one certificate: the API server's.
 - **V-242403, the audit policy:** every request is recorded with its full bodies, except Secrets, service-account
   tokens and token reviews. Those are recorded at Metadata level, because their bodies would carry the secret into the
   record, and a record never carries a secret.
+- **V-242451, the PKI owned by root:** every file is, except etcd's own two keys. etcd runs as a user of its own
+  (`etcd`, which owns its data), so it must be able to read the keys it serves with.
 
 **Certificates.** `tundra-pki` makes and keeps the cluster's PKI:
 - Five CAs, one per trust domain (the cluster, etcd, the front proxy, the kubelets' clients, the kubelets' serving

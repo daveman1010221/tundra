@@ -161,6 +161,27 @@ pub fn services_for(file: &str) -> &'static [&'static str] {
     }
 }
 
+/// The service user that reads a leaf's key, where it is not root: etcd runs as a user of its own (DISA's Kubernetes
+/// STIG, V-242445) and reads its own keys. Every other key is root's.
+pub fn reader_of(file: &str) -> Option<&'static str> {
+    match file {
+        "etcd/server" | "etcd/peer" => Some("etcd"),
+        _ => None,
+    }
+}
+
+/// The uid and gid of the user `name`, from the text of `/etc/passwd`.
+pub fn user_ids(passwd: &str, name: &str) -> Option<(u32, u32)> {
+    passwd.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        if fields.next()? != name {
+            return None;
+        }
+        let _password = fields.next()?;
+        Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
+    })
+}
+
 fn leaf(
     file: &str,
     ca: Ca,
@@ -337,11 +358,50 @@ pub fn node(name: &str, ip: &str, dir: &str) -> Vec<Leaf> {
 /// A PKI directory (`/etc/kubernetes/pki`).
 pub struct Pki {
     root: PathBuf,
+    /// The node's `/etc/passwd`, where the users that read a key are found ([`reader_of`]).
+    passwd: String,
 }
 
 impl Pki {
     pub fn new(root: impl Into<PathBuf>) -> Pki {
-        Pki { root: root.into() }
+        Pki {
+            root: root.into(),
+            passwd: String::new(),
+        }
+    }
+
+    /// The PKI, its keys given to the users that read them as `passwd` (the node's `/etc/passwd`) names them. A user
+    /// it does not name reads nothing: its keys stay root's.
+    pub fn with_passwd(mut self, passwd: &str) -> Pki {
+        self.passwd = passwd.to_string();
+        self
+    }
+
+    /// Who should own `file`'s key, where not root.
+    fn owner_of(&self, file: &str) -> Option<(u32, u32)> {
+        reader_of(file).and_then(|user| user_ids(&self.passwd, user))
+    }
+
+    /// Each recorded key a user other than root reads, given to it where it is not already: keys written before the
+    /// user existed (a node made before etcd ran as its own). The files given, by name.
+    pub fn own(&self) -> Result<Vec<String>> {
+        use std::os::unix::fs::MetadataExt as _;
+        let mut owned = Vec::new();
+        for leaf in self.issued()? {
+            let Some((uid, gid)) = self.owner_of(&leaf.file) else {
+                continue;
+            };
+            let key = self.path(&leaf.file, "key");
+            let Ok(meta) = fs::metadata(&key) else {
+                continue;
+            };
+            if (meta.uid(), meta.gid()) != (uid, gid) {
+                std::os::unix::fs::chown(&key, Some(uid), Some(gid))
+                    .with_context(|| format!("cannot give {} to {uid}:{gid}", key.display()))?;
+                owned.push(leaf.file);
+            }
+        }
+        Ok(owned)
     }
 
     pub fn root(&self) -> &Path {
@@ -731,7 +791,7 @@ impl Pki {
     }
 
     fn write_pair(&self, file: &str, cert: &str, key: &str) -> Result<()> {
-        write(&self.path(file, "key"), key, 0o600)?;
+        write_owned(&self.path(file, "key"), key, 0o600, self.owner_of(file))?;
         write(&self.path(file, "crt"), cert, 0o644)
     }
 }
@@ -776,6 +836,16 @@ fn validity(pem: &str) -> Result<(i64, i64)> {
 
 /// `contents` written to `path` with `mode`, replacing what was there, its directory made if need be.
 pub fn write(path: &Path, contents: &str, mode: u32) -> Result<()> {
+    write_owned(path, contents, mode, None)
+}
+
+/// [`write`], the file given to `owner` (uid, gid) before it takes `path`'s place, so it is never another's there.
+pub fn write_owned(
+    path: &Path,
+    contents: &str,
+    mode: u32,
+    owner: Option<(u32, u32)>,
+) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -786,6 +856,10 @@ pub fn write(path: &Path, contents: &str, mode: u32) -> Result<()> {
         .truncate(true)
         .mode(mode)
         .open(&partial)?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))
+            .with_context(|| format!("cannot give {} to {uid}:{gid}", path.display()))?;
+    }
     file.write_all(contents.as_bytes())?;
     file.sync_all()?;
     fs::rename(&partial, path).with_context(|| format!("cannot write {}", path.display()))

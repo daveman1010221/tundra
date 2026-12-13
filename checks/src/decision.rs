@@ -43,6 +43,17 @@ pub static DECISIONS: &[Decision] = &[
             since: "2026-12-11",
         },
     },
+    Decision {
+        id: "etcd-owns-its-keys",
+        rules: &["V-242451"],
+        reason: "etcd runs as a user of its own, which owns its data (V-242445, decided by the maintainer), and so must \
+                 read its own keys, as server and as peer: those two are etcd's, mode 600, and every other file of the \
+                 PKI is root's. The STIG's two rules agree where etcd runs as root, as kubeadm runs it; with etcd \
+                 unprivileged, its keys are the one place they part.",
+        settled: Settled::ForReview {
+            since: "2026-12-12",
+        },
+    },
 ];
 
 /// The decision with `id`.

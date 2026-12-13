@@ -33,6 +33,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
     let namespace = fs::read_link(proc_root.join(pid.to_string()).join("ns/pid"))
         .with_context(|| format!("cannot read the PID namespace of process {pid}"))?;
     let mut processes = Vec::new();
+    let (uid_map, gid_map) = node_ids(proc_root, pid);
     for entry in fs::read_dir(proc_root).context("cannot list /proc")? {
         let entry = entry?;
         let Some(pid) = entry
@@ -70,12 +71,24 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         let exe = fs::read_link(entry.path().join("exe"))
             .ok()
             .map(|p| p.to_string_lossy().into_owned());
+        // Its real user and group, the first of each line in its status, as the node sees them.
+        let status = fs::read_to_string(entry.path().join("status")).unwrap_or_default();
+        let id = |field: &str| {
+            status
+                .lines()
+                .find_map(|l| l.strip_prefix(field))
+                .and_then(|v| v.split_whitespace().next()?.parse::<u32>().ok())
+        };
+        let user = id("Uid:")
+            .zip(id("Gid:"))
+            .map(|(u, g)| (inside(&uid_map, u), inside(&gid_map, g)));
         processes.push(Process {
             pid,
             program,
             args,
             go_build,
             exe,
+            user,
         });
     }
     processes.sort_by_key(|p| p.pid);
@@ -141,12 +154,24 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         let path = a.flags().get("admission-control-config-file")?.to_string();
         pod_security(&in_root(proc_root, a.pid, &path))
     });
-    let files = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
+    let (files, unreadable) = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
     let root_on_host = id_map(&proc_root.join(pid.to_string()).join("uid_map"))
         .iter()
         .find(|(inside, _, _)| *inside == 0)
         .map(|(_, outside, _)| *outside);
     let ssh_servers = ssh_servers(proc_root, pid);
+    let users = fs::read_to_string(in_root(proc_root, pid, "/etc/passwd"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            Some((
+                f.first()?.to_string(),
+                f.get(2)?.parse().ok()?,
+                f.get(3)?.parse().ok()?,
+            ))
+        })
+        .collect();
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -167,6 +192,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         files,
         root_on_host,
         ssh_servers,
+        users,
+        unreadable,
     })
 }
 
@@ -316,9 +343,8 @@ fn node_files(
     pid: u32,
     processes: &[Process],
     kubelet_config: Option<&serde_yaml::Value>,
-) -> Vec<NodeFile> {
-    let uid_map = id_map(&proc_root.join(pid.to_string()).join("uid_map"));
-    let gid_map = id_map(&proc_root.join(pid.to_string()).join("gid_map"));
+) -> (Vec<NodeFile>, Vec<String>) {
+    let (uid_map, gid_map) = node_ids(proc_root, pid);
     let mut wanted: Vec<(FileRole, String)> = Vec::new();
     let flag_of = |program: &str, name: &str| {
         processes
@@ -358,11 +384,17 @@ fn node_files(
             files.push(f);
         }
     }
+    let mut unreadable = Vec::new();
     let mut walk = |role, root: String| {
         let mut stack = vec![root];
         while let Some(path) = stack.pop() {
-            let Ok(entries) = fs::read_dir(in_root(proc_root, pid, &path)) else {
-                continue;
+            let entries = match fs::read_dir(in_root(proc_root, pid, &path)) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    unreadable.push(path);
+                    continue;
+                }
+                Err(_) => continue,
             };
             for entry in entries.flatten() {
                 let child = format!("{path}/{}", entry.file_name().to_string_lossy());
@@ -380,7 +412,7 @@ fn node_files(
     }
     walk(FileRole::Manifest, "/etc/kubernetes/manifests".to_string());
     walk(FileRole::Pki, "/etc/kubernetes/pki".to_string());
-    files
+    (files, unreadable)
 }
 
 /// The SSH servers the node has, by path.
@@ -420,8 +452,28 @@ fn node_file(
     })
 }
 
+/// How the ids this process sees map to the node's: through the node's user namespace's maps (`uid_map`, `gid_map`),
+/// where the checks run outside it (as the node agent does, as the host's root); as they are, where they run inside it
+/// (`podman unshare`, which a rootless node's files need, its user unable to read what the node's users own 700). Read
+/// from inside, the maps still name the parent's ids, so mapping again would make every owner nobody.
+fn node_ids(proc_root: &Path, pid: u32) -> (IdMap, IdMap) {
+    let namespace = |p: &Path| fs::read_link(p.join("ns/user")).ok();
+    let node = namespace(&proc_root.join(pid.to_string()));
+    if node.is_some() && node == namespace(&proc_root.join("self")) {
+        let identity = vec![(0, 0, u32::MAX)];
+        return (identity.clone(), identity);
+    }
+    (
+        id_map(&proc_root.join(pid.to_string()).join("uid_map")),
+        id_map(&proc_root.join(pid.to_string()).join("gid_map")),
+    )
+}
+
 /// A user namespace's id map: (inside, outside, count) per line.
-fn id_map(file: &Path) -> Vec<(u32, u32, u32)> {
+type IdMap = Vec<(u32, u32, u32)>;
+
+/// A user namespace's id map, read from its file.
+fn id_map(file: &Path) -> IdMap {
     fs::read_to_string(file)
         .unwrap_or_default()
         .lines()

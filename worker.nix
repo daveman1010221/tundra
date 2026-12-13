@@ -82,6 +82,7 @@
       summary = "containerd container runtime";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "containerd" ];
@@ -112,6 +113,7 @@
       summary = "import the bundled images into containerd";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "containerd" "image-preload" ];
@@ -142,6 +144,7 @@
       summary = "kubelet";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [];
@@ -172,6 +175,7 @@
       summary = "kube-proxy";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [];
@@ -202,6 +206,7 @@
       summary = "NetworkPolicy, enforced in nftables";
       type = u:
         u.Simple;
+      user = null;
     }
     {
       after = [ "kubelet" ];
@@ -232,6 +237,7 @@
       summary = "the device-plugin directory, writable by the gpu group on the gpu pool's node";
       type = u:
         u.Simple;
+      user = null;
     }
   ];
   shell = null;

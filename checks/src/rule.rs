@@ -139,8 +139,14 @@ pub enum Subject {
         #[serde(serialize_with = "octal")]
         wanted: u32,
     },
-    /// A file owned by other than the node's root (uid and gid as the node sees them).
-    FileOwner { path: String, uid: u32, gid: u32 },
+    /// A file owned by other than whom the rule asks (uid and gid as the node sees them).
+    FileOwner {
+        path: String,
+        uid: u32,
+        gid: u32,
+        /// Whom the rule asks to own it.
+        wanted: (u32, u32),
+    },
     /// A file a component names that the node does not have.
     FileMissing { path: String },
     /// A component's command-line flag, as found (`None`: not given, its default).
