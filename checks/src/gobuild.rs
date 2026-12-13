@@ -29,6 +29,21 @@ pub struct GoBuild {
     pub go_version: String,
     /// Its `build` settings, in order (`GOFIPS140` = `v1.0.0-c2097c7c`).
     pub settings: Vec<(String, String)>,
+    /// The main package's import path (`k8s.io/kubernetes/cmd/kube-apiserver`).
+    pub path: Option<String>,
+    /// The main module (`k8s.io/kubernetes`), its version `(devel)` when it was built from a source tree, not a tag.
+    pub main: Option<Module>,
+    /// Every module linked into it, each as it was linked: a module replaced (`=>`) is its replacement.
+    pub deps: Vec<Module>,
+}
+
+/// A Go module as a binary records it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Module {
+    pub path: String,
+    pub version: String,
+    /// What it replaced, where a `=>` line replaced it: the path and version the build asked for.
+    pub replaces: Option<(String, String)>,
 }
 
 impl GoBuild {
@@ -57,9 +72,37 @@ pub fn parse_section(bytes: &[u8]) -> Option<GoBuild> {
         .filter_map(|kv| kv.split_once('='))
         .map(|(k, v)| (k.to_string(), unquote(v)))
         .collect();
+    let (mut path, mut main, mut deps) = (None, None, Vec::<Module>::new());
+    for line in modinfo.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let module = |f: &[&str]| Module {
+            path: f.get(1).copied().unwrap_or("").to_string(),
+            version: f.get(2).copied().unwrap_or("").to_string(),
+            replaces: None,
+        };
+        match f.first().copied() {
+            Some("path") => path = f.get(1).map(|p| p.to_string()),
+            Some("mod") => main = Some(module(&f)),
+            Some("dep") => deps.push(module(&f)),
+            // A replacement follows the module it replaces: what is linked is the replacement.
+            Some("=>") => {
+                if let Some(last) = deps.last_mut() {
+                    let asked = (last.path.clone(), last.version.clone());
+                    *last = Module {
+                        replaces: Some(asked),
+                        ..module(&f)
+                    };
+                }
+            }
+            _ => {}
+        }
+    }
     Some(GoBuild {
         go_version,
         settings,
+        path,
+        main,
+        deps,
     })
 }
 

@@ -202,6 +202,8 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         listeners,
         registered_ports,
         kubectl,
+        // Given by whoever collected them (main's --vulnerabilities), never read here.
+        advisories: None,
     })
 }
 

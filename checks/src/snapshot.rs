@@ -76,6 +76,9 @@ pub struct Snapshot {
     pub registered_ports: Option<Vec<RegisteredPort>>,
     /// The binary the node's `kubectl` is, its symlinks followed inside the node, when it has one.
     pub kubectl: Option<String>,
+    /// The vulnerability advisories the node's components are judged against (Go's vulnerability database), when
+    /// given: never read from the network, given as files.
+    pub advisories: Option<Vec<crate::vulns::Advisory>>,
 }
 
 /// A socket listening in the node: its protocol (`tcp`, `udp`), address and port, and the process that holds it.

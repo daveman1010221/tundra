@@ -209,3 +209,51 @@ proptest! {
         }
     }
 }
+
+fn version_text() -> impl Strategy<Value = String> {
+    (
+        0u64..4,
+        0u64..4,
+        0u64..4,
+        proptest::option::of(prop::collection::vec(
+            prop_oneof!["[0-9]{1,2}", "[a-z]{1,4}"],
+            1..3,
+        )),
+    )
+        .prop_map(|(a, b, c, pre)| match pre {
+            Some(p) => format!("{a}.{b}.{c}-{}", p.join(".")),
+            None => format!("{a}.{b}.{c}"),
+        })
+}
+
+proptest! {
+    /// Version comparison is a total order: consistent with equality, antisymmetric and transitive, whatever the
+    /// prereleases; and without prereleases it is the numbers' own order.
+    #[test]
+    fn versions_are_totally_ordered(a in version_text(), b in version_text(), c in version_text()) {
+        use std::cmp::Ordering;
+        use tundra_check::vulns::Version;
+        let (x, y, z) = (Version::parse(&a).unwrap(), Version::parse(&b).unwrap(), Version::parse(&c).unwrap());
+        prop_assert_eq!(x.cmp(&y), y.cmp(&x).reverse());
+        prop_assert_eq!(x.cmp(&y) == Ordering::Equal, x == y);
+        if x <= y && y <= z {
+            prop_assert!(x <= z);
+        }
+        if x.prerelease.is_empty() && y.prerelease.is_empty() {
+            prop_assert_eq!(x.cmp(&y), x.numbers.cmp(&y.numbers));
+        }
+        prop_assert!(Version::parse("0").unwrap() < x, "0 is below every version");
+    }
+
+    /// One range from an introduction to a fix affects a version exactly when it is at or past the introduction and
+    /// before the fix, and names that fix.
+    #[test]
+    fn a_range_affects_exactly_between_introduction_and_fix(i in version_text(), f in version_text(), v in version_text()) {
+        use tundra_check::vulns::{affects, Event, Version};
+        let (iv, fv, vv) = (Version::parse(&i).unwrap(), Version::parse(&f).unwrap(), Version::parse(&v).unwrap());
+        prop_assume!(iv < fv);
+        let events = vec![Event::Introduced(i.clone()), Event::Fixed(f.clone())];
+        let inside = iv <= vv && vv < fv;
+        prop_assert_eq!(affects(&events, &v), inside.then_some(Some(f.clone())));
+    }
+}

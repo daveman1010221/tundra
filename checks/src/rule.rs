@@ -135,7 +135,8 @@ impl Fault {
             | Subject::Setting { .. }
             | Subject::FileMissing { .. }
             | Subject::Program { .. }
-            | Subject::Listener { .. } => Remedy::Image,
+            | Subject::Listener { .. }
+            | Subject::Vulnerable { .. } => Remedy::Image,
             Subject::Object { .. } => Remedy::ClusterHalf,
         };
         Fault { subject, remedy }
@@ -182,6 +183,14 @@ pub enum Subject {
     Certificate { path: String },
     /// A program the node has or runs, as built into its image.
     Program { program: String, pid: Option<u32> },
+    /// A component that links a package with a known vulnerability: only a new image, with the fixed version, remedies it.
+    Vulnerable {
+        program: String,
+        package: String,
+        version: String,
+        advisory: String,
+        fixed: Option<String>,
+    },
     /// A port a component listens on that the register does not name, or one the register names that nothing listens
     /// on (`found` false). Only a new image changes what listens, and the register with it.
     Listener {

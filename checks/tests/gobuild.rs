@@ -4,7 +4,7 @@ use std::io::Write;
 
 use proptest::prelude::*;
 use tundra_check::gobuild::{
-    GoBuild, HEADER, INLINE, MAGIC, MODINFO_END, MODINFO_START, parse_section, read,
+    GoBuild, HEADER, INLINE, MAGIC, MODINFO_END, MODINFO_START, Module, parse_section, read,
 };
 
 fn uvarint(mut n: usize, out: &mut Vec<u8>) {
@@ -25,9 +25,27 @@ fn section(build: &GoBuild) -> Vec<u8> {
     uvarint(build.go_version.len(), &mut out);
     out.extend_from_slice(build.go_version.as_bytes());
     let mut modinfo = MODINFO_START.to_vec();
-    modinfo.extend_from_slice(
-        b"path\tk8s.io/kubernetes/cmd/kube-apiserver\nmod\tk8s.io/kubernetes\t(devel)\t\n",
-    );
+    if let Some(path) = &build.path {
+        modinfo.extend_from_slice(format!("path\t{path}\n").as_bytes());
+    }
+    if let Some(m) = &build.main {
+        modinfo.extend_from_slice(format!("mod\t{}\t{}\t\n", m.path, m.version).as_bytes());
+    }
+    for d in &build.deps {
+        // A replaced module is written as Go writes it: the module asked for, then its replacement.
+        match &d.replaces {
+            Some((path, version)) => modinfo.extend_from_slice(
+                format!(
+                    "dep\t{path}\t{version}\t\n=>\t{}\t{}\t\n",
+                    d.path, d.version
+                )
+                .as_bytes(),
+            ),
+            None => {
+                modinfo.extend_from_slice(format!("dep\t{}\t{}\t\n", d.path, d.version).as_bytes())
+            }
+        }
+    }
     for (k, v) in &build.settings {
         // debug/buildinfo's quoteValue: quoted when it holds a space, a tab, a line break, a quote or a backquote.
         let v = if v.contains([' ', '\t', '\r', '\n', '"', '`']) {
@@ -86,6 +104,24 @@ fn fips() -> GoBuild {
             ("GOFIPS140".into(), "v1.0.0-c2097c7c".into()),
             ("DefaultGODEBUG".into(), "fips140=on,tlsmlkem=1".into()),
         ],
+        path: Some("k8s.io/kubernetes/cmd/kube-apiserver".into()),
+        main: Some(Module {
+            path: "k8s.io/kubernetes".into(),
+            version: "(devel)".into(),
+            replaces: None,
+        }),
+        deps: vec![
+            Module {
+                path: "golang.org/x/net".into(),
+                version: "v0.47.0".into(),
+                replaces: None,
+            },
+            Module {
+                path: "github.com/fork/yaml".into(),
+                version: "v1.2.3".into(),
+                replaces: Some(("sigs.k8s.io/yaml".into(), "v1.4.0".into())),
+            },
+        ],
     }
 }
 
@@ -95,6 +131,14 @@ fn a_go_binary_s_build_settings_are_read_from_its_section() {
     let build = read(file.path()).unwrap().expect("a Go binary");
     assert_eq!(build, fips());
     assert_eq!(build.setting("GOFIPS140"), Some("v1.0.0-c2097c7c"));
+    assert_eq!(
+        build.deps[1].path, "github.com/fork/yaml",
+        "what is linked is the replacement"
+    );
+    assert_eq!(
+        build.deps[1].replaces.as_ref().unwrap().0,
+        "sigs.k8s.io/yaml"
+    );
 }
 
 #[test]
@@ -112,8 +156,22 @@ proptest! {
     fn written_then_read_is_the_same(
         go_version in "go1\\.[0-9]{1,2}\\.[0-9]{1,2}",
         settings in prop::collection::vec(("[A-Za-z_-][A-Za-z0-9_-]{0,15}", "[ -~&&[^\n]]{0,40}"), 0..8),
+        deps in prop::collection::vec(("[a-z]{1,8}\\.[a-z]{2,3}/[a-z/]{1,12}", "v[0-9]\\.[0-9]{1,2}\\.[0-9]{1,2}", proptest::option::of(("[a-z]{1,8}/[a-z]{1,8}", "v[0-9]\\.[0-9]\\.[0-9]"))), 0..6),
     ) {
-        let build = GoBuild { go_version, settings };
+        let deps = deps
+            .into_iter()
+            .map(|(path, version, replaced)| match replaced {
+                Some((rpath, rversion)) => Module { path: rpath, version: rversion, replaces: Some((path, version)) },
+                None => Module { path, version, replaces: None },
+            })
+            .collect();
+        let build = GoBuild {
+            go_version,
+            settings,
+            path: Some("example.com/cmd/x".into()),
+            main: Some(Module { path: "example.com".into(), version: "(devel)".into(), replaces: None }),
+            deps,
+        };
         prop_assert_eq!(parse_section(&section(&build)), Some(build));
     }
 

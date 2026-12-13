@@ -341,12 +341,9 @@ fn kubernetes_version(process: &crate::snapshot::Process) -> Option<String> {
 
 /// The Kubernetes version a binary's Nix store path names (`/nix/store/…-kubernetes-1.37.1-kubelet/bin/kubelet`).
 fn version_in_path(path: &str) -> Option<String> {
-    let rest = path.split("-kubernetes-").nth(1)?;
-    let version: String = rest
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    (version.split('.').count() == 3).then(|| format!("v{version}"))
+    crate::inventory::store_version(path)
+        .filter(|(package, _)| package == "kubernetes")
+        .map(|(_, version)| format!("v{version}"))
 }
 
 /// The kubelet's configuration setting at `key`, as found, at fault.
@@ -3836,6 +3833,62 @@ static CHECKS: &[Check] = &[
             }
         },
     },
+    Check {
+        rule: Rule {
+            vuln: "TUNDRA-011",
+            rule: "TUNDRA-011",
+            stig_id: "tundra policy",
+            severity: Severity::CatII,
+            title: "No component the node runs links a module, or a Go standard library, with a known vulnerability.",
+            ccis: &["CCI-001067", "CCI-002605"],
+        },
+        judge: |s| {
+            let Some(advisories) = &s.advisories else {
+                return not_applicable(
+                    "no vulnerability database was given (--vulnerabilities): the checks read none from the network"
+                        .to_string(),
+                );
+            };
+            let inventory = crate::inventory::inventory(s);
+            let found = crate::vulns::judge(&inventory, advisories);
+            if found.is_empty() {
+                return met(format!(
+                    "none of {} components' modules or Go standard libraries is in an affected range of {} advisories",
+                    inventory.components.len(),
+                    advisories.len()
+                ));
+            }
+            let said: Vec<String> = found
+                .iter()
+                .map(|v| {
+                    format!(
+                        "{}: {} {} ({}{})",
+                        v.program,
+                        v.package,
+                        v.version,
+                        v.advisory,
+                        v.fixed
+                            .as_ref()
+                            .map(|f| format!(", fixed in {f}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect();
+            not_met(
+                format!(
+                    "known vulnerabilities, by module (whether the vulnerable code is linked is not yet judged): {}",
+                    listed(&said)
+                ),
+                found.into_iter().map(|v| Subject::Vulnerable {
+                    program: v.program,
+                    package: v.package,
+                    version: v.version,
+                    advisory: v.advisory,
+                    fixed: v.fixed,
+                }),
+            )
+        },
+    },
 ];
 
 #[cfg(test)]
@@ -4073,6 +4126,7 @@ mod tests {
                 ("GOFIPS140".into(), "v1.0.0-c2097c7c".into()),
                 ("DefaultGODEBUG".into(), "fips140=on".into()),
             ],
+            ..Default::default()
         }
     }
 
@@ -4258,6 +4312,7 @@ mod tests {
             listeners: hardened_listeners(),
             registered_ports: Some(hardened_register()),
             kubectl: Some("/nix/store/0000-kubernetes-1.37.1/bin/kubectl".into()),
+            advisories: None,
         }
     }
 
@@ -4330,7 +4385,14 @@ mod tests {
             {
                 Status::Divergence
             } else if [
-                "V-242408", "V-242405", "V-242444", "V-242399", "V-242437", "V-242454", "V-242455",
+                "V-242408",
+                "V-242405",
+                "V-242444",
+                "V-242399",
+                "V-242437",
+                "V-242454",
+                "V-242455",
+                "TUNDRA-011",
             ]
             .contains(&finding.rule.vuln)
             {
@@ -4491,6 +4553,7 @@ mod tests {
                 ("GOFIPS140".into(), "latest".into()),
                 ("DefaultGODEBUG".into(), "fips140=on".into()),
             ],
+            ..Default::default()
         });
         let program = snapshot.processes[0].program.clone();
         let finding = check.run(&snapshot);
@@ -4505,6 +4568,7 @@ mod tests {
         snapshot.processes[0].go_build = Some(crate::gobuild::GoBuild {
             go_version: "go1.26.10".into(),
             settings: vec![("GOFIPS140".into(), "v1.0.0-c2097c7c".into())],
+            ..Default::default()
         });
         assert!(check.run(&snapshot).evidence.contains("FIPS mode off"));
         for p in &mut snapshot.processes {
@@ -5394,6 +5458,40 @@ mod tests {
             let status = judged(&s, "V-242443").status;
             proptest::prop_assert_eq!(status == Status::Met, within, "server 1.{} kubelet 1.{} kubectl 1.{}", server, kubelet, kubectl);
         }
+    }
+
+    #[test]
+    fn a_component_with_a_known_vulnerability_is_named_with_its_fix() {
+        let stdlib = |fixed: &str| {
+            crate::vulns::advisory_from(&format!(
+                r#"{{"id":"GO-2026-0001","aliases":["CVE-2026-1"],"summary":"net/http: a flaw",
+                "affected":[{{"package":{{"name":"stdlib","ecosystem":"Go"}},
+                "ranges":[{{"type":"SEMVER","events":[{{"introduced":"1.26.0-0"}},{{"fixed":"{fixed}"}}]}}]}}]}}"#
+            ))
+            .unwrap()
+        };
+        let mut s = hardened();
+        s.advisories = Some(vec![stdlib("1.26.11")]);
+        let f = judged(&s, "TUNDRA-011");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            f.evidence
+                .contains("kube-apiserver: stdlib 1.26.10 (GO-2026-0001, fixed in 1.26.11)"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::Image);
+        assert!(
+            matches!(&f.faults[0].subject, Subject::Vulnerable { advisory, .. } if advisory == "GO-2026-0001")
+        );
+        s.advisories = Some(vec![stdlib("1.26.10")]);
+        assert_eq!(
+            judged(&s, "TUNDRA-011").status,
+            Status::Met,
+            "fixed in the release it runs"
+        );
+        s.advisories = None;
+        assert_eq!(judged(&s, "TUNDRA-011").status, Status::NotApplicable);
     }
 
     #[test]

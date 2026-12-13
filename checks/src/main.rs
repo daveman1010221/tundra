@@ -23,6 +23,13 @@ struct Args {
     /// The host PID of a process in the node to check.
     #[arg(long, required_unless_present = "audit_log")]
     pid: Option<u32>,
+    /// Go's vulnerability database (its repository, or a directory of its OSV records), to judge the node's components
+    /// against (TUNDRA-011); never fetched.
+    #[arg(long)]
+    vulnerabilities: Option<std::path::PathBuf>,
+    /// Print the node's runtime inventory (each binary it runs, its version, its Go modules) as JSON, and nothing else.
+    #[arg(long)]
+    inventory: bool,
     /// An audit log of the API server's, read for the requests the cluster refused instead of checking a node.
     #[arg(long, conflicts_with_all = ["pid", "cluster"])]
     audit_log: Option<std::path::PathBuf>,
@@ -54,6 +61,16 @@ fn main() -> Result<ExitCode> {
         let json = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
         snapshot.cluster = Some(tundra_check::cluster::parse(&json)?);
+    }
+    if let Some(dir) = &args.vulnerabilities {
+        snapshot.advisories = Some(tundra_check::vulns::load(dir)?);
+    }
+    if args.inventory {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&tundra_check::inventory::inventory(&snapshot))?
+        );
+        return Ok(ExitCode::SUCCESS);
     }
     let findings = tundra_check::kubernetes::run_all(&snapshot);
     match args.format {

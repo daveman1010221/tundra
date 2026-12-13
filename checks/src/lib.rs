@@ -15,12 +15,14 @@ pub mod duration;
 pub mod flags;
 pub mod gobuild;
 pub mod host;
+pub mod inventory;
 pub mod kubernetes;
 pub mod redact;
 pub mod refusals;
 pub mod report;
 pub mod rule;
 pub mod snapshot;
+pub mod vulns;
 
 pub use certificate::Certificate;
 pub use rule::{Fault, Finding, Judgement, Remedy, Rule, Severity, Status, Subject};
