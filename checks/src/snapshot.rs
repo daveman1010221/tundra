@@ -55,6 +55,42 @@ pub struct Snapshot {
     pub pod_security: Option<PodSecurityDefaults>,
     /// The cluster's state, when the checks are given it (`--cluster`): its API's answer, read by whoever collected it.
     pub cluster: Option<crate::cluster::Cluster>,
+    /// The files the STIG names by what they are, as the node has them: each with its mode and owner (as the node
+    /// sees it).
+    pub files: Vec<NodeFile>,
+}
+
+/// What a file the STIG names is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRole {
+    /// The kubelet's configuration (its `--config`).
+    KubeletConfig,
+    /// The kubelet's kubeconfig (its `--kubeconfig`).
+    KubeletKubeconfig,
+    /// The CA the kubelet authenticates its clients by (its configuration's `clientCAFile`).
+    KubeletClientCa,
+    /// kube-proxy's kubeconfig (its `--kubeconfig`).
+    KubeProxyKubeconfig,
+    /// `admin.conf`, `scheduler.conf`, `controller-manager.conf`.
+    ControlPlaneKubeconfig,
+    /// A file or directory under etcd's `--data-dir`.
+    EtcdData,
+    /// A static pod manifest (`/etc/kubernetes/manifests`).
+    Manifest,
+}
+
+/// A file of the node's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeFile {
+    pub role: FileRole,
+    /// Its path in the node.
+    pub path: String,
+    /// Its permission bits.
+    pub mode: u32,
+    /// Its owner and group as the node sees them (inside its user namespace): 0 is the node's root.
+    pub uid: u32,
+    pub gid: u32,
+    pub dir: bool,
 }
 
 /// The PodSecurity admission plugin's configuration, as the checks need it.

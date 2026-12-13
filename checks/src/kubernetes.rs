@@ -8,7 +8,7 @@ use serde_yaml::Value;
 
 use crate::duration;
 use crate::rule::{Finding, Rule, Severity, Status};
-use crate::snapshot::Snapshot;
+use crate::snapshot::{FileRole, Snapshot};
 
 /// A rule and how it is judged.
 pub struct Check {
@@ -42,6 +42,7 @@ const CONTROLLER_MANAGER: &str = "kube-controller-manager";
 const SCHEDULER: &str = "kube-scheduler";
 const ETCD: &str = "etcd";
 const KUBELET: &str = "kubelet";
+const KUBE_PROXY: &str = "kube-proxy";
 
 /// `program`'s flag `name`, judged by `ok` on its value (`None` when not given); not applicable when the node does not
 /// run `program`.
@@ -140,6 +141,65 @@ fn both(snapshot: &Snapshot, program: &str, names: [&str; 2]) -> (Status, String
         (
             Status::NotMet,
             format!("{program} runs without --{}", missing.join(", --")),
+        )
+    }
+}
+
+/// Whether a file is within the STIG's "644 or more restrictive", or a directory within 755 with no write but its
+/// owner's (etcd keeps its data in 700 directories: a directory needs its search bit, which 644 would forbid).
+fn within(f: &crate::snapshot::NodeFile) -> bool {
+    if f.dir {
+        f.mode & !0o755 == 0
+    } else {
+        f.mode & !0o644 == 0
+    }
+}
+
+/// The files of `roles` on a node that runs `program`, each within the STIG's modes; named where not.
+fn modes(
+    snapshot: &Snapshot,
+    roles: &[crate::snapshot::FileRole],
+    program: &str,
+    what: &str,
+) -> (Status, String) {
+    if snapshot.component(program).is_none() {
+        return (
+            Status::NotApplicable,
+            format!("this node runs no {program}"),
+        );
+    }
+    let files: Vec<&crate::snapshot::NodeFile> = snapshot
+        .files
+        .iter()
+        .filter(|f| roles.contains(&f.role))
+        .collect();
+    if files.is_empty() {
+        return (
+            Status::NotMet,
+            format!("{what}: not found where the component says it is"),
+        );
+    }
+    let loose: Vec<String> = files
+        .iter()
+        .filter(|f| !within(f))
+        .map(|f| format!("{} ({:o})", f.path, f.mode))
+        .collect();
+    if loose.is_empty() {
+        let shown: Vec<String> = files
+            .iter()
+            .take(4)
+            .map(|f| format!("{} {:o}", f.path, f.mode))
+            .collect();
+        let more = if files.len() > 4 {
+            format!(" and {} more", files.len() - 4)
+        } else {
+            String::new()
+        };
+        (Status::Met, format!("{what}: {}{more}", shown.join(", ")))
+    } else {
+        (
+            Status::NotMet,
+            format!("{what} more permissive than 644: {}", listed(&loose)),
         )
     }
 }
@@ -1778,6 +1838,154 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242407",
+            rule: "SV-242407r960960_rule",
+            stig_id: "CNTR-K8-000890",
+            severity: Severity::CatII,
+            title: "The Kubernetes KubeletConfiguration files must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-001499"],
+        },
+        judge: |s| {
+            modes(
+                s,
+                &[FileRole::KubeletConfig],
+                KUBELET,
+                "the kubelet's configuration",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242408",
+            rule: "SV-242408r960960_rule",
+            stig_id: "CNTR-K8-000900",
+            severity: Severity::CatII,
+            title: "The Kubernetes manifest files must have least privileges.",
+            ccis: &["CCI-001499", "CCI-000366"],
+        },
+        judge: |s| {
+            if !s.files.iter().any(|f| f.role == FileRole::Manifest) {
+                return (
+                    Status::NotApplicable,
+                    "no static pod manifests: the kubelet runs none (V-242397)".to_string(),
+                );
+            }
+            modes(
+                s,
+                &[FileRole::Manifest],
+                KUBELET,
+                "the static pod manifests",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242447",
+            rule: "SV-242447r961863_rule",
+            stig_id: "CNTR-K8-003140",
+            severity: Severity::CatII,
+            title: "The Kubernetes Kube Proxy kubeconfig must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            modes(
+                s,
+                &[FileRole::KubeProxyKubeconfig],
+                KUBE_PROXY,
+                "kube-proxy's kubeconfig",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242449",
+            rule: "SV-242449r961863_rule",
+            stig_id: "CNTR-K8-003160",
+            severity: Severity::CatII,
+            title: "The Kubernetes Kubelet certificate authority file must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            if let Some(k) = s.component(KUBELET)
+                && k.flags().has("client-ca-file")
+            {
+                return (Status::NotMet, "the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string());
+            }
+            modes(
+                s,
+                &[FileRole::KubeletClientCa],
+                KUBELET,
+                "the kubelet's client CA",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242452",
+            rule: "SV-242452r961863_rule",
+            stig_id: "CNTR-K8-003190",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubelet KubeConfig must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            modes(
+                s,
+                &[FileRole::KubeletKubeconfig],
+                KUBELET,
+                "the kubelet's kubeconfig",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242456",
+            rule: "SV-242456r961863_rule",
+            stig_id: "CNTR-K8-003230",
+            severity: Severity::CatII,
+            title: "The Kubernetes kubelet config must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            modes(
+                s,
+                &[FileRole::KubeletConfig],
+                KUBELET,
+                "the kubelet's configuration (its --config, not kubeadm's /var/lib/kubelet/config.yaml)",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242459",
+            rule: "SV-242459r961863_rule",
+            stig_id: "CNTR-K8-003260",
+            severity: Severity::CatII,
+            title: "The Kubernetes etcd must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| modes(s, &[FileRole::EtcdData], ETCD, "etcd's data"),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242460",
+            rule: "SV-242460r961863_rule",
+            stig_id: "CNTR-K8-003270",
+            severity: Severity::CatII,
+            title: "The Kubernetes admin kubeconfig must have file permissions set to 644 or more restrictive.",
+            ccis: &["CCI-000366"],
+        },
+        judge: |s| {
+            modes(
+                s,
+                &[FileRole::ControlPlaneKubeconfig],
+                APISERVER,
+                "the control plane's kubeconfigs",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -2188,6 +2396,60 @@ mod tests {
         }
     }
 
+    /// The files the STIG names, as Tundra makes them: the kubelet's configuration from the Nix store (444), the
+    /// kubeconfigs tundra-pki writes (600), the CA (644), etcd's data (700 and 600). Owned by the node's root.
+    fn hardened_files() -> Vec<crate::snapshot::NodeFile> {
+        use crate::snapshot::{FileRole::*, NodeFile};
+        let f = |role, path: &str, mode, dir| NodeFile {
+            role,
+            path: path.into(),
+            mode,
+            uid: 0,
+            gid: 0,
+            dir,
+        };
+        vec![
+            f(
+                KubeletConfig,
+                "/etc/kubelet/kubelet-config.yaml",
+                0o444,
+                false,
+            ),
+            f(
+                KubeletKubeconfig,
+                "/etc/kubernetes/kubelet.conf",
+                0o600,
+                false,
+            ),
+            f(
+                KubeletClientCa,
+                "/etc/kubernetes/pki/kubelet-client-ca.crt",
+                0o644,
+                false,
+            ),
+            f(
+                KubeProxyKubeconfig,
+                "/etc/kubernetes/kube-proxy.conf",
+                0o600,
+                false,
+            ),
+            f(
+                ControlPlaneKubeconfig,
+                "/etc/kubernetes/admin.conf",
+                0o600,
+                false,
+            ),
+            f(
+                ControlPlaneKubeconfig,
+                "/etc/kubernetes/scheduler.conf",
+                0o600,
+                false,
+            ),
+            f(EtcdData, "/var/lib/etcd/member", 0o700, true),
+            f(EtcdData, "/var/lib/etcd/member/snap/db", 0o600, false),
+        ]
+    }
+
     /// A hardened cluster's state, as kubectl writes it: CoreDNS in kube-system, a workload of the user's in its own
     /// namespace, the kubernetes Service in default, and the bound system-namespace policy.
     const HARDENED_CLUSTER: &str = r#"{"kind": "List", "items": [
@@ -2366,7 +2628,12 @@ mod tests {
                     ],
                 ),
                 process(13, "kube-scheduler", &["--bind-address", "127.0.0.1", "--tls-min-version=VersionTLS13"]),
-                process(14, "kubelet", &["--config=/etc/kubelet/kubelet-config.yaml"]),
+                process(
+                    14,
+                    "kubelet",
+                    &["--config=/etc/kubelet/kubelet-config.yaml", "--kubeconfig=/etc/kubernetes/kubelet.conf"],
+                ),
+                process(15, "kube-proxy", &["--kubeconfig=/etc/kubernetes/kube-proxy.conf"]),
             ],
             kubelet_config: Some(
                 serde_yaml::from_str(
@@ -2403,6 +2670,7 @@ mod tests {
                 exemptions: vec![],
             }),
             cluster: Some(crate::cluster::parse(HARDENED_CLUSTER).unwrap()),
+            files: hardened_files(),
         }
     }
 
@@ -2470,6 +2738,8 @@ mod tests {
         for finding in run_all(&snapshot) {
             let expected = if ["V-242392", "V-242403"].contains(&finding.rule.vuln) {
                 Status::Divergence
+            } else if finding.rule.vuln == "V-242408" {
+                Status::NotApplicable
             } else {
                 Status::Met
             };
@@ -2968,6 +3238,55 @@ mod tests {
                 .evidence
                 .contains("kube-apiserver")
         );
+    }
+
+    #[test]
+    fn files_more_permissive_than_644_are_named_and_a_directory_may_be_searched() {
+        let mut snapshot = hardened();
+        for f in &mut snapshot.files {
+            if f.path.ends_with("kube-proxy.conf")
+                || f.path.ends_with("admin.conf")
+                || f.path.ends_with("snap/db")
+            {
+                f.mode = 0o664;
+            }
+        }
+        let said = |s: &Snapshot, vuln| {
+            let f = judged(s, vuln);
+            assert_eq!(f.status, Status::NotMet, "{vuln}: {}", f.evidence);
+            f.evidence
+        };
+        assert!(said(&snapshot, "V-242447").contains("/etc/kubernetes/kube-proxy.conf (664)"));
+        assert!(said(&snapshot, "V-242460").contains("admin.conf (664)"));
+        let etcd = said(&snapshot, "V-242459");
+        assert!(
+            etcd.contains("snap/db (664)") && !etcd.contains("member ("),
+            "a 700 directory is within: {etcd}"
+        );
+        let mut snapshot = hardened();
+        snapshot
+            .files
+            .retain(|f| f.role != crate::snapshot::FileRole::KubeletConfig);
+        assert!(said(&snapshot, "V-242407").contains("not found"));
+        let mut snapshot = hardened();
+        snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "kubelet")
+            .unwrap()
+            .args
+            .push("--client-ca-file=/x".into());
+        assert!(said(&snapshot, "V-242449").contains("--client-ca-file"));
+        let mut snapshot = hardened();
+        snapshot.files.push(crate::snapshot::NodeFile {
+            role: crate::snapshot::FileRole::Manifest,
+            path: "/etc/kubernetes/manifests/x.yaml".into(),
+            mode: 0o666,
+            uid: 0,
+            gid: 0,
+            dir: false,
+        });
+        assert!(said(&snapshot, "V-242408").contains("x.yaml (666)"));
     }
 
     #[test]

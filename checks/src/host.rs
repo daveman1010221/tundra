@@ -13,7 +13,8 @@ use anyhow::{Context, Result};
 
 use crate::certificate::parse_pem;
 use crate::snapshot::{
-    AuditPolicy, AuditRule, Encryption, PkiFile, PodSecurityDefaults, Process, Snapshot,
+    AuditPolicy, AuditRule, Encryption, FileRole, NodeFile, PkiFile, PodSecurityDefaults, Process,
+    Snapshot,
 };
 
 /// Where tundra keeps the cluster's CA certificate, in every node.
@@ -136,6 +137,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         let path = a.flags().get("admission-control-config-file")?.to_string();
         pod_security(&in_root(proc_root, a.pid, &path))
     });
+    let files = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
     Ok(Snapshot {
         processes,
         kubelet_config,
@@ -153,6 +155,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         pod_security,
         // Given by whoever collected it (main's --cluster), never read here.
         cluster: None,
+        files,
     })
 }
 
@@ -293,6 +296,122 @@ fn pod_security(file: &Path) -> Option<PodSecurityDefaults> {
         warn: level("warn"),
         exemptions,
     })
+}
+
+/// The files the STIG names, found where the components say they are, with their modes and owners as the node sees
+/// them (its user namespace's ids, from `/proc/<pid>/uid_map` and `gid_map`).
+fn node_files(
+    proc_root: &Path,
+    pid: u32,
+    processes: &[Process],
+    kubelet_config: Option<&serde_yaml::Value>,
+) -> Vec<NodeFile> {
+    let uid_map = id_map(&proc_root.join(pid.to_string()).join("uid_map"));
+    let gid_map = id_map(&proc_root.join(pid.to_string()).join("gid_map"));
+    let mut wanted: Vec<(FileRole, String)> = Vec::new();
+    let flag_of = |program: &str, name: &str| {
+        processes
+            .iter()
+            .find(|p| p.program == program)
+            .and_then(|p| p.flags().get(name).map(str::to_string))
+    };
+    if let Some(path) = flag_of("kubelet", "config") {
+        wanted.push((FileRole::KubeletConfig, path));
+    }
+    if let Some(path) = flag_of("kubelet", "kubeconfig") {
+        wanted.push((FileRole::KubeletKubeconfig, path));
+    }
+    if let Some(path) = kubelet_config
+        .and_then(|c| {
+            c.get("authentication")?
+                .get("x509")?
+                .get("clientCAFile")?
+                .as_str()
+        })
+        .filter(|p| !p.is_empty())
+    {
+        wanted.push((FileRole::KubeletClientCa, path.to_string()));
+    }
+    if let Some(path) = flag_of("kube-proxy", "kubeconfig") {
+        wanted.push((FileRole::KubeProxyKubeconfig, path));
+    }
+    for conf in ["admin.conf", "scheduler.conf", "controller-manager.conf"] {
+        wanted.push((
+            FileRole::ControlPlaneKubeconfig,
+            format!("/etc/kubernetes/{conf}"),
+        ));
+    }
+    let mut files = Vec::new();
+    for (role, path) in wanted {
+        if let Some(f) = node_file(proc_root, pid, role, &path, &uid_map, &gid_map) {
+            files.push(f);
+        }
+    }
+    let mut walk = |role, root: String| {
+        let mut stack = vec![root];
+        while let Some(path) = stack.pop() {
+            let Ok(entries) = fs::read_dir(in_root(proc_root, pid, &path)) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let child = format!("{path}/{}", entry.file_name().to_string_lossy());
+                if let Some(f) = node_file(proc_root, pid, role, &child, &uid_map, &gid_map) {
+                    if f.dir {
+                        stack.push(child);
+                    }
+                    files.push(f);
+                }
+            }
+        }
+    };
+    if let Some(dir) = flag_of("etcd", "data-dir") {
+        walk(FileRole::EtcdData, dir);
+    }
+    walk(FileRole::Manifest, "/etc/kubernetes/manifests".to_string());
+    files
+}
+
+fn node_file(
+    proc_root: &Path,
+    pid: u32,
+    role: FileRole,
+    path: &str,
+    uid_map: &[(u32, u32, u32)],
+    gid_map: &[(u32, u32, u32)],
+) -> Option<NodeFile> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(in_root(proc_root, pid, path)).ok()?;
+    Some(NodeFile {
+        role,
+        path: path.to_string(),
+        mode: meta.mode() & 0o7777,
+        uid: inside(uid_map, meta.uid()),
+        gid: inside(gid_map, meta.gid()),
+        dir: meta.is_dir(),
+    })
+}
+
+/// A user namespace's id map: (inside, outside, count) per line.
+fn id_map(file: &Path) -> Vec<(u32, u32, u32)> {
+    fs::read_to_string(file)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<u32> = l
+                .split_whitespace()
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            (v.len() == 3).then(|| (v[0], v[1], v[2]))
+        })
+        .collect()
+}
+
+/// The id inside the namespace that `outside` maps to; u32::MAX where none does (nobody, inside).
+fn inside(map: &[(u32, u32, u32)], outside: u32) -> u32 {
+    map.iter()
+        .find(|(_, o, c)| outside >= *o && outside - o < *c)
+        .map(|(i, o, _)| i + (outside - o))
+        .unwrap_or(u32::MAX)
 }
 
 fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {

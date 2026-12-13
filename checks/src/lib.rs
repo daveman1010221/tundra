@@ -22,5 +22,6 @@ pub mod snapshot;
 pub use certificate::Certificate;
 pub use rule::{Finding, Rule, Severity, Status};
 pub use snapshot::{
-    AuditPolicy, AuditRule, Encryption, PkiFile, PodSecurityDefaults, Process, Snapshot,
+    AuditPolicy, AuditRule, Encryption, FileRole, NodeFile, PkiFile, PodSecurityDefaults, Process,
+    Snapshot,
 };
