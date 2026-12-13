@@ -226,6 +226,33 @@ test_audit() {
     fi
 }
 
+# A refused request is recorded for the node agent: the policy's binding audits its refusals, so the audit log names
+# the policy and its check, and tundra-check (--audit-log) reads it back typed, with the other way, and never with the
+# request's body (a literal value sent with it is nowhere in what it prints).
+test_refusals_recorded() {
+    local log=/var/log/kubernetes/audit/audit.log name="refused-$RANDOM$RANDOM" copy found="" leaked=""
+    copy=$(mktemp)
+    # Restricted, so that Pod Security admits it and the policy under test is what refuses it.
+    kin -n "$ns" apply --dry-run=server -f - >/dev/null 2>&1 <<<"$(pod "$ns" \
+        'env: [ { name: MARKER, value: refusal-marker-not-recorded }, { name: P, valueFrom: { secretKeyRef: { name: t-secret, key: token } } } ]' \
+        "$name")"
+    for _ in $(seq 1 15); do
+        podman exec "$control" cat "$log" > "$copy" 2>/dev/null
+        found=$(result-tundra-check/bin/tundra-check --audit-log "$copy" \
+            | jq -c --arg pod "$name" 'select(.name == $pod and .why.by == "policy")
+                | [.why.policy, .why.check, .why.proposal.by, .user]')
+        [ -n "$found" ] && break
+        sleep 2
+    done
+    leaked=$(result-tundra-check/bin/tundra-check --audit-log "$copy" | grep -c refusal-marker-not-recorded)
+    rm -f "$copy"
+    if [ "$found" = '["tundra-no-secrets-in-env",0,"workload","kubernetes-admin"]' ] && [ "${leaked:-1}" = 0 ]; then
+        pass "a refused request is recorded with the policy and check that refused it, and the other way"
+    else
+        fail "refusals recorded" "read back: ${found:-nothing}; the request's literal value printed: ${leaked:-unreadable}"
+    fi
+}
+
 # The API server's and the kubelet's key exchange: P-384 is accepted, and a client offering only X25519, or only the
 # X25519MLKEM768 hybrid, is refused (they offer SecP384r1MLKEM1024 and P-384 only).
 test_key_exchange() {
@@ -298,6 +325,15 @@ EOF
     fi
 }
 
+# A pod that restricted Pod Security admits, but for what <extra> (YAML flow) adds to its one container, so that what
+# refuses it is the policy under test: pod <namespace> [extra] [name, probe by default].
+pod() {
+    local sc='{ allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }'
+    local podsc='{ runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }'
+    printf 'apiVersion: v1\nkind: Pod\nmetadata: { name: %s, namespace: %s }\nspec:\n  securityContext: %s\n  containers:\n    - { name: c, image: %s, imagePullPolicy: Never, command: [sleep, infinity], securityContext: %s%s }\n' \
+        "${3:-probe}" "$1" "$podsc" "$image" "$sc" "${2:+, $2}"
+}
+
 # The cluster's other admission policies, each refusal named by the policy that made it (server-side dry runs): no
 # Secret through a container's environment (tundra-no-secrets-in-env, V-242415); nothing of the user's in default,
 # kube-public or kube-node-lease (tundra-system-namespaces-empty, V-242383); only the cluster's own bootstrap and
@@ -308,12 +344,6 @@ test_admission_policies() {
     refused_by() { # refused_by <policy> <namespace> <manifest>: refused, and by that policy
         said=$(kin -n "$2" apply --dry-run=server -f - 2>&1 <<<"$3")
         grep -q "$1" <<<"$said"
-    }
-    local sc='{ allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }'
-    local podsc='{ runAsNonRoot: true, runAsUser: 65534, seccompProfile: { type: RuntimeDefault } }'
-    pod() { # pod <namespace> <container extra, as YAML flow>
-        printf 'apiVersion: v1\nkind: Pod\nmetadata: { name: probe, namespace: %s }\nspec:\n  securityContext: %s\n  containers:\n    - { name: c, image: %s, imagePullPolicy: Never, command: [sleep, infinity], securityContext: %s%s }\n' \
-            "$1" "$podsc" "$image" "$sc" "${2:+, $2}"
     }
     refused_by tundra-no-secrets-in-env "$ns" "$(pod "$ns" 'env: [ { name: T, valueFrom: { secretKeyRef: { name: t-secret, key: token } } } ]')" \
         || problems+="a Secret through env not refused by tundra-no-secrets-in-env ($said); "
@@ -437,6 +467,7 @@ test_secret_encrypted
 test_audit
 test_pod_security
 test_admission_policies
+test_refusals_recorded
 test_key_exchange
 test_resize
 test_supervisor_keeps_restarting

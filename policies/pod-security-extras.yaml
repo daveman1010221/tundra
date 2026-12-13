@@ -1,0 +1,100 @@
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: tundra-pod-security-extras, namespace: kube-system }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: tundra-named-extras }
+spec:
+  failurePolicy: Fail
+  paramKind: { apiVersion: v1, kind: ConfigMap }
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  variables:
+    - name: ctrs
+      expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
+    - name: scs
+      expression: >-
+        variables.ctrs.filter(c, has(c.securityContext)).map(c, c.securityContext)
+        + (has(object.spec.ephemeralContainers)
+           ? object.spec.ephemeralContainers.filter(c, has(c.securityContext)).map(c, c.securityContext)
+           : [])
+    - name: psc
+      expression: "has(object.spec.securityContext) ? object.spec.securityContext : null"
+    - name: key
+      expression: >-
+        request.namespace + '.' + (has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ""
+        ? object.spec.serviceAccountName : 'default')
+    - name: extraCaps
+      expression: >-
+        has(params.data) && (variables.key + '.capabilities') in params.data
+        ? params.data[variables.key + '.capabilities'].split(',') : []
+    - name: extraPaths
+      expression: >-
+        has(params.data) && (variables.key + '.hostPaths') in params.data
+        ? params.data[variables.key + '.hostPaths'].split(',') : []
+    - name: baselineCaps
+      expression: >-
+        ['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE',
+         'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT']
+  validations:
+    - expression: "variables.scs.all(sc, !has(sc.privileged) || !sc.privileged)"
+      message: "privileged containers are refused"
+    - expression: >-
+        !(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID)
+        && !(has(object.spec.hostIPC) && object.spec.hostIPC)
+      message: "the host's network, PID and IPC namespaces are refused"
+    - expression: "variables.ctrs.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
+      message: "host ports are refused"
+    - expression: >-
+        variables.scs.all(sc, !has(sc.capabilities) || !has(sc.capabilities.add)
+        || sc.capabilities.add.all(cap, cap in variables.baselineCaps || cap in variables.extraCaps))
+      messageExpression: "'capabilities past baseline are refused but those named for ' + variables.key + ': ' + variables.extraCaps.join(',')"
+    - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) || v.hostPath.path in variables.extraPaths)"
+      messageExpression: "'host paths are refused but those named for ' + variables.key + ': ' + variables.extraPaths.join(',')"
+    - expression: "variables.scs.all(sc, !has(sc.procMount) || sc.procMount == 'Default')"
+      message: "a proc mount other than Default is refused"
+    - expression: >-
+        (variables.psc == null || !has(variables.psc.seccompProfile) || variables.psc.seccompProfile.type != 'Unconfined')
+        && variables.scs.all(sc, !has(sc.seccompProfile) || sc.seccompProfile.type != 'Unconfined')
+      message: "an Unconfined seccomp profile is refused"
+    - expression: >-
+        (variables.psc == null || !has(variables.psc.appArmorProfile) || variables.psc.appArmorProfile.type != 'Unconfined')
+        && variables.scs.all(sc, !has(sc.appArmorProfile) || sc.appArmorProfile.type != 'Unconfined')
+      message: "an Unconfined AppArmor profile is refused"
+    - expression: >-
+        (variables.psc == null || !has(variables.psc.seLinuxOptions) || (!has(variables.psc.seLinuxOptions.user)
+         && !has(variables.psc.seLinuxOptions.role) && (!has(variables.psc.seLinuxOptions.type)
+         || variables.psc.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t'])))
+        && variables.scs.all(sc, !has(sc.seLinuxOptions) || (!has(sc.seLinuxOptions.user) && !has(sc.seLinuxOptions.role)
+         && (!has(sc.seLinuxOptions.type)
+         || sc.seLinuxOptions.type in ['', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t'])))
+      message: "SELinux users, roles and types past the container types are refused"
+    - expression: >-
+        variables.psc == null || !has(variables.psc.sysctls) || variables.psc.sysctls.all(x, x.name in
+        ['kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_unprivileged_port_start',
+         'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports',
+         'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl',
+         'net.ipv4.tcp_keepalive_probes'])
+      message: "sysctls past the safe set are refused"
+    - expression: >-
+        variables.scs.all(sc, !has(sc.windowsOptions) || !has(sc.windowsOptions.hostProcess) || !sc.windowsOptions.hostProcess)
+      message: "Windows host processes are refused"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: tundra-named-extras }
+spec:
+  policyName: tundra-named-extras
+  validationActions: [Deny, Audit]
+  paramRef:
+    name: tundra-pod-security-extras
+    namespace: kube-system
+    parameterNotFoundAction: Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels: { pod-security.kubernetes.io/enforce: privileged }

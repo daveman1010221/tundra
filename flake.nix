@@ -655,108 +655,7 @@
         # CEL in the API server, no webhook. Only those who may write kube-system's ConfigMaps grant an extra; a namespace
         # lowered without any is baseline. Every control baseline holds is held here, the capabilities and host paths
         # widened only by name.
-        podSecurityExtras = pkgs.writeText "pod-security-extras.yaml" ''
-          apiVersion: v1
-          kind: ConfigMap
-          metadata: { name: tundra-pod-security-extras, namespace: kube-system }
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicy
-          metadata: { name: tundra-named-extras }
-          spec:
-            failurePolicy: Fail
-            paramKind: { apiVersion: v1, kind: ConfigMap }
-            matchConstraints:
-              resourceRules:
-                - apiGroups: [""]
-                  apiVersions: [v1]
-                  operations: [CREATE, UPDATE]
-                  resources: [pods, pods/ephemeralcontainers]
-            variables:
-              - name: ctrs
-                expression: "object.spec.containers + (has(object.spec.initContainers) ? object.spec.initContainers : [])"
-              - name: scs
-                expression: >-
-                  variables.ctrs.filter(c, has(c.securityContext)).map(c, c.securityContext)
-                  + (has(object.spec.ephemeralContainers)
-                     ? object.spec.ephemeralContainers.filter(c, has(c.securityContext)).map(c, c.securityContext)
-                     : [])
-              - name: psc
-                expression: "has(object.spec.securityContext) ? object.spec.securityContext : null"
-              - name: key
-                expression: >-
-                  request.namespace + '.' + (has(object.spec.serviceAccountName) && object.spec.serviceAccountName != ""
-                  ? object.spec.serviceAccountName : 'default')
-              - name: extraCaps
-                expression: >-
-                  has(params.data) && (variables.key + '.capabilities') in params.data
-                  ? params.data[variables.key + '.capabilities'].split(',') : []
-              - name: extraPaths
-                expression: >-
-                  has(params.data) && (variables.key + '.hostPaths') in params.data
-                  ? params.data[variables.key + '.hostPaths'].split(',') : []
-              - name: baselineCaps
-                expression: >-
-                  ['AUDIT_WRITE', 'CHOWN', 'DAC_OVERRIDE', 'FOWNER', 'FSETID', 'KILL', 'MKNOD', 'NET_BIND_SERVICE',
-                   'SETFCAP', 'SETGID', 'SETPCAP', 'SETUID', 'SYS_CHROOT']
-            validations:
-              - expression: "variables.scs.all(sc, !has(sc.privileged) || !sc.privileged)"
-                message: "privileged containers are refused"
-              - expression: >-
-                  !(has(object.spec.hostNetwork) && object.spec.hostNetwork) && !(has(object.spec.hostPID) && object.spec.hostPID)
-                  && !(has(object.spec.hostIPC) && object.spec.hostIPC)
-                message: "the host's network, PID and IPC namespaces are refused"
-              - expression: "variables.ctrs.all(c, !has(c.ports) || c.ports.all(p, !has(p.hostPort) || p.hostPort == 0))"
-                message: "host ports are refused"
-              - expression: >-
-                  variables.scs.all(sc, !has(sc.capabilities) || !has(sc.capabilities.add)
-                  || sc.capabilities.add.all(cap, cap in variables.baselineCaps || cap in variables.extraCaps))
-                messageExpression: "'capabilities past baseline are refused but those named for ' + variables.key + ': ' + variables.extraCaps.join(',')"
-              - expression: "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath) || v.hostPath.path in variables.extraPaths)"
-                messageExpression: "'host paths are refused but those named for ' + variables.key + ': ' + variables.extraPaths.join(',')"
-              - expression: "variables.scs.all(sc, !has(sc.procMount) || sc.procMount == 'Default')"
-                message: "a proc mount other than Default is refused"
-              - expression: >-
-                  (variables.psc == null || !has(variables.psc.seccompProfile) || variables.psc.seccompProfile.type != 'Unconfined')
-                  && variables.scs.all(sc, !has(sc.seccompProfile) || sc.seccompProfile.type != 'Unconfined')
-                message: "an Unconfined seccomp profile is refused"
-              - expression: >-
-                  (variables.psc == null || !has(variables.psc.appArmorProfile) || variables.psc.appArmorProfile.type != 'Unconfined')
-                  && variables.scs.all(sc, !has(sc.appArmorProfile) || sc.appArmorProfile.type != 'Unconfined')
-                message: "an Unconfined AppArmor profile is refused"
-              - expression: >-
-                  (variables.psc == null || !has(variables.psc.seLinuxOptions) || (!has(variables.psc.seLinuxOptions.user)
-                   && !has(variables.psc.seLinuxOptions.role) && (!has(variables.psc.seLinuxOptions.type)
-                   || variables.psc.seLinuxOptions.type in [''', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t'])))
-                  && variables.scs.all(sc, !has(sc.seLinuxOptions) || (!has(sc.seLinuxOptions.user) && !has(sc.seLinuxOptions.role)
-                   && (!has(sc.seLinuxOptions.type)
-                   || sc.seLinuxOptions.type in [''', 'container_t', 'container_init_t', 'container_kvm_t', 'container_engine_t'])))
-                message: "SELinux users, roles and types past the container types are refused"
-              - expression: >-
-                  variables.psc == null || !has(variables.psc.sysctls) || variables.psc.sysctls.all(x, x.name in
-                  ['kernel.shm_rmid_forced', 'net.ipv4.ip_local_port_range', 'net.ipv4.ip_unprivileged_port_start',
-                   'net.ipv4.tcp_syncookies', 'net.ipv4.ping_group_range', 'net.ipv4.ip_local_reserved_ports',
-                   'net.ipv4.tcp_keepalive_time', 'net.ipv4.tcp_fin_timeout', 'net.ipv4.tcp_keepalive_intvl',
-                   'net.ipv4.tcp_keepalive_probes'])
-                message: "sysctls past the safe set are refused"
-              - expression: >-
-                  variables.scs.all(sc, !has(sc.windowsOptions) || !has(sc.windowsOptions.hostProcess) || !sc.windowsOptions.hostProcess)
-                message: "Windows host processes are refused"
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: tundra-named-extras }
-          spec:
-            policyName: tundra-named-extras
-            validationActions: [Deny]
-            paramRef:
-              name: tundra-pod-security-extras
-              namespace: kube-system
-              parameterNotFoundAction: Deny
-            matchResources:
-              namespaceSelector:
-                matchLabels: { pod-security.kubernetes.io/enforce: privileged }
-        '';
+        podSecurityExtras = pkgs.writeText "pod-security-extras.yaml" (builtins.readFile ./policies/pod-security-extras.yaml);
 
         # The cluster's other admission policies (Kubernetes STIG), CEL in the API server, no webhook:
         # - no Secret through a container's environment, in any namespace (V-242415): a Secret is mounted as a file;
@@ -766,83 +665,7 @@
         #   the controller manager acting as each) create or change workloads in kube-system (V-242417).
         # A privileged host port (V-242414) needs no policy of its own: Pod Security refuses every host port, restricted
         # and the named extras alike.
-        systemNamespacesPolicies = pkgs.writeText "system-namespaces.yaml" ''
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicy
-          metadata: { name: tundra-no-secrets-in-env }
-          spec:
-            failurePolicy: Fail
-            matchConstraints:
-              resourceRules:
-                - apiGroups: [""]
-                  apiVersions: [v1]
-                  operations: [CREATE, UPDATE]
-                  resources: [pods, pods/ephemeralcontainers]
-            validations:
-              # Each list on its own: the API server types containers, init and ephemeral containers apart, and a
-              # list of one joined to another does not type-check.
-              - expression: >-
-                  object.spec.containers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
-                  && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
-                  && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
-                message: "tundra-no-secrets-in-env: a Secret through a container's environment is refused (Kubernetes STIG V-242415); mount it as a file"
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: tundra-no-secrets-in-env }
-          spec: { policyName: tundra-no-secrets-in-env, validationActions: [Deny] }
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicy
-          metadata: { name: tundra-system-namespaces-empty }
-          spec:
-            failurePolicy: Fail
-            matchConstraints:
-              namespaceSelector:
-                matchExpressions:
-                  - { key: kubernetes.io/metadata.name, operator: In, values: [default, kube-public, kube-node-lease] }
-              resourceRules:
-                - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods, services, replicationcontrollers] }
-                - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
-                - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE], resources: [jobs, cronjobs] }
-                - { apiGroups: [autoscaling], apiVersions: ["*"], operations: [CREATE], resources: [horizontalpodautoscalers] }
-            validations:
-              - expression: "request.namespace == 'default' && request.kind.kind == 'Service' && object.metadata.name == 'kubernetes'"
-                messageExpression: >-
-                  'tundra-system-namespaces-empty: nothing of the user\'s in ' + request.namespace
-                  + ' (Kubernetes STIG V-242383); give it a namespace of its own'
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: tundra-system-namespaces-empty }
-          spec: { policyName: tundra-system-namespaces-empty, validationActions: [Deny] }
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicy
-          metadata: { name: tundra-system-namespace-components }
-          spec:
-            failurePolicy: Fail
-            matchConstraints:
-              namespaceSelector:
-                matchExpressions:
-                  - { key: kubernetes.io/metadata.name, operator: In, values: [kube-system] }
-              resourceRules:
-                - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, replicationcontrollers] }
-                - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
-                - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [jobs, cronjobs] }
-            validations:
-              - expression: >-
-                  request.userInfo.username == 'tundra:cluster-bootstrap'
-                  || request.userInfo.username.startsWith('system:serviceaccount:kube-system:')
-                messageExpression: >-
-                  'tundra-system-namespace-components: only the cluster\'s own components go into kube-system (Kubernetes STIG
-                  V-242417), not ' + request.userInfo.username + '\'s'
-          ---
-          apiVersion: admissionregistration.k8s.io/v1
-          kind: ValidatingAdmissionPolicyBinding
-          metadata: { name: tundra-system-namespace-components }
-          spec: { policyName: tundra-system-namespace-components, validationActions: [Deny] }
-        '';
+        systemNamespacesPolicies = pkgs.writeText "system-namespaces.yaml" (builtins.readFile ./policies/system-namespaces.yaml);
 
         cniConfig = pkgs.writeText "10-tundra.conflist.in" ''
           {
@@ -1506,7 +1329,7 @@
         # run nothing in it, and change nothing. Its tests run as part of the build.
         rustSrc = pkgs.lib.fileset.toSource {
           root = ./.;
-          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ./pki ];
+          fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ./pki ./policies ];
         };
         tundraCheck = pkgs.rustPlatform.buildRustPackage {
           pname = "tundra-check";

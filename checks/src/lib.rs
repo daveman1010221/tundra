@@ -16,6 +16,7 @@ pub mod flags;
 pub mod gobuild;
 pub mod host;
 pub mod kubernetes;
+pub mod refusals;
 pub mod report;
 pub mod rule;
 pub mod snapshot;

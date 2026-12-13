@@ -1,0 +1,75 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: tundra-no-secrets-in-env }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [pods, pods/ephemeralcontainers]
+  validations:
+    # Each list on its own: the API server types containers, init and ephemeral containers apart, and a
+    # list of one joined to another does not type-check.
+    - expression: >-
+        object.spec.containers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef))))
+        && (!has(object.spec.initContainers) || object.spec.initContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
+        && (!has(object.spec.ephemeralContainers) || object.spec.ephemeralContainers.all(c, (!has(c.env) || c.env.all(e, !has(e.valueFrom) || !has(e.valueFrom.secretKeyRef))) && (!has(c.envFrom) || c.envFrom.all(f, !has(f.secretRef)))))
+      message: "tundra-no-secrets-in-env: a Secret through a container's environment is refused (Kubernetes STIG V-242415); mount it as a file"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: tundra-no-secrets-in-env }
+spec: { policyName: tundra-no-secrets-in-env, validationActions: [Deny, Audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: tundra-system-namespaces-empty }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - { key: kubernetes.io/metadata.name, operator: In, values: [default, kube-public, kube-node-lease] }
+    resourceRules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [pods, services, replicationcontrollers] }
+      - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
+      - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE], resources: [jobs, cronjobs] }
+      - { apiGroups: [autoscaling], apiVersions: ["*"], operations: [CREATE], resources: [horizontalpodautoscalers] }
+  validations:
+    - expression: "request.namespace == 'default' && request.kind.kind == 'Service' && object.metadata.name == 'kubernetes'"
+      messageExpression: >-
+        'tundra-system-namespaces-empty: nothing of the user\'s in ' + request.namespace
+        + ' (Kubernetes STIG V-242383); give it a namespace of its own'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: tundra-system-namespaces-empty }
+spec: { policyName: tundra-system-namespaces-empty, validationActions: [Deny, Audit] }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: { name: tundra-system-namespace-components }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - { key: kubernetes.io/metadata.name, operator: In, values: [kube-system] }
+    resourceRules:
+      - { apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods, replicationcontrollers] }
+      - { apiGroups: [apps], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [deployments, daemonsets, statefulsets, replicasets] }
+      - { apiGroups: [batch], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [jobs, cronjobs] }
+  validations:
+    - expression: >-
+        request.userInfo.username == 'tundra:cluster-bootstrap'
+        || request.userInfo.username.startsWith('system:serviceaccount:kube-system:')
+      messageExpression: >-
+        'tundra-system-namespace-components: only the cluster\'s own components go into kube-system (Kubernetes STIG
+        V-242417), not ' + request.userInfo.username + '\'s'
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: { name: tundra-system-namespace-components }
+spec: { policyName: tundra-system-namespace-components, validationActions: [Deny, Audit] }

@@ -2,6 +2,9 @@
 //!
 //! Give it the host PID of any process in the node (`podman inspect -f '{{.State.Pid}}' u7s`); it reads the node's
 //! state through `/proc` as the host user, runs nothing in the node, and changes nothing.
+//!
+//! Or give it the API server's audit log (`--audit-log`): it prints each request the cluster refused, one JSON line
+//! each, typed (refusals.rs).
 
 use std::process::ExitCode;
 
@@ -18,8 +21,11 @@ enum Format {
 #[command(version, about)]
 struct Args {
     /// The host PID of a process in the node to check.
-    #[arg(long)]
-    pid: u32,
+    #[arg(long, required_unless_present = "audit_log")]
+    pid: Option<u32>,
+    /// An audit log of the API server's, read for the requests the cluster refused instead of checking a node.
+    #[arg(long, conflicts_with_all = ["pid", "cluster"])]
+    audit_log: Option<std::path::PathBuf>,
     /// How to write the findings.
     #[arg(long, value_enum, default_value = "text")]
     format: Format,
@@ -32,7 +38,18 @@ struct Args {
 
 fn main() -> Result<ExitCode> {
     let args = Args::parse();
-    let mut snapshot = tundra_check::host::snapshot(args.pid)?;
+    if let Some(path) = &args.audit_log {
+        let log = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+        for refusal in tundra_check::refusals::refusals(&log) {
+            println!("{}", serde_json::to_string(&refusal)?);
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    let Some(pid) = args.pid else {
+        anyhow::bail!("--pid or --audit-log");
+    };
+    let mut snapshot = tundra_check::host::snapshot(pid)?;
     if let Some(path) = &args.cluster {
         let json = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
