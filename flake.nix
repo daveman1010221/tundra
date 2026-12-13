@@ -317,6 +317,7 @@
             --etcd-servers=https://127.0.0.1:2379 \
             --encryption-provider-config=/etc/kubernetes/pki/encryption.yaml \
             --admission-control-config-file=/etc/tundra/admission.yaml \
+            --tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 \
             --audit-policy-file=/etc/tundra/audit-policy.yaml \
             --audit-log-path=/var/log/kubernetes/audit/audit.log \
             --audit-log-maxage=30 \

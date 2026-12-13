@@ -116,6 +116,34 @@ fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(St
     })
 }
 
+/// `program`'s `names` flags, each set and not empty: a certificate and its key, given together or not at all.
+fn both(snapshot: &Snapshot, program: &str, names: [&str; 2]) -> (Status, String) {
+    let Some(process) = snapshot.component(program) else {
+        return (
+            Status::NotApplicable,
+            format!("this node runs no {program}"),
+        );
+    };
+    let flags = process.flags();
+    let missing: Vec<&str> = names
+        .into_iter()
+        .filter(|n| flags.get(n).is_none_or(str::is_empty))
+        .collect();
+    if missing.is_empty() {
+        (
+            Status::Met,
+            names
+                .map(|n| format!("--{n}={}", flags.get(n).unwrap_or("")))
+                .join(" "),
+        )
+    } else {
+        (
+            Status::NotMet,
+            format!("{program} runs without --{}", missing.join(", --")),
+        )
+    }
+}
+
 /// A cluster check given no cluster state.
 fn no_cluster() -> (Status, String) {
     (
@@ -1310,6 +1338,446 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242381",
+            rule: "SV-242381r1043176_rule",
+            stig_id: "CNTR-K8-000220",
+            severity: Severity::CatI,
+            title: "The Kubernetes Controller Manager must create unique service accounts for each work payload.",
+            ccis: &["CCI-000015"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                CONTROLLER_MANAGER,
+                "use-service-account-credentials",
+                |v| v == Some("true"),
+                "default false: every controller acts as the controller manager itself",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242382",
+            rule: "SV-242382r1137638_rule",
+            stig_id: "CNTR-K8-000270",
+            severity: Severity::CatII,
+            title: "The Kubernetes API Server must enable Node,RBAC as the authorization mode.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let Some(a) = s.component(APISERVER) else {
+                return (
+                    Status::NotApplicable,
+                    "this node runs no API server".to_string(),
+                );
+            };
+            let modes = a
+                .flags()
+                .get("authorization-mode")
+                .unwrap_or("")
+                .to_string();
+            let has = |m: &str| modes.split(',').any(|x| x == m);
+            if has("Node") && has("RBAC") && !has("AlwaysAllow") {
+                (Status::Met, format!("--authorization-mode={modes}"))
+            } else {
+                (
+                    Status::NotMet,
+                    format!(
+                        "--authorization-mode={modes:?}: Node and RBAC both, and never AlwaysAllow"
+                    ),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242389",
+            rule: "SV-242389r1137640_rule",
+            stig_id: "CNTR-K8-000350",
+            severity: Severity::CatII,
+            title: "The Kubernetes API server must have the secure port set.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "secure-port",
+                |v| v.is_none_or(|p| p != "0"),
+                "default 6443",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242400",
+            rule: "SV-242400r1137638_rule",
+            stig_id: "CNTR-K8-000470",
+            severity: Severity::CatII,
+            title: "The Kubernetes API server must have Alpha APIs disabled.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let gates: Vec<String> = [APISERVER, CONTROLLER_MANAGER, SCHEDULER, KUBELET]
+                .iter()
+                .filter_map(|p| s.component(p))
+                .filter(|p| {
+                    p.flags()
+                        .get("feature-gates")
+                        .is_some_and(|g| g.contains("AllAlpha=true"))
+                })
+                .map(|p| p.program.clone())
+                .collect();
+            let kubelet = s
+                .kubelet_config
+                .as_ref()
+                .and_then(|c| c.get("featureGates")?.get("AllAlpha")?.as_bool())
+                == Some(true);
+            if gates.is_empty() && !kubelet {
+                (Status::Met, "no component enables AllAlpha".to_string())
+            } else {
+                (
+                    Status::NotMet,
+                    format!(
+                        "AllAlpha enabled by: {}{}",
+                        gates.join(", "),
+                        if kubelet {
+                            " the kubelet's featureGates"
+                        } else {
+                            ""
+                        }
+                    ),
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242404",
+            rule: "SV-242404r960960_rule",
+            stig_id: "CNTR-K8-000850",
+            severity: Severity::CatII,
+            title: "Kubernetes Kubelet must deny hostname override.",
+            ccis: &["CCI-001499"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                KUBELET,
+                "hostname-override",
+                |v| v.is_none(),
+                "not set: the node is named for its host",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242418",
+            rule: "SV-242418r1043178_rule",
+            stig_id: "CNTR-K8-001400",
+            severity: Severity::CatII,
+            title: "The Kubernetes API server must use approved cipher suites.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            const APPROVED: [&str; 4] = [
+                "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+                "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+                "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            ];
+            flag(
+                s,
+                APISERVER,
+                "tls-cipher-suites",
+                |v| {
+                    v.is_some_and(|v| {
+                        let suites: Vec<&str> = v.split(',').collect();
+                        APPROVED.iter().all(|a| suites.contains(a))
+                            && suites.iter().all(|x| APPROVED.contains(x))
+                    })
+                },
+                "not set: Go's defaults",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242419",
+            rule: "SV-242419r1043178_rule",
+            stig_id: "CNTR-K8-001410",
+            severity: Severity::CatII,
+            title: "Kubernetes API Server must have the SSL Certificate Authority set.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "client-ca-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: client certificates are not verified",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242421",
+            rule: "SV-242421r1043178_rule",
+            stig_id: "CNTR-K8-001430",
+            severity: Severity::CatII,
+            title: "Kubernetes Controller Manager must have the SSL Certificate Authority set.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                CONTROLLER_MANAGER,
+                "root-ca-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: service accounts get no CA to verify the API server by",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242422",
+            rule: "SV-242422r1043178_rule",
+            stig_id: "CNTR-K8-001440",
+            severity: Severity::CatII,
+            title: "Kubernetes API Server must have a certificate for communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| both(s, APISERVER, ["tls-cert-file", "tls-private-key-file"]),
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242423",
+            rule: "SV-242423r1043178_rule",
+            stig_id: "CNTR-K8-001450",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must enable client authentication to secure service.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "client-cert-auth",
+                |v| v == Some("true"),
+                "default false: any client is accepted",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242426",
+            rule: "SV-242426r1043178_rule",
+            stig_id: "CNTR-K8-001480",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must enable client authentication to secure service.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "peer-client-cert-auth",
+                |v| v == Some("true"),
+                "default false: any peer is accepted",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242427",
+            rule: "SV-242427r1043178_rule",
+            stig_id: "CNTR-K8-001490",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have a key file for secure communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "key-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242428",
+            rule: "SV-242428r1043178_rule",
+            stig_id: "CNTR-K8-001500",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have a certificate for communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "cert-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242429",
+            rule: "SV-242429r1043178_rule",
+            stig_id: "CNTR-K8-001510",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have the SSL Certificate Authority set.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "etcd-cafile",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: etcd is not verified",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242430",
+            rule: "SV-242430r1043178_rule",
+            stig_id: "CNTR-K8-001520",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have a certificate for communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "etcd-certfile",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242431",
+            rule: "SV-242431r1043178_rule",
+            stig_id: "CNTR-K8-001530",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have a key file for secure communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "etcd-keyfile",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242432",
+            rule: "SV-242432r1043178_rule",
+            stig_id: "CNTR-K8-001540",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have peer-cert-file set for secure communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "peer-cert-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242433",
+            rule: "SV-242433r1043178_rule",
+            stig_id: "CNTR-K8-001550",
+            severity: Severity::CatII,
+            title: "Kubernetes etcd must have a peer-key-file set for secure communication.",
+            ccis: &["CCI-001184"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                ETCD,
+                "peer-key-file",
+                |v| v.is_some_and(|v| !v.is_empty()),
+                "not set: the component has nothing to present or check",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-245542",
+            rule: "SV-245542r961632_rule",
+            stig_id: "CNTR-K8-002620",
+            severity: Severity::CatI,
+            title: "Kubernetes API Server must disable basic authentication to protect information in transit.",
+            ccis: &["CCI-002448"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "basic-auth-file",
+                |v| v.is_none(),
+                "not set: no basic authentication",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-245543",
+            rule: "SV-245543r961632_rule",
+            stig_id: "CNTR-K8-002630",
+            severity: Severity::CatI,
+            title: "Kubernetes API Server must disable token authentication to protect information in transit.",
+            ccis: &["CCI-002448"],
+        },
+        judge: |s| {
+            flag(
+                s,
+                APISERVER,
+                "token-auth-file",
+                |v| v.is_none(),
+                "not set: no static tokens",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-245544",
+            rule: "SV-245544r961632_rule",
+            stig_id: "CNTR-K8-002640",
+            severity: Severity::CatI,
+            title: "Kubernetes endpoints must use approved organizational certificate and key pair to protect information in transit.",
+            ccis: &["CCI-002448"],
+        },
+        judge: |s| {
+            both(
+                s,
+                APISERVER,
+                ["kubelet-client-certificate", "kubelet-client-key"],
+            )
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -1850,6 +2318,12 @@ mod tests {
                         "--peer-auto-tls=false",
                         "--listen-client-urls=https://127.0.0.1:2379",
                         "--listen-peer-urls=https://127.0.0.1:2380",
+                        "--client-cert-auth=true",
+                        "--peer-client-cert-auth=true",
+                        "--cert-file=/etc/kubernetes/pki/etcd/server.crt",
+                        "--key-file=/etc/kubernetes/pki/etcd/server.key",
+                        "--peer-cert-file=/etc/kubernetes/pki/etcd/peer.crt",
+                        "--peer-key-file=/etc/kubernetes/pki/etcd/peer.key",
                     ],
                 ),
                 process(
@@ -1867,12 +2341,29 @@ mod tests {
                         "--audit-log-maxbackup=10",
                         "--audit-log-maxsize=100",
                         "--admission-control-config-file=/etc/tundra/admission.yaml",
+                        "--authorization-mode=Node,RBAC",
+                        "--secure-port=6443",
+                        "--client-ca-file=/etc/kubernetes/pki/ca.crt",
+                        "--tls-cert-file=/etc/kubernetes/pki/apiserver.crt",
+                        "--tls-private-key-file=/etc/kubernetes/pki/apiserver.key",
+                        "--etcd-cafile=/etc/kubernetes/pki/etcd/ca.crt",
+                        "--etcd-certfile=/etc/kubernetes/pki/apiserver-etcd-client.crt",
+                        "--etcd-keyfile=/etc/kubernetes/pki/apiserver-etcd-client.key",
+                        "--kubelet-client-certificate=/etc/kubernetes/pki/apiserver-kubelet-client.crt",
+                        "--kubelet-client-key=/etc/kubernetes/pki/apiserver-kubelet-client.key",
+                        "--tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
                     ],
                 ),
                 process(
                     12,
                     "kube-controller-manager",
-                    &["--bind-address=127.0.0.1", "--profiling=false", "--tls-min-version=VersionTLS13"],
+                    &[
+                        "--bind-address=127.0.0.1",
+                        "--profiling=false",
+                        "--tls-min-version=VersionTLS13",
+                        "--use-service-account-credentials=true",
+                        "--root-ca-file=/etc/kubernetes/pki/ca.crt",
+                    ],
                 ),
                 process(13, "kube-scheduler", &["--bind-address", "127.0.0.1", "--tls-min-version=VersionTLS13"]),
                 process(14, "kubelet", &["--config=/etc/kubelet/kubelet-config.yaml"]),
@@ -2427,6 +2918,56 @@ mod tests {
                 "{vuln}"
             );
         }
+    }
+
+    #[test]
+    fn the_components_flags_are_judged_as_the_stig_words_them() {
+        let mut snapshot = hardened();
+        let apiserver = snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "kube-apiserver")
+            .unwrap();
+        apiserver.args.retain(|a| {
+            !a.starts_with("--authorization-mode")
+                && !a.starts_with("--tls-private-key-file")
+                && !a.starts_with("--tls-cipher-suites")
+        });
+        apiserver
+            .args
+            .push("--authorization-mode=Node,RBAC,AlwaysAllow".into());
+        apiserver.args.push("--tls-cipher-suites=TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,TLS_RSA_WITH_AES_128_CBC_SHA".into());
+        apiserver
+            .args
+            .push("--token-auth-file=/etc/tokens.csv".into());
+        apiserver.args.push("--feature-gates=AllAlpha=true".into());
+        let etcd = snapshot
+            .processes
+            .iter_mut()
+            .find(|p| p.program == "etcd")
+            .unwrap();
+        etcd.args
+            .retain(|a| !a.starts_with("--peer-client-cert-auth"));
+        for vuln in [
+            "V-242382", "V-242418", "V-242422", "V-245543", "V-242400", "V-242426",
+        ] {
+            assert_eq!(
+                judged(&snapshot, vuln).status,
+                Status::NotMet,
+                "{vuln}: {}",
+                judged(&snapshot, vuln).evidence
+            );
+        }
+        assert!(
+            judged(&snapshot, "V-242422")
+                .evidence
+                .contains("--tls-private-key-file")
+        );
+        assert!(
+            judged(&snapshot, "V-242400")
+                .evidence
+                .contains("kube-apiserver")
+        );
     }
 
     #[test]
