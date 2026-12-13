@@ -393,8 +393,10 @@ _cluster-state container out:
         [ "$i" = 60 ] && { echo "  {{container}}: the cluster's policies were not bound, or CoreDNS not running, within two minutes"; exit 1; }
         sleep 2
     done
-    k get pods,services,replicationcontrollers,deployments,daemonsets,statefulsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,validatingadmissionpolicybindings,configmaps,clusterroles,clusterrolebindings \
-        --all-namespaces -o json \
+    # The server's own version (/version) goes among the items, kinded ServerVersion, for the version-skew check.
+    { k get pods,services,replicationcontrollers,deployments,daemonsets,statefulsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,validatingadmissionpolicybindings,configmaps,clusterroles,clusterrolebindings,nodes \
+        --all-namespaces -o json; k get --raw /version; } \
+        | jq -s '.[0].items += [.[1] + {kind: "ServerVersion"}] | .[0]' \
         | jq 'del(.items[].metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
               | .items |= map(if .kind == "ConfigMap"
                               then (.data |= (if . then with_entries(.value = "") else . end))

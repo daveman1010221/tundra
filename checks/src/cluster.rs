@@ -41,6 +41,17 @@ pub struct Cluster {
     pub cluster_role_bindings: Vec<Binding>,
     /// Each ConfigMap's keys, by name only (never a value): `<namespace>/<name>:<key>`.
     pub config_keys: Vec<String>,
+    /// Each node, with the version its kubelet reports.
+    pub nodes: Vec<NodeVersion>,
+    /// The API server's version, as it answered `/version` (`v1.37.1`), when the state carries it.
+    pub server_version: Option<String>,
+}
+
+/// A node, and the version its kubelet reports (`status.nodeInfo.kubeletVersion`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeVersion {
+    pub name: String,
+    pub kubelet: String,
 }
 
 /// A role: its name and its rules.
@@ -105,6 +116,8 @@ pub struct Pod {
     /// Every variable its containers are given as a literal value (`env` with `value`), by name only:
     /// `<container>:<variable>`.
     pub env_literals: Vec<String>,
+    /// The image each of its containers runs, as its spec names it (`docker.io/library/nginx:1.27`).
+    pub images: Vec<String>,
 }
 
 impl Pod {
@@ -166,6 +179,21 @@ pub fn parse(json: &str) -> Result<Cluster> {
                 });
                 continue;
             }
+            "Node" => {
+                cluster.nodes.push(NodeVersion {
+                    name: name.to_string(),
+                    kubelet: item["status"]["nodeInfo"]["kubeletVersion"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_string(),
+                });
+                continue;
+            }
+            // Not an object of the API's: the collector puts the server's `/version` among the items, so kinded.
+            "ServerVersion" => {
+                cluster.server_version = item["gitVersion"].as_str().map(str::to_string);
+                continue;
+            }
             "ConfigMap" => {
                 for key in item["data"]
                     .as_object()
@@ -220,6 +248,9 @@ fn pod(item: &Value, namespace: &str, name: &str) -> Pod {
     };
     for container in containers {
         let cname = container["name"].as_str().unwrap_or("");
+        if let Some(image) = container["image"].as_str() {
+            pod.images.push(image.to_string());
+        }
         for port in container["ports"].as_array().into_iter().flatten() {
             if let Some(host) = port["hostPort"].as_i64().filter(|p| *p != 0) {
                 pod.host_ports.push(host);

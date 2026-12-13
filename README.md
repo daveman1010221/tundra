@@ -157,7 +157,7 @@ range through that node, so pods reach each other directly, without NAT.
 ## Security
 
 `tundra-check` checks a running node against DISA's Kubernetes STIG and Tundra's own policy rules. It reads the node
-through `/proc` and runs nothing inside it. Today it covers 89 of the STIG's 92 rules and 10 of Tundra's own
+through `/proc` and runs nothing inside it. Today it covers 91 of the STIG's 92 rules and 10 of Tundra's own
 (`TUNDRA-001` to `TUNDRA-010`). Each finding is written for a person and for a program: its JSON names what is at fault
 (a file's mode or owner, a flag, a setting, a certificate, a cluster object) and who can remedy it (the node, the
 cluster, or only a new image), so an agent on the node can report it and propose a fix. A rule the STIG leaves to a person's judgement (V-274883,

@@ -74,6 +74,8 @@ pub struct Snapshot {
     pub listeners: Vec<Listener>,
     /// The ports the node's image registers (`/etc/tundra/ports.json`), or none when it carries no register.
     pub registered_ports: Option<Vec<RegisteredPort>>,
+    /// The binary the node's `kubectl` is, its symlinks followed inside the node, when it has one.
+    pub kubectl: Option<String>,
 }
 
 /// A socket listening in the node: its protocol (`tcp`, `udp`), address and port, and the process that holds it.

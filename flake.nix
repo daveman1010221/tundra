@@ -976,9 +976,10 @@
             - apiGroups: [admissionregistration.k8s.io]
               resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
               verbs: [get, list]
-            # Who may read Secrets (V-274884), and ConfigMaps' keys (V-274883); never a Secret itself.
+            # Who may read Secrets (V-274884), and ConfigMaps' keys (V-274883); never a Secret itself. Nodes, for each
+            # kubelet's version (V-242443).
             - apiGroups: [""]
-              resources: [configmaps]
+              resources: [configmaps, nodes]
               verbs: [get, list]
             - apiGroups: [rbac.authorization.k8s.io]
               resources: [clusterroles, clusterrolebindings]

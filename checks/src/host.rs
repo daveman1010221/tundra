@@ -156,6 +156,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
     });
     let (files, unreadable) = node_files(proc_root, pid, &processes, kubelet_config.as_ref());
     let listeners = listeners(proc_root, pid, &processes);
+    let kubectl = resolved(proc_root, pid, "/bin/kubectl");
     let registered_ports = fs::read_to_string(in_root(proc_root, pid, PORTS_REGISTER))
         .ok()
         .and_then(|text| registered_ports_from(&text));
@@ -200,6 +201,7 @@ pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
         unreadable,
         listeners,
         registered_ports,
+        kubectl,
     })
 }
 
@@ -434,6 +436,31 @@ fn node_files(
     walk(FileRole::Manifest, "/etc/kubernetes/manifests".to_string());
     walk(FileRole::Pki, "/etc/kubernetes/pki".to_string());
     (files, unreadable)
+}
+
+/// The file `path` is in the node, its symlinks followed there (each a path in the node, not the host), when it exists.
+fn resolved(proc_root: &Path, pid: u32, path: &str) -> Option<String> {
+    let mut path = path.to_string();
+    for _ in 0..16 {
+        match fs::read_link(in_root(proc_root, pid, &path)) {
+            Ok(target) => {
+                let target = target.to_string_lossy().into_owned();
+                path = if target.starts_with('/') {
+                    target
+                } else {
+                    let dir = Path::new(&path)
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    format!("{dir}/{target}")
+                };
+            }
+            Err(_) => break,
+        }
+    }
+    fs::symlink_metadata(in_root(proc_root, pid, &path))
+        .ok()
+        .map(|_| path)
 }
 
 /// Where the node's image registers the ports its components listen on.

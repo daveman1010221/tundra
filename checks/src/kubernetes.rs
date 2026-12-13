@@ -336,8 +336,12 @@ fn unseen(snapshot: &Snapshot) -> String {
 /// The Kubernetes version a component's binary was built as, from the binary it runs: Tundra's live in the Nix store
 /// as `kubernetes-<version>-<output>` (Go records no -ldflags in the build information, where the version is set).
 fn kubernetes_version(process: &crate::snapshot::Process) -> Option<String> {
-    let exe = process.exe.as_ref()?;
-    let rest = exe.split("-kubernetes-").nth(1)?;
+    version_in_path(process.exe.as_ref()?)
+}
+
+/// The Kubernetes version a binary's Nix store path names (`/nix/store/…-kubernetes-1.37.1-kubelet/bin/kubelet`).
+fn version_in_path(path: &str) -> Option<String> {
+    let rest = path.split("-kubernetes-").nth(1)?;
     let version: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -613,6 +617,33 @@ fn no_register() -> Judgement {
             path: crate::host::PORTS_REGISTER.to_string(),
         }],
     )
+}
+
+/// An image's repository and version: its digest, else its tag, else `latest` (`nginx` is `nginx:latest`).
+fn image_version(image: &str) -> (String, String) {
+    if let Some((repo, digest)) = image.split_once('@') {
+        return (repo.to_string(), digest.to_string());
+    }
+    let last = image.rfind('/').map_or(0, |i| i + 1);
+    match image[last..].rfind(':') {
+        Some(i) => (
+            image[..last + i].to_string(),
+            image[last + i + 1..].to_string(),
+        ),
+        None => (image.to_string(), "latest".to_string()),
+    }
+}
+
+/// How many minor versions `version` is older than `server` (negative when newer), when both are Kubernetes versions
+/// (`v1.37.1`) of the same major version.
+fn skew(server: &str, version: &str) -> Option<i64> {
+    let minor = |v: &str| -> Option<(i64, i64)> {
+        let mut parts = v.trim_start_matches('v').split(['.', '-', '+']);
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+    };
+    let (sm, sn) = minor(server)?;
+    let (vm, vn) = minor(version)?;
+    (sm == vm).then_some(sn - vn)
 }
 
 /// A cluster check given no cluster state.
@@ -3169,6 +3200,189 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242442",
+            rule: "SV-242442r1188293_rule",
+            stig_id: "CNTR-K8-002700",
+            severity: Severity::CatII,
+            title: "Kubernetes must remove old components after updated versions have been installed.",
+            ccis: &["CCI-002617"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            // Each image repository, the versions its pods run, and the pods that run each.
+            let mut repos: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, Vec<String>>,
+            > = Default::default();
+            for p in &cluster.pods {
+                for image in &p.images {
+                    let (repo, version) = image_version(image);
+                    repos
+                        .entry(repo)
+                        .or_default()
+                        .entry(version)
+                        .or_default()
+                        .push(p.at());
+                }
+            }
+            let several: Vec<(&String, &std::collections::BTreeMap<String, Vec<String>>)> = repos
+                .iter()
+                .filter(|(_, versions)| versions.len() > 1)
+                .collect();
+            if several.is_empty() {
+                return met(format!(
+                    "each of the {} images the cluster's pods run is in one version",
+                    repos.len()
+                ));
+            }
+            let said: Vec<String> = several
+                .iter()
+                .map(|(repo, versions)| {
+                    let each: Vec<String> = versions
+                        .iter()
+                        .map(|(v, pods)| format!("{v} ({})", listed(pods)))
+                        .collect();
+                    format!("{repo}: {}", each.join(", "))
+                })
+                .collect();
+            let pods: Vec<Subject> = several
+                .iter()
+                .flat_map(|(_, versions)| versions.values().flatten())
+                .map(|at| object_at(&at.replacen('/', "/Pod/", 1)))
+                .collect();
+            not_met(
+                format!(
+                    "images in more than one version (a rollout under way, or an old one left): {}",
+                    said.join("; ")
+                ),
+                pods,
+            )
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-242443",
+            rule: "SV-242443r1137649_rule",
+            stig_id: "CNTR-K8-002720",
+            severity: Severity::CatII,
+            title: "Kubernetes must contain the latest updates as authorized by IAVMs, CTOs, DTMs, and STIGs.",
+            ccis: &["CCI-002635"],
+        },
+        judge: |s| {
+            // The API server's version: this node's own, else what the cluster's state says it answered.
+            let server = s
+                .component(APISERVER)
+                .and_then(kubernetes_version)
+                .or_else(|| s.cluster.as_ref().and_then(|c| c.server_version.clone()));
+            let Some(server) = server else {
+                return not_applicable(
+                    "no API server on this node and no cluster state: the skew is judged against the API server's \
+                     version, where it runs or from the cluster's state"
+                        .to_string(),
+                );
+            };
+            let mut held = Vec::new();
+            let mut wrong = Vec::new();
+            let mut faults = Vec::new();
+            let mut judge = |what: String,
+                             version: &str,
+                             older: i64,
+                             newer: i64,
+                             fault: Subject| {
+                match skew(&server, version) {
+                    Some(d) if d <= older && -d <= newer => held.push(format!("{what} {version}")),
+                    _ => {
+                        wrong.push(format!(
+                            "{what} {version} (with the API server at {server}: up to {older} minor older, {newer} newer)"
+                        ));
+                        faults.push(fault);
+                    }
+                }
+            };
+            // The version-skew policy (kubernetes.io/releases/version-skew-policy, read 2026-12-13).
+            for (program, older) in [
+                (CONTROLLER_MANAGER, 1),
+                (SCHEDULER, 1),
+                (KUBELET, 3),
+                (KUBE_PROXY, 3),
+            ] {
+                if let Some(p) = s.component(program)
+                    && let Some(v) = kubernetes_version(p)
+                {
+                    judge(
+                        program.to_string(),
+                        &v,
+                        older,
+                        0,
+                        Subject::Program {
+                            program: program.to_string(),
+                            pid: Some(p.pid),
+                        },
+                    );
+                }
+            }
+            if let Some(path) = &s.kubectl
+                && let Some(v) = version_in_path(path)
+            {
+                judge(
+                    "kubectl".to_string(),
+                    &v,
+                    1,
+                    1,
+                    Subject::Program {
+                        program: path.clone(),
+                        pid: None,
+                    },
+                );
+            }
+            for node in s.cluster.iter().flat_map(|c| &c.nodes) {
+                judge(
+                    format!("node {}'s kubelet", node.name),
+                    &node.kubelet,
+                    3,
+                    0,
+                    Subject::Object {
+                        kind: "Node".into(),
+                        namespace: String::new(),
+                        name: node.name.clone(),
+                    },
+                );
+            }
+            // kube-proxy within three minor versions of the kubelet beside it, either way.
+            if let (Some(kubelet), Some(proxy)) = (
+                s.component(KUBELET).and_then(kubernetes_version),
+                s.component(KUBE_PROXY).and_then(kubernetes_version),
+            ) && !matches!(skew(&kubelet, &proxy), Some(d) if d.abs() <= 3)
+            {
+                wrong.push(format!(
+                    "kube-proxy {proxy} beside the kubelet {kubelet}: up to 3 minor apart"
+                ));
+                faults.push(Subject::Program {
+                    program: KUBE_PROXY.to_string(),
+                    pid: s.component(KUBE_PROXY).map(|p| p.pid),
+                });
+            }
+            if wrong.is_empty() {
+                met(format!(
+                    "within the version-skew policy of the API server at {server}: {}",
+                    if held.is_empty() {
+                        "nothing else here".to_string()
+                    } else {
+                        held.join(", ")
+                    }
+                ))
+            } else {
+                not_met(
+                    format!("past the version-skew policy: {}", wrong.join("; ")),
+                    faults,
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -3777,10 +3991,10 @@ mod tests {
     const HARDENED_CLUSTER: &str = r#"{"kind": "List", "items": [
         {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "coredns-1",
             "ownerReferences": [{"kind": "ReplicaSet", "name": "coredns-abc"}]},
-         "spec": {"containers": [{"name": "coredns", "ports": [{"containerPort": 53}]}]}},
+         "spec": {"containers": [{"name": "coredns", "image": "registry.k8s.io/coredns/coredns:v1.12.0", "ports": [{"containerPort": 53}]}]}},
         {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-1",
             "ownerReferences": [{"kind": "ReplicaSet", "name": "web-abc"}]},
-         "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 8080}],
+         "spec": {"containers": [{"name": "web", "image": "localhost:5000/web:1.0", "ports": [{"containerPort": 8080}],
             "env": [{"name": "MODE", "value": "prod"}],
             "volumeMounts": [{"name": "creds", "mountPath": "/run/creds"}]}]}},
         {"kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"}},
@@ -3810,6 +4024,7 @@ mod tests {
          "subjects": [{"kind": "Group", "name": "system:authenticated"}]},
         {"kind": "ConfigMap", "metadata": {"namespace": "kube-system", "name": "coredns"},
          "data": {"Corefile": "..."}},
+        {"kind": "Node", "metadata": {"name": "u7s-node"}, "status": {"nodeInfo": {"kubeletVersion": "v1.37.1"}}},
         {"kind": "ConfigMap", "metadata": {"namespace": "kube-system",
             "name": "kube-apiserver-legacy-service-account-token-tracking"},
          "data": {"since": "2026-12-13"}}
@@ -3830,7 +4045,10 @@ mod tests {
         {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}},
         {"kind": "Pod", "metadata": {"namespace": "app", "name": "api-1",
             "ownerReferences": [{"kind": "ReplicaSet"}]},
-         "spec": {"containers": [{"name": "api", "env": [{"name": "API_TOKEN", "value": "x"}, {"name": "MODE", "value": "prod"}]}]}},
+         "spec": {"containers": [{"name": "api", "image": "localhost:5000/web:1.1", "env": [{"name": "API_TOKEN", "value": "x"}, {"name": "MODE", "value": "prod"}]}]}},
+        {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-2",
+            "ownerReferences": [{"kind": "ReplicaSet"}]},
+         "spec": {"containers": [{"name": "web", "image": "localhost:5000/web:1.0"}]}},
         {"kind": "ConfigMap", "metadata": {"namespace": "app", "name": "db"},
          "data": {"db-password": "x", "host": "db"}},
         {"kind": "ClusterRole", "metadata": {"name": "secret-reader"},
@@ -4039,6 +4257,7 @@ mod tests {
             unreadable: vec![],
             listeners: hardened_listeners(),
             registered_ports: Some(hardened_register()),
+            kubectl: Some("/nix/store/0000-kubernetes-1.37.1/bin/kubectl".into()),
         }
     }
 
@@ -5025,6 +5244,155 @@ mod tests {
             let f = judged(&none, vuln);
             assert_eq!(f.status, Status::NotMet, "{vuln}");
             assert!(matches!(f.faults[0].subject, Subject::FileMissing { .. }));
+        }
+    }
+
+    #[test]
+    fn an_image_in_two_versions_is_named_with_its_pods() {
+        assert_eq!(judged(&hardened(), "V-242442").status, Status::Met);
+        let mut broken = hardened();
+        broken.cluster = Some(crate::cluster::parse(BROKEN_CLUSTER).unwrap());
+        let f = judged(&broken, "V-242442");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            f.evidence
+                .contains("localhost:5000/web: 1.0 (app/web-2), 1.1 (app/api-1)"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(f.faults.len(), 2);
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::ClusterHalf);
+        assert_eq!(
+            image_version("localhost:5000/web:1.0"),
+            ("localhost:5000/web".into(), "1.0".into())
+        );
+        assert_eq!(
+            image_version("localhost:5000/web"),
+            ("localhost:5000/web".into(), "latest".into())
+        );
+        assert_eq!(
+            image_version("nginx@sha256:ab"),
+            ("nginx".into(), "sha256:ab".into())
+        );
+        assert_eq!(
+            judged(
+                &{
+                    let mut s = hardened();
+                    s.cluster = None;
+                    s
+                },
+                "V-242442"
+            )
+            .status,
+            Status::NotApplicable
+        );
+    }
+
+    #[test]
+    fn versions_are_held_to_the_skew_policy_against_the_api_server() {
+        let hardened = hardened();
+        let f = judged(&hardened, "V-242443");
+        assert_eq!(f.status, Status::Met, "{}", f.evidence);
+        assert!(
+            f.evidence.contains("kubectl v1.37.1")
+                && f.evidence.contains("node u7s-node's kubelet v1.37.1"),
+            "{}",
+            f.evidence
+        );
+        let at = |program: &str, version: &str| {
+            let mut s = hardened.clone();
+            for p in &mut s.processes {
+                if p.program == program {
+                    p.exe = Some(format!(
+                        "/nix/store/0000-kubernetes-{version}-{program}/bin/{program}"
+                    ));
+                }
+            }
+            judged(&s, "V-242443")
+        };
+        assert_eq!(
+            at("kubelet", "1.34.2").status,
+            Status::Met,
+            "three minor older is allowed"
+        );
+        assert_eq!(
+            at("kubelet", "1.33.0").status,
+            Status::NotMet,
+            "four is not"
+        );
+        assert_eq!(
+            at("kubelet", "1.38.0").status,
+            Status::NotMet,
+            "never newer than the API server"
+        );
+        assert_eq!(at("kube-scheduler", "1.36.0").status, Status::Met);
+        let f = at("kube-scheduler", "1.35.0");
+        assert_eq!(
+            f.status,
+            Status::NotMet,
+            "the scheduler at most one minor older"
+        );
+        assert!(
+            matches!(&f.faults[0].subject, Subject::Program { program, .. } if program == "kube-scheduler")
+        );
+        let mut kubectl = hardened.clone();
+        kubectl.kubectl = Some("/nix/store/0000-kubernetes-1.39.0/bin/kubectl".into());
+        assert_eq!(
+            judged(&kubectl, "V-242443").status,
+            Status::NotMet,
+            "kubectl within one minor, either way"
+        );
+        kubectl.kubectl = Some("/nix/store/0000-kubernetes-1.38.0/bin/kubectl".into());
+        assert_eq!(judged(&kubectl, "V-242443").status, Status::Met);
+        // Another node's kubelet, from the cluster's state.
+        let mut old = hardened.clone();
+        let mut cluster = old.cluster.clone().unwrap();
+        cluster.nodes.push(crate::cluster::NodeVersion {
+            name: "w1".into(),
+            kubelet: "v1.33.4".into(),
+        });
+        old.cluster = Some(cluster);
+        let f = judged(&old, "V-242443");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            matches!(&f.faults[0].subject, Subject::Object { kind, name, .. } if kind == "Node" && name == "w1")
+        );
+        // A worker: no API server, so its own components are held to the server's version only through the state.
+        let mut worker = hardened.clone();
+        worker
+            .processes
+            .retain(|p| p.program == "kubelet" || p.program == "kube-proxy");
+        worker.cluster = None;
+        assert_eq!(judged(&worker, "V-242443").status, Status::NotApplicable);
+        let mut cluster = hardened.cluster.clone().unwrap();
+        cluster.server_version = Some("v1.37.1".into());
+        worker.cluster = Some(cluster);
+        assert_eq!(judged(&worker, "V-242443").status, Status::Met);
+        assert_eq!(skew("v1.37.1", "v1.36.9"), Some(1));
+        assert_eq!(
+            skew("v1.37.1", "v2.37.0"),
+            None,
+            "another major is no skew the policy allows"
+        );
+    }
+
+    proptest::proptest! {
+        /// The skew policy, for any versions: a kubelet is within it exactly when it is no newer than the API server and
+        /// at most three minor older; kubectl exactly when it is within one minor, either way.
+        #[test]
+        fn the_skew_policy_holds_for_any_versions(server in 20i64..60, kubelet in 20i64..60, kubectl in 20i64..60) {
+            let mut s = hardened();
+            for p in &mut s.processes {
+                p.exe = Some(format!("/nix/store/0000-kubernetes-1.{server}.0-{0}/bin/{0}", p.program));
+                if p.program == "kubelet" || p.program == "kube-proxy" {
+                    p.exe = Some(format!("/nix/store/0000-kubernetes-1.{kubelet}.0-{0}/bin/{0}", p.program));
+                }
+            }
+            s.kubectl = Some(format!("/nix/store/0000-kubernetes-1.{kubectl}.0/bin/kubectl"));
+            s.cluster = None;
+            let within = (0..=3).contains(&(server - kubelet)) && (server - kubectl).abs() <= 1;
+            let status = judged(&s, "V-242443").status;
+            proptest::prop_assert_eq!(status == Status::Met, within, "server 1.{} kubelet 1.{} kubectl 1.{}", server, kubelet, kubectl);
         }
     }
 
