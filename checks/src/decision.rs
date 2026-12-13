@@ -36,11 +36,12 @@ pub static DECISIONS: &[Decision] = &[
     Decision {
         id: "audit-secrets-at-metadata",
         rules: &["V-242403"],
-        reason: "Every request is recorded with its full bodies, except Secrets, service-account tokens and token \
-                 reviews, which are recorded at Metadata (who, what, when, the result): their bodies would carry the \
-                 secret into the record. The maintainer: a record never carries a secret in clear text, nor anything \
-                 that might contain one that has not been reasoned about; if a secret is ever useful to an audit, it \
-                 is carried sealed, never in the clear.",
+        reason: "Every request is recorded with who, when, from where, which verb on which object and the result \
+                 (Metadata); its bodies only for the kinds reasoned to carry no secret (BODIES_KEPT), never for \
+                 Secrets, tokens or token reviews, and not for ConfigMaps, workloads, Events, custom resources or \
+                 any kind not reasoned about. The maintainer: a record never carries a secret in clear text, nor \
+                 anything that might contain one that has not been reasoned about; if a secret is ever useful to an \
+                 audit, it is carried sealed, never in the clear.",
         settled: Settled::Decided { on: "2026-12-13" },
     },
     Decision {

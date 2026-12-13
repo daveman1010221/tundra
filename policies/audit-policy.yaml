@@ -1,0 +1,62 @@
+# The API server's audit policy (--audit-policy-file). Every request is recorded with who, when, from where, which verb on
+# which object, and the result (Metadata). Its bodies as well (RequestResponse) only for the kinds reasoned to carry no
+# secret: nothing that may hold one is recorded, decided by the maintainer, 2026-12-13 ("Any auditor who wants your actual
+# secrets is an idiot"), a written divergence from V-242403's letter (audit-secrets-at-metadata). A kind not listed,
+# a custom resource or a subresource included, is recorded at Metadata. The first rule that matches is the one used.
+# tundra-check holds the same list (BODIES_KEPT), and a test holds the two in step.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+rules:
+  # The secret itself, a token issued, a token checked: never a body, whatever is listed below.
+  - level: Metadata
+    resources:
+      - group: ""
+        resources: [secrets, serviceaccounts/token]
+      - group: authentication.k8s.io
+        resources: [tokenreviews]
+  # Kinds whose fields hold structure, names and public material, never a secret's value.
+  - level: RequestResponse
+    resources:
+      - group: ""
+        resources: [namespaces, nodes, services, endpoints, serviceaccounts, persistentvolumeclaims, limitranges,
+                    resourcequotas, componentstatuses, bindings]
+      - group: rbac.authorization.k8s.io
+        resources: [roles, rolebindings, clusterroles, clusterrolebindings]
+      - group: authorization.k8s.io
+        resources: [subjectaccessreviews, localsubjectaccessreviews, selfsubjectaccessreviews, selfsubjectrulesreviews]
+      - group: authentication.k8s.io
+        resources: [selfsubjectreviews]
+      - group: coordination.k8s.io
+        resources: [leases]
+      - group: scheduling.k8s.io
+        resources: [priorityclasses]
+      - group: node.k8s.io
+        resources: [runtimeclasses]
+      - group: policy
+        resources: [poddisruptionbudgets]
+      - group: discovery.k8s.io
+        resources: [endpointslices]
+      - group: networking.k8s.io
+        resources: [networkpolicies, ingressclasses, servicecidrs, ipaddresses]
+      - group: admissionregistration.k8s.io
+        resources: [validatingadmissionpolicies, validatingadmissionpolicybindings, mutatingadmissionpolicies,
+                    mutatingadmissionpolicybindings, validatingwebhookconfigurations, mutatingwebhookconfigurations]
+      - group: apiregistration.k8s.io
+        resources: [apiservices]
+      - group: apiextensions.k8s.io
+        resources: [customresourcedefinitions]
+      - group: flowcontrol.apiserver.k8s.io
+        resources: [flowschemas, prioritylevelconfigurations]
+      - group: storagemigration.k8s.io
+        resources: [storageversionmigrations]
+      - group: certificates.k8s.io
+        resources: [certificatesigningrequests, clustertrustbundles, podcertificaterequests]
+      - group: storage.k8s.io
+        resources: [csidrivers, csinodes, csistoragecapacities]
+      - group: resource.k8s.io
+        resources: [resourceslices, devicetaintrules]
+      - group: autoscaling
+        resources: [horizontalpodautoscalers]
+  # Everything else: ConfigMaps, pods and every workload, Events, storage with free-form parameters, Ingresses, custom
+  # resources, subresources (pods/exec among them), and any kind added later.
+  - level: Metadata

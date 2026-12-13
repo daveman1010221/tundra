@@ -608,22 +608,11 @@
         '';
 
         # A template: tundra-prepare writes it with the node's pod range at every start.
-        # The API server's audit policy (V-242403, V-242461): every request recorded with its request and response bodies,
-        # but Secrets, service-account tokens and token reviews at Metadata (who, what, when, the result), since their
-        # bodies would carry the secret into the record: a written divergence from the STIG's one RequestResponse rule.
-        # Carried in /etc/tundra, outside the /etc/kubernetes volume, so a new image's policy is the one read.
-        auditPolicy = pkgs.writeText "audit-policy.yaml" ''
-          apiVersion: audit.k8s.io/v1
-          kind: Policy
-          rules:
-            - level: Metadata
-              resources:
-                - group: ""
-                  resources: [secrets, serviceaccounts/token]
-                - group: authentication.k8s.io
-                  resources: [tokenreviews]
-            - level: RequestResponse
-        '';
+        # The API server's audit policy (V-242403, V-242461), in policies/audit-policy.yaml: every request recorded with
+        # who, what, when and the result, and its bodies only for the kinds reasoned to carry no secret, a written
+        # divergence from the STIG's one RequestResponse rule. Carried in /etc/tundra, outside the /etc/kubernetes
+        # volume, so a new image's policy is the one read.
+        auditPolicy = pkgs.writeText "audit-policy.yaml" (builtins.readFile ./policies/audit-policy.yaml);
 
         # Pod Security (V-254800): restricted enforced, audited and warned for every namespace that does not say
         # otherwise, nothing exempted by name. A namespace that cannot meet restricted is lowered by its own label, a

@@ -173,3 +173,39 @@ proptest! {
         prop_assert_eq!(check.run(&snapshot).status, if expected.is_empty() { Status::Met } else { Status::NotMet });
     }
 }
+
+proptest! {
+    /// Redaction never drops or alters who, when, which pod or the verb, whatever the command: either every argument
+    /// after the program is blanked and the event marked, exactly when the command looks secret, or nothing changes.
+    #[test]
+    fn redaction_keeps_the_record_and_blanks_all_or_nothing(
+        args in prop::collection::vec(prop_oneof![
+            "[a-z/._-]{1,10}",
+            Just("password".to_string()), Just("--token=x".to_string()), Just("-----BEGIN".to_string()),
+        ], 1..8)
+    ) {
+        use tundra_check::redact::{looks_secret, redact, BLANK, REDACTED};
+        let query: Vec<String> = args.iter().map(|a| format!("command={a}")).collect();
+        let mut event = serde_json::json!({
+            "user": {"username": "someone"}, "verb": "create", "requestReceivedTimestamp": "t",
+            "objectRef": {"resource": "pods", "subresource": "exec", "namespace": "ns", "name": "p"},
+            "requestURI": format!("/api/v1/namespaces/ns/pods/p/exec?{}&container=c", query.join("&")),
+        });
+        let before = event.clone();
+        let changed = redact(&mut event);
+        prop_assert_eq!(changed, looks_secret(&args.join(" ")));
+        for keep in ["user", "verb", "requestReceivedTimestamp", "objectRef"] {
+            prop_assert_eq!(&event[keep], &before[keep]);
+        }
+        if changed {
+            let uri = event["requestURI"].as_str().unwrap();
+            let blanks = format!("command={BLANK}");
+            prop_assert_eq!(uri.matches(&blanks).count(), args.len() - 1);
+            let program = format!("/api/v1/namespaces/ns/pods/p/exec?command={}", args[0]);
+            prop_assert!(uri.starts_with(&program), "the program stays: {}", uri);
+            prop_assert!(event["annotations"][REDACTED].is_string());
+        } else {
+            prop_assert_eq!(&event, &before);
+        }
+    }
+}

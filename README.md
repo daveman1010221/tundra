@@ -166,9 +166,11 @@ every rule, except 3 that diverge by decisions recorded with the checks (`checks
 
 - **V-242392, the kubelet's authorization:** `AlwaysAllow`, with no webhook. Anonymous access is off, and the kubelet
   accepts only client certificates from a CA of its own, which issues exactly one certificate: the API server's.
-- **V-242403, the audit policy:** every request is recorded with its full bodies, except Secrets, service-account
-  tokens and token reviews. Those are recorded at Metadata level, because their bodies would carry the secret into the
-  record, and a record never carries a secret.
+- **V-242403, the audit policy:** every request is recorded with who, when, from where, which verb on which object and
+  the result. Its bodies are kept only for the kinds reasoned to carry no secret (`policies/audit-policy.yaml`): roles
+  and bindings, Services, nodes, admission policies and the like. Secrets, tokens, ConfigMaps, workloads, Events and
+  custom resources are recorded without their bodies, because a record never carries a secret, nor anything that might
+  hold one that nobody has reasoned about.
 - **V-242451, the PKI owned by root:** every file is, except etcd's own two keys. The STIG contradicts itself here: it
   asks for etcd's files to be etcd's (V-242445) and for the PKI to be root's, which hold together only where etcd runs
   as root. etcd runs as its own user, so the keys it serves with are its own.
@@ -199,7 +201,10 @@ at the next run, with both keys kept meanwhile.
 
 **The audit log.** The API server writes it to a volume of its own, rotated at 100 MB, with 10 files kept for 30 days.
 At idle that holds about two days of records. Shipping the log off the node, for the full 30 days, is a job for the
-deployment above Tundra.
+deployment above Tundra. Before an event leaves the node, `tundra-check`'s library (`redact`) blanks an `exec` or
+`attach` command that looks like it carries a password, token, key or certificate (a request's URL is recorded at every
+level, and the command is in it), and marks the event. It never drops the event: a record dropped for looking secret
+would be a way to act unrecorded.
 
 **Admission.** Every policy runs inside the API server, as CEL; there are no webhooks.
 - **Pod Security** enforces `restricted` for every namespace by default, and exempts nothing by name.

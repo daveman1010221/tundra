@@ -207,22 +207,25 @@ test_secret_encrypted() {
     fi
 }
 
-# The API server's audit log, as the setup left it: the ConfigMap's creation recorded with who, what and its body; the
-# Secret's recorded too, but its value nowhere in the log, plain or base64 (Secrets at Metadata, by decision).
+# The API server's audit log, as the setup left it: every request recorded with who, what and when, and bodies only for
+# the kinds reasoned to carry no secret (policies/audit-policy.yaml). The ConfigMap's and the Secret's creations are
+# recorded, their values nowhere in the log, plain or base64; the Service's creation is recorded with its body.
 test_audit() {
-    local log=/var/log/kubernetes/audit/audit.log made="" secret_made="" body="" leaked=""
+    local log=/var/log/kubernetes/audit/audit.log made="" secret_made="" body="" leaked="" service=""
     for _ in $(seq 1 15); do
         made=$(podman exec "$control" grep -c "\"verb\":\"create\".*\"username\":\"kubernetes-admin\".*\"objectRef\":{\"resource\":\"configmaps\",\"namespace\":\"$ns\",\"name\":\"t-config\"" "$log" 2>/dev/null)
         [ "${made:-0}" -gt 0 ] && break
         sleep 2
     done
     secret_made=$(podman exec "$control" grep -c "\"verb\":\"create\".*\"objectRef\":{\"resource\":\"secrets\",\"namespace\":\"$ns\",\"name\":\"t-secret\"" "$log" 2>/dev/null)
+    service=$(podman exec "$control" grep "\"verb\":\"create\".*\"objectRef\":{\"resource\":\"services\",\"namespace\":\"$ns\",\"name\":\"server\"" "$log" 2>/dev/null | grep -c '"targetPort":8080')
     body=$(podman exec "$control" grep -c "hello-from-configmap" "$log" 2>/dev/null)
     leaked=$(podman exec "$control" grep -c -e "hello-from-secret" -e "aGVsbG8tZnJvbS1zZWNyZXQ" "$log" 2>/dev/null)
-    if [ "${made:-0}" -gt 0 ] && [ "${secret_made:-0}" -gt 0 ] && [ "${body:-0}" -gt 0 ] && [ "${leaked:-1}" = 0 ]; then
-        pass "the audit log records who did what to which object, and never a Secret's value"
+    if [ "${made:-0}" -gt 0 ] && [ "${secret_made:-0}" -gt 0 ] && [ "${service:-0}" -gt 0 ] \
+        && [ "${body:-1}" = 0 ] && [ "${leaked:-1}" = 0 ]; then
+        pass "the audit log records who did what to which object, bodies only where no secret can be, and never a value"
     else
-        fail "audit" "ConfigMap created: ${made:-none}, its body: ${body:-none}, Secret created: ${secret_made:-none}, Secret's value in the log: ${leaked:-unreadable}"
+        fail "audit" "ConfigMap created: ${made:-none}, its value: ${body:-unreadable}; Secret created: ${secret_made:-none}, its value: ${leaked:-unreadable}; Service with its body: ${service:-none}"
     fi
 }
 

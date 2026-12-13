@@ -129,7 +129,8 @@ pub struct AuditPolicy {
 pub struct AuditRule {
     /// `None`, `Metadata`, `Request` or `RequestResponse`.
     pub level: String,
-    /// The resources it names (`secrets`, `serviceaccounts/token`); empty for every resource.
+    /// The resources it names, as `kubectl api-resources` names them (`secrets`, `serviceaccounts/token`,
+    /// `tokenreviews.authentication.k8s.io`); empty for every resource.
     pub resources: Vec<String>,
     /// Whether it is narrowed otherwise: to users, groups, verbs, namespaces or non-resource URLs.
     pub narrowed: bool,

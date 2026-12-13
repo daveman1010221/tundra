@@ -517,8 +517,59 @@ fn listed(items: &[impl AsRef<str>]) -> String {
     }
 }
 
-/// The resources whose request and response bodies carry secrets: recorded at Metadata only, by decision.
-const SECRET_BEARING: &[&str] = &["secrets", "serviceaccounts/token", "tokenreviews"];
+/// The kinds whose bodies the audit log keeps: their fields hold structure, names and public material, never a
+/// secret's value (the maintainer, 2026-12-13). Every other kind, a custom resource or a subresource included, is
+/// recorded at Metadata. policies/audit-policy.yaml lists the same, and a test holds the two in step.
+pub const BODIES_KEPT: &[&str] = &[
+    "namespaces",
+    "nodes",
+    "services",
+    "endpoints",
+    "serviceaccounts",
+    "persistentvolumeclaims",
+    "limitranges",
+    "resourcequotas",
+    "componentstatuses",
+    "bindings",
+    "roles.rbac.authorization.k8s.io",
+    "rolebindings.rbac.authorization.k8s.io",
+    "clusterroles.rbac.authorization.k8s.io",
+    "clusterrolebindings.rbac.authorization.k8s.io",
+    "subjectaccessreviews.authorization.k8s.io",
+    "localsubjectaccessreviews.authorization.k8s.io",
+    "selfsubjectaccessreviews.authorization.k8s.io",
+    "selfsubjectrulesreviews.authorization.k8s.io",
+    "selfsubjectreviews.authentication.k8s.io",
+    "leases.coordination.k8s.io",
+    "priorityclasses.scheduling.k8s.io",
+    "runtimeclasses.node.k8s.io",
+    "poddisruptionbudgets.policy",
+    "endpointslices.discovery.k8s.io",
+    "networkpolicies.networking.k8s.io",
+    "ingressclasses.networking.k8s.io",
+    "servicecidrs.networking.k8s.io",
+    "ipaddresses.networking.k8s.io",
+    "validatingadmissionpolicies.admissionregistration.k8s.io",
+    "validatingadmissionpolicybindings.admissionregistration.k8s.io",
+    "mutatingadmissionpolicies.admissionregistration.k8s.io",
+    "mutatingadmissionpolicybindings.admissionregistration.k8s.io",
+    "validatingwebhookconfigurations.admissionregistration.k8s.io",
+    "mutatingwebhookconfigurations.admissionregistration.k8s.io",
+    "apiservices.apiregistration.k8s.io",
+    "customresourcedefinitions.apiextensions.k8s.io",
+    "flowschemas.flowcontrol.apiserver.k8s.io",
+    "prioritylevelconfigurations.flowcontrol.apiserver.k8s.io",
+    "storageversionmigrations.storagemigration.k8s.io",
+    "certificatesigningrequests.certificates.k8s.io",
+    "clustertrustbundles.certificates.k8s.io",
+    "podcertificaterequests.certificates.k8s.io",
+    "csidrivers.storage.k8s.io",
+    "csinodes.storage.k8s.io",
+    "csistoragecapacities.storage.k8s.io",
+    "resourceslices.resource.k8s.io",
+    "devicetaintrules.resource.k8s.io",
+    "horizontalpodautoscalers.autoscaling",
+];
 
 /// The API server's `name` flag, a number at least `least`.
 fn at_least(snapshot: &Snapshot, name: &str, least: u64, default: &str) -> Judgement {
@@ -1233,66 +1284,88 @@ static CHECKS: &[Check] = &[
                     [audit_setting(s)],
                 );
             };
-            if last.level != "RequestResponse" || !last.resources.is_empty() || last.narrowed {
+            let said = |r: &crate::snapshot::AuditRule| {
+                format!(
+                    "{} for {}{}",
+                    r.level,
+                    if r.resources.is_empty() {
+                        "every resource".to_string()
+                    } else {
+                        r.resources.join(", ")
+                    },
+                    if r.narrowed { ", narrowed" } else { "" }
+                )
+            };
+            // A request no rule matches is not recorded at all.
+            if !last.resources.is_empty() || last.narrowed {
                 return not_met(
                     format!(
-                        "the last rule is {} for {}, not RequestResponse for every request",
-                        last.level,
-                        if last.resources.is_empty() {
-                            "a narrowed set".to_string()
-                        } else {
-                            last.resources.join(", ")
-                        }
+                        "the last rule, {}, does not record every request",
+                        said(last)
                     ),
                     [audit_setting(s)],
                 );
             }
-            if earlier.is_empty() {
-                return met("every request recorded at RequestResponse".to_string());
-            }
-            let lowered: Vec<String> = earlier
-                .iter()
-                .filter(|r| {
-                    r.level != "Metadata"
-                        || r.narrowed
-                        || r.resources.is_empty()
-                        || r.resources
-                            .iter()
-                            .any(|x| !SECRET_BEARING.contains(&x.as_str()))
-                })
-                .map(|r| {
+            match last.level.as_str() {
+                // The STIG's letter: every request with its bodies, nothing lowered.
+                "RequestResponse" if earlier.iter().all(|r| r.level == "RequestResponse") => {
+                    met("every request recorded at RequestResponse".to_string())
+                }
+                // Bodies for every kind but those excepted: a kind not reasoned about keeps its bodies, which the
+                // decision refuses (a record never carries what might hold a secret).
+                "RequestResponse" => not_met(
                     format!(
-                        "{} for {}",
-                        r.level,
-                        if r.resources.is_empty() {
-                            "every resource".to_string()
-                        } else {
-                            r.resources.join(", ")
-                        }
-                    )
-                })
-                .collect();
-            if lowered.is_empty() {
-                let named: Vec<&str> = earlier
-                    .iter()
-                    .flat_map(|r| r.resources.iter().map(String::as_str))
-                    .collect();
-                diverges(
-                    format!(
-                        "every request recorded at RequestResponse, but {} at Metadata (who, what, when, the result): \
-                         by decision, a record never carries a secret, and their bodies would",
-                        named.join(", ")
-                    ),
-                    "audit-secrets-at-metadata",
-                )
-            } else {
-                not_met(
-                    format!(
-                        "recorded at less than RequestResponse: {}",
-                        lowered.join("; ")
+                        "bodies recorded for every kind not excepted ({}), kinds not reasoned about among them",
+                        earlier.iter().map(said).collect::<Vec<_>>().join("; ")
                     ),
                     [audit_setting(s)],
-                )
+                ),
+                // The decided shape: every request at Metadata, bodies only for the kinds reasoned to carry none.
+                "Metadata" => {
+                    let wrong: Vec<String> = earlier
+                        .iter()
+                        .filter(|r| match r.level.as_str() {
+                            "Metadata" => false,
+                            "RequestResponse" => {
+                                r.narrowed
+                                    || r.resources.is_empty()
+                                    || r.resources
+                                        .iter()
+                                        .any(|x| !BODIES_KEPT.contains(&x.as_str()))
+                            }
+                            _ => true,
+                        })
+                        .map(said)
+                        .collect();
+                    if wrong.is_empty() {
+                        let kept: usize = earlier
+                            .iter()
+                            .filter(|r| r.level == "RequestResponse")
+                            .map(|r| r.resources.len())
+                            .sum();
+                        diverges(
+                            format!(
+                                "every request recorded at Metadata (who, what, when, the result), and its bodies \
+                                 only for {kept} kinds reasoned to carry no secret: by decision, a record never carries \
+                                 what might hold one"
+                            ),
+                            "audit-secrets-at-metadata",
+                        )
+                    } else {
+                        not_met(
+                            format!(
+                                "recorded otherwise than decided (Metadata, or bodies for a kind reasoned to carry no \
+                                 secret): {}",
+                                wrong.join("; ")
+                            ),
+                            [audit_setting(s)],
+                        )
+                    }
+                }
+                _ => not_met(
+                    format!("the last rule records every request at {}", last.level),
+                    [audit_setting(s)],
+                ),
             }
         },
     },
@@ -3352,6 +3425,13 @@ static CHECKS: &[Check] = &[
 mod tests {
     use super::*;
     use crate::rule::Status;
+
+    /// The resources whose request and response bodies are the secret itself: never recorded with them.
+    const SECRET_BEARING: &[&str] = &[
+        "secrets",
+        "serviceaccounts/token",
+        "tokenreviews.authentication.k8s.io",
+    ];
     use crate::snapshot::Process;
 
     fn process(pid: u32, program: &str, args: &[&str]) -> Process {
@@ -3506,24 +3586,8 @@ mod tests {
 
     /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
     fn decided_policy() -> crate::snapshot::AuditPolicy {
-        crate::snapshot::AuditPolicy {
-            rules: vec![
-                crate::snapshot::AuditRule {
-                    level: "Metadata".into(),
-                    resources: vec![
-                        "secrets".into(),
-                        "serviceaccounts/token".into(),
-                        "tokenreviews".into(),
-                    ],
-                    narrowed: false,
-                },
-                crate::snapshot::AuditRule {
-                    level: "RequestResponse".into(),
-                    resources: vec![],
-                    narrowed: false,
-                },
-            ],
-        }
+        crate::host::audit_policy_from(include_str!("../../policies/audit-policy.yaml"))
+            .expect("policies/audit-policy.yaml reads as an audit policy")
     }
 
     fn fips_build() -> crate::gobuild::GoBuild {
@@ -4038,64 +4102,123 @@ mod tests {
             .run(snapshot)
     }
 
+    /// The policy as Tundra ships it is the decided one: secret-bearing kinds first at Metadata, bodies for exactly the
+    /// kinds reasoned to carry no secret, and everything else at Metadata. The file and BODIES_KEPT are one list.
     #[test]
-    fn the_audit_policy_is_met_by_the_stig_s_one_rule_and_a_divergence_only_for_secret_bearing_resources()
-     {
+    fn the_shipped_audit_policy_keeps_bodies_for_exactly_the_kinds_reasoned_to_carry_none() {
+        let policy = decided_policy();
+        assert_eq!(policy.rules.len(), 3, "{policy:?}");
+        let (first, kept, last) = (&policy.rules[0], &policy.rules[1], &policy.rules[2]);
+        assert_eq!(
+            (first.level.as_str(), first.resources.clone()),
+            (
+                "Metadata",
+                SECRET_BEARING.iter().map(|x| x.to_string()).collect()
+            )
+        );
+        let mut file: Vec<&str> = kept.resources.iter().map(String::as_str).collect();
+        let mut ours: Vec<&str> = BODIES_KEPT.to_vec();
+        file.sort();
+        ours.sort();
+        assert_eq!(file, ours, "policies/audit-policy.yaml and BODIES_KEPT");
+        assert_eq!(kept.level, "RequestResponse");
+        assert!(last.level == "Metadata" && last.resources.is_empty() && !last.narrowed);
+        for secret in SECRET_BEARING {
+            assert!(
+                !BODIES_KEPT.contains(secret),
+                "{secret} has its bodies kept"
+            );
+        }
+        for unreasoned in [
+            "configmaps",
+            "pods",
+            "deployments.apps",
+            "events",
+            "events.events.k8s.io",
+            "storageclasses.storage.k8s.io",
+            "persistentvolumes",
+            "ingresses.networking.k8s.io",
+            "gitrepositories.source.toolkit.fluxcd.io",
+            "pods/exec",
+        ] {
+            assert!(
+                !BODIES_KEPT.contains(&unreasoned),
+                "{unreasoned} may hold a secret, and has its bodies kept"
+            );
+        }
+    }
+
+    #[test]
+    fn the_audit_policy_is_met_by_the_stig_s_letter_divergent_as_decided_and_otherwise_not_met() {
         let mut snapshot = hardened();
         let finding = judged(&snapshot, "V-242403");
-        assert_eq!(finding.status, Status::Divergence);
+        assert_eq!(finding.status, Status::Divergence, "{}", finding.evidence);
+        assert_eq!(finding.decided, Some("audit-secrets-at-metadata"));
         assert!(
             finding
                 .evidence
-                .contains("secrets, serviceaccounts/token, tokenreviews at Metadata"),
+                .contains(&format!("{} kinds", BODIES_KEPT.len())),
             "{}",
             finding.evidence
         );
-        let catch_all = decided_policy().rules[1].clone();
-        snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
-            rules: vec![catch_all.clone()],
-        });
+        let rule = |level: &str, resources: &[&str], narrowed: bool| crate::snapshot::AuditRule {
+            level: level.into(),
+            resources: resources.iter().map(|r| r.to_string()).collect(),
+            narrowed,
+        };
+        let judge = |rules: Vec<crate::snapshot::AuditRule>| {
+            let mut s = hardened();
+            s.audit_policy = Some(crate::snapshot::AuditPolicy { rules });
+            judged(&s, "V-242403").status
+        };
         assert_eq!(
-            judged(&snapshot, "V-242403").status,
+            judge(vec![rule("RequestResponse", &[], false)]),
             Status::Met,
             "the STIG's own policy"
         );
-        // Lowering anything else, or dropping it, is not the decided divergence.
-        for earlier in [
-            crate::snapshot::AuditRule {
-                level: "Metadata".into(),
-                resources: vec!["configmaps".into()],
-                narrowed: false,
-            },
-            crate::snapshot::AuditRule {
-                level: "None".into(),
-                resources: vec!["secrets".into()],
-                narrowed: false,
-            },
-            crate::snapshot::AuditRule {
-                level: "Metadata".into(),
-                resources: vec![],
-                narrowed: true,
-            },
+        // The old shape: bodies for everything but secrets keeps the bodies of kinds not reasoned about.
+        assert_eq!(
+            judge(vec![
+                rule("Metadata", SECRET_BEARING, false),
+                rule("RequestResponse", &[], false)
+            ]),
+            Status::NotMet
+        );
+        // Bodies for a kind that may hold a secret, a rule that drops or records only requests, a narrowed last rule.
+        for wrong in [
+            vec![
+                rule("RequestResponse", &["configmaps"], false),
+                rule("Metadata", &[], false),
+            ],
+            vec![
+                rule(
+                    "RequestResponse",
+                    &["roles.rbac.authorization.k8s.io"],
+                    true,
+                ),
+                rule("Metadata", &[], false),
+            ],
+            vec![
+                rule("None", &["events"], false),
+                rule("Metadata", &[], false),
+            ],
+            vec![
+                rule("Request", &["pods"], false),
+                rule("Metadata", &[], false),
+            ],
+            vec![rule("Metadata", &[], true)],
+            vec![rule("None", &[], false)],
         ] {
-            snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
-                rules: vec![earlier.clone(), catch_all.clone()],
-            });
-            assert_eq!(
-                judged(&snapshot, "V-242403").status,
-                Status::NotMet,
-                "{earlier:?}"
-            );
+            assert_eq!(judge(wrong.clone()), Status::NotMet, "{wrong:?}");
         }
-        // A last rule that is not RequestResponse for everything records too little.
-        snapshot.audit_policy = Some(crate::snapshot::AuditPolicy {
-            rules: vec![crate::snapshot::AuditRule {
-                level: "Metadata".into(),
-                resources: vec![],
-                narrowed: false,
-            }],
-        });
-        assert_eq!(judged(&snapshot, "V-242403").status, Status::NotMet);
+        // Lowering more to Metadata stays within the decision.
+        assert_eq!(
+            judge(vec![
+                rule("Metadata", &["leases.coordination.k8s.io"], false),
+                rule("Metadata", &[], false)
+            ]),
+            Status::Divergence
+        );
         snapshot.audit_policy = None;
         assert_eq!(judged(&snapshot, "V-242403").status, Status::NotMet);
         assert_eq!(judged(&snapshot, "V-242461").status, Status::NotMet);

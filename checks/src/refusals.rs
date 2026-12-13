@@ -26,7 +26,9 @@ pub struct Refusal {
     pub resource: String,
     pub namespace: String,
     pub name: String,
-    /// The object's owner (`Job/pi`), for one a controller made: the workload, not the pod.
+    /// The object's owner (`Job/pi`), for one a controller made: the workload, not the pod. Read from the request's
+    /// body, so known only for a kind whose bodies the audit policy keeps; a pod's are not (policies/audit-policy.yaml),
+    /// and for a pod the user who asked (a controller's service account) is what names the workload's kind.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
     /// Whether the one who asked is one of the cluster's own components (a node's kubelet, the controller manager, a

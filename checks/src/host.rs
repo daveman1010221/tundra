@@ -250,7 +250,14 @@ fn encryption(file: &Path) -> Option<Encryption> {
 
 /// The audit policy at `file`: each rule's level, the resources it names, and whether it is narrowed otherwise.
 fn audit_policy(file: &Path) -> Option<AuditPolicy> {
-    let policy: serde_yaml::Value = serde_yaml::from_str(&fs::read_to_string(file).ok()?).ok()?;
+    audit_policy_from(&fs::read_to_string(file).ok()?)
+}
+
+/// An audit policy's rules from its text: each rule's level, the resources it names as `kubectl api-resources` names
+/// them (`secrets`, `serviceaccounts/token`, `roles.rbac.authorization.k8s.io`: the group's own, after the name), and
+/// whether it is narrowed otherwise.
+pub fn audit_policy_from(text: &str) -> Option<AuditPolicy> {
+    let policy: serde_yaml::Value = serde_yaml::from_str(text).ok()?;
     if policy.get("kind")?.as_str()? != "Policy" {
         return None;
     }
@@ -275,12 +282,20 @@ fn audit_policy(file: &Path) -> Option<AuditPolicy> {
                 .into_iter()
                 .flatten()
                 .flat_map(|group| {
+                    let name = group.get("group").and_then(|v| v.as_str()).unwrap_or("");
                     group
                         .get("resources")
                         .and_then(|v| v.as_sequence())
                         .into_iter()
                         .flatten()
-                        .filter_map(|r| r.as_str().map(str::to_string))
+                        .filter_map(|r| r.as_str())
+                        .map(|r| {
+                            if name.is_empty() {
+                                r.to_string()
+                            } else {
+                                format!("{r}.{name}")
+                            }
+                        })
                         .collect::<Vec<_>>()
                 })
                 .collect(),
