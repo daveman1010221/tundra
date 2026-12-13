@@ -38,10 +38,10 @@ pub static DECISIONS: &[Decision] = &[
         rules: &["V-242403"],
         reason: "Every request is recorded with its full bodies, except Secrets, service-account tokens and token \
                  reviews, which are recorded at Metadata (who, what, when, the result): their bodies would carry the \
-                 secret into the record, and a record never carries a secret.",
-        settled: Settled::ForReview {
-            since: "2026-12-11",
-        },
+                 secret into the record. The maintainer: a record never carries a secret in clear text, nor anything \
+                 that might contain one that has not been reasoned about; if a secret is ever useful to an audit, it \
+                 is carried sealed, never in the clear.",
+        settled: Settled::Decided { on: "2026-12-13" },
     },
     Decision {
         id: "etcd-owns-its-keys",
