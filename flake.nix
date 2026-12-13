@@ -1120,6 +1120,13 @@
             - apiGroups: [admissionregistration.k8s.io]
               resources: [validatingadmissionpolicies, validatingadmissionpolicybindings]
               verbs: [get, list]
+            # Who may read Secrets (V-274884), and ConfigMaps' keys (V-274883); never a Secret itself.
+            - apiGroups: [""]
+              resources: [configmaps]
+              verbs: [get, list]
+            - apiGroups: [rbac.authorization.k8s.io]
+              resources: [clusterroles, clusterrolebindings]
+              verbs: [get, list]
           ---
           apiVersion: rbac.authorization.k8s.io/v1
           kind: ClusterRoleBinding

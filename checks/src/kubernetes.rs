@@ -8,7 +8,7 @@ use serde_yaml::Value;
 
 use crate::duration;
 use crate::rule::{
-    Finding, Judgement, Rule, Severity, Subject, diverges, met, not_applicable, not_met,
+    Finding, Judgement, Rule, Severity, Subject, diverges, for_review, met, not_applicable, not_met,
 };
 use crate::snapshot::{FileRole, Snapshot};
 
@@ -466,6 +466,37 @@ fn etcd_key_files(snapshot: &Snapshot) -> Vec<&str> {
                 .find_map(|a| a.strip_prefix(&format!("--{flag}=")[..]))
         })
         .collect()
+}
+
+/// Who may read Secrets across the cluster by need: the cluster's own components and its administrators. The groups
+/// every identity is in (`system:authenticated`, `system:serviceaccounts`) and anyone else are named.
+fn own_secret_reader(subject: &crate::cluster::BindingSubject) -> bool {
+    match subject.kind.as_str() {
+        "Group" => ["system:masters", "tundra:cluster-admins"].contains(&subject.name.as_str()),
+        "User" => subject.name == "system:kube-controller-manager",
+        "ServiceAccount" => subject.namespace == "kube-system",
+        _ => false,
+    }
+}
+
+/// Whether a key or variable looks like one a secret is kept under: words a person would judge, not values (never
+/// read). Only the key's own name counts, the part after its last `:` (`<namespace>/<name>:<key>`,
+/// `<container>:<variable>`), so that a ConfigMap named for tokens (the API server's
+/// `kube-apiserver-legacy-service-account-token-tracking`) is not judged by its name.
+fn looks_secret(at: &str) -> bool {
+    let name = at.rsplit(':').next().unwrap_or(at);
+    let name = name.to_ascii_lowercase().replace(['-', '_', '.'], "");
+    [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "apikey",
+        "privatekey",
+        "credential",
+    ]
+    .iter()
+    .any(|word| name.contains(word))
 }
 
 /// A cluster check given no cluster state.
@@ -2745,6 +2776,166 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-274882",
+            rule: "SV-274882r1137640_rule",
+            stig_id: "CNTR-K8-001162",
+            severity: Severity::CatI,
+            title: "Kubernetes Secrets must be encrypted at rest.",
+            ccis: &["CCI-000213"],
+        },
+        judge: |s| {
+            let Some(apiserver) = s.component(APISERVER) else {
+                return not_applicable("this node runs no API server".to_string());
+            };
+            let Some(path) = apiserver
+                .flags()
+                .get("encryption-provider-config")
+                .map(str::to_string)
+            else {
+                return not_met(
+                    "the API server has no --encryption-provider-config: Secrets are stored as they are".to_string(),
+                    [flag_of(s, APISERVER, "encryption-provider-config")],
+                );
+            };
+            let Some(encryption) = &s.encryption else {
+                return not_met(
+                    format!("{path} names no provider for Secrets"),
+                    [setting(APISERVER, &path, "resources", None)],
+                );
+            };
+            match encryption.providers.first().map(String::as_str) {
+                Some("identity") | None => not_met(
+                    format!("{path}: Secrets are written by identity, unencrypted"),
+                    [setting(
+                        APISERVER,
+                        &path,
+                        "resources.providers",
+                        encryption.providers.first().cloned(),
+                    )],
+                ),
+                Some(first) => met(format!(
+                    "{path}: Secrets are written by {first}, not identity"
+                )),
+            }
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-274883",
+            rule: "SV-274883r1107239_rule",
+            stig_id: "CNTR-K8-001161",
+            severity: Severity::CatI,
+            title: "Sensitive information must be stored using Kubernetes Secrets or an external Secret store provider.",
+            ccis: &["CCI-004062"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let keys: Vec<&String> = cluster
+                .config_keys
+                .iter()
+                .filter(|k| looks_secret(k))
+                .collect();
+            let literals: Vec<String> = cluster
+                .pods
+                .iter()
+                .flat_map(|p| {
+                    p.env_literals
+                        .iter()
+                        .filter(|v| looks_secret(v))
+                        .map(move |v| format!("{}:{v}", p.at()))
+                })
+                .collect();
+            let mut said: Vec<String> = keys.iter().map(|k| format!("ConfigMap key {k}")).collect();
+            said.extend(literals.iter().map(|v| format!("literal variable {v}")));
+            let evidence = if said.is_empty() {
+                format!(
+                    "no ConfigMap key of {} and no literal variable of {} pods is named like a secret (names only are read)",
+                    cluster.config_keys.len(),
+                    cluster.pods.len()
+                )
+            } else {
+                format!(
+                    "named like a secret, for a person to judge: {}",
+                    listed(&said)
+                )
+            };
+            let config_map = |k: &String| {
+                let at = k.split(':').next().unwrap_or("");
+                object_at(&at.replacen('/', "/ConfigMap/", 1))
+            };
+            let pods = cluster
+                .pods
+                .iter()
+                .filter(|p| p.env_literals.iter().any(|v| looks_secret(v)))
+                .map(pod);
+            for_review(evidence, keys.iter().map(|k| config_map(k)).chain(pods))
+        },
+    },
+    Check {
+        rule: Rule {
+            vuln: "V-274884",
+            rule: "SV-274884r1107245_rule",
+            stig_id: "CNTR-K8-001163",
+            severity: Severity::CatII,
+            title: "Kubernetes must limit Secret access on a need-to-know basis.",
+            ccis: &["CCI-002476"],
+        },
+        judge: |s| {
+            let Some(cluster) = &s.cluster else {
+                return no_cluster();
+            };
+            let readers: Vec<&str> = cluster
+                .cluster_roles
+                .iter()
+                .filter(|r| r.rules.iter().any(crate::cluster::RoleRule::reads_secrets))
+                .map(|r| r.name.as_str())
+                .collect();
+            let mut granted = Vec::new();
+            let mut at = Vec::new();
+            for binding in cluster
+                .cluster_role_bindings
+                .iter()
+                .filter(|b| readers.contains(&b.role.as_str()))
+            {
+                let others: Vec<String> = binding
+                    .subjects
+                    .iter()
+                    .filter(|subject| !own_secret_reader(subject))
+                    .map(|subject| match subject.kind.as_str() {
+                        "ServiceAccount" => {
+                            format!("ServiceAccount {}/{}", subject.namespace, subject.name)
+                        }
+                        kind => format!("{kind} {}", subject.name),
+                    })
+                    .collect();
+                if !others.is_empty() {
+                    granted.push(format!(
+                        "{} ({}): {}",
+                        binding.name,
+                        binding.role,
+                        others.join(", ")
+                    ));
+                    at.push(object_at(&format!("/ClusterRoleBinding/{}", binding.name)));
+                }
+            }
+            if granted.is_empty() {
+                met(format!(
+                    "of {} ClusterRoles that read Secrets, each is bound cluster-wide only to the cluster's own \
+                     components and its administrators",
+                    readers.len()
+                ))
+            } else {
+                not_met(
+                    format!("Secrets readable cluster-wide by: {}", listed(&granted)),
+                    at,
+                )
+            }
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "TUNDRA-001",
             rule: "TUNDRA-001",
             stig_id: "tundra policy",
@@ -3257,7 +3448,33 @@ mod tests {
         {"kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"}},
         {"kind": "Service", "metadata": {"namespace": "kube-system", "name": "kube-dns"}},
         {"kind": "ValidatingAdmissionPolicyBinding", "metadata": {"name": "tundra-system-namespace-components"},
-         "spec": {"policyName": "tundra-system-namespace-components"}}
+         "spec": {"policyName": "tundra-system-namespace-components"}},
+        {"kind": "ClusterRole", "metadata": {"name": "cluster-admin"},
+         "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]},
+        {"kind": "ClusterRole", "metadata": {"name": "system:kube-controller-manager"},
+         "rules": [{"apiGroups": [""], "resources": ["secrets", "serviceaccounts"], "verbs": ["get", "list", "watch"]}]},
+        {"kind": "ClusterRole", "metadata": {"name": "view"},
+         "rules": [{"apiGroups": [""], "resources": ["pods", "configmaps"], "verbs": ["get", "list", "watch"]}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "cluster-admin"},
+         "roleRef": {"name": "cluster-admin"},
+         "subjects": [{"kind": "Group", "name": "system:masters"}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "tundra:cluster-admins"},
+         "roleRef": {"name": "cluster-admin"},
+         "subjects": [{"kind": "Group", "name": "tundra:cluster-admins"}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "system:kube-controller-manager"},
+         "roleRef": {"name": "system:kube-controller-manager"},
+         "subjects": [{"kind": "User", "name": "system:kube-controller-manager"}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "system:controller:expand-controller"},
+         "roleRef": {"name": "system:kube-controller-manager"},
+         "subjects": [{"kind": "ServiceAccount", "name": "expand-controller", "namespace": "kube-system"}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "viewers"},
+         "roleRef": {"name": "view"},
+         "subjects": [{"kind": "Group", "name": "system:authenticated"}]},
+        {"kind": "ConfigMap", "metadata": {"namespace": "kube-system", "name": "coredns"},
+         "data": {"Corefile": "..."}},
+        {"kind": "ConfigMap", "metadata": {"namespace": "kube-system",
+            "name": "kube-apiserver-legacy-service-account-token-tracking"},
+         "data": {"since": "2026-12-13"}}
     ]}"#;
 
     /// A cluster that breaks each of the cluster's checks: a stray pod in default and a Deployment in kube-public, a
@@ -3272,7 +3489,19 @@ mod tests {
             "envFrom": [{"secretRef": {"name": "all"}}]}]}},
         {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "by-hand"},
          "spec": {"containers": [{"name": "c"}]}},
-        {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}}
+        {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}},
+        {"kind": "Pod", "metadata": {"namespace": "app", "name": "api-1",
+            "ownerReferences": [{"kind": "ReplicaSet"}]},
+         "spec": {"containers": [{"name": "api", "env": [{"name": "API_TOKEN", "value": "x"}, {"name": "MODE", "value": "prod"}]}]}},
+        {"kind": "ConfigMap", "metadata": {"namespace": "app", "name": "db"},
+         "data": {"db-password": "x", "host": "db"}},
+        {"kind": "ClusterRole", "metadata": {"name": "secret-reader"},
+         "rules": [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["list"]}]},
+        {"kind": "ClusterRoleBinding", "metadata": {"name": "everyone-reads-secrets"},
+         "roleRef": {"name": "secret-reader"},
+         "subjects": [{"kind": "Group", "name": "system:authenticated"},
+                      {"kind": "ServiceAccount", "name": "web", "namespace": "app"},
+                      {"kind": "Group", "name": "system:masters"}]}
         ]}"#;
 
     /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
@@ -4279,6 +4508,54 @@ mod tests {
             "{}",
             f.evidence
         );
+    }
+
+    #[test]
+    fn secrets_are_read_only_by_need_and_secret_looking_names_go_to_a_person() {
+        let hardened = hardened();
+        for vuln in ["V-274882", "V-274883", "V-274884"] {
+            let f = judged(&hardened, vuln);
+            assert_eq!(f.status, Status::Met, "{vuln}: {}", f.evidence);
+        }
+        let mut broken = hardened.clone();
+        broken.cluster = Some(crate::cluster::parse(BROKEN_CLUSTER).unwrap());
+        let f = judged(&broken, "V-274884");
+        assert_eq!(f.status, Status::NotMet);
+        assert!(
+            f.evidence.contains("Group system:authenticated")
+                && f.evidence.contains("ServiceAccount app/web")
+                && !f.evidence.contains("system:masters"),
+            "{}",
+            f.evidence
+        );
+        assert_eq!(
+            f.faults[0].subject,
+            Subject::Object {
+                kind: "ClusterRoleBinding".into(),
+                namespace: "".into(),
+                name: "everyone-reads-secrets".into()
+            }
+        );
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::ClusterHalf);
+
+        let f = judged(&broken, "V-274883");
+        assert_eq!(f.status, Status::Review, "{}", f.evidence);
+        assert!(
+            f.evidence.contains("app/db:db-password")
+                && f.evidence.contains("app/api-1:api:API_TOKEN"),
+            "{}",
+            f.evidence
+        );
+        assert!(
+            !f.evidence.contains("host") && !f.evidence.contains("MODE"),
+            "only names like a secret: {}",
+            f.evidence
+        );
+        assert_eq!(f.faults.len(), 2);
+
+        let mut identity = hardened.clone();
+        identity.encryption.as_mut().unwrap().providers = vec!["identity".into(), "aesgcm".into()];
+        assert_eq!(judged(&identity, "V-274882").status, Status::NotMet);
     }
 
     #[test]

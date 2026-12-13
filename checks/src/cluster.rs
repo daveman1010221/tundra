@@ -35,6 +35,57 @@ pub struct Cluster {
     pub in_empty_namespaces: Vec<String>,
     /// The admission policies bound in the cluster, by name.
     pub bound_policies: Vec<String>,
+    /// The cluster's ClusterRoles, each with its rules.
+    pub cluster_roles: Vec<Role>,
+    /// The cluster's ClusterRoleBindings.
+    pub cluster_role_bindings: Vec<Binding>,
+    /// Each ConfigMap's keys, by name only (never a value): `<namespace>/<name>:<key>`.
+    pub config_keys: Vec<String>,
+}
+
+/// A role: its name and its rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    pub rules: Vec<RoleRule>,
+}
+
+/// One rule of a role: what it allows on which resources of which API groups.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleRule {
+    pub api_groups: Vec<String>,
+    pub resources: Vec<String>,
+    pub verbs: Vec<String>,
+}
+
+impl RoleRule {
+    /// Whether the rule lets its subjects read Secrets (get, list or watch them; `*` counts).
+    pub fn reads_secrets(&self) -> bool {
+        let any = |list: &[String], wanted: &[&str]| {
+            list.iter()
+                .any(|x| x == "*" || wanted.contains(&x.as_str()))
+        };
+        any(&self.api_groups, &[""])
+            && any(&self.resources, &["secrets"])
+            && any(&self.verbs, &["get", "list", "watch"])
+    }
+}
+
+/// A binding: its name, the role it binds, and to whom.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Binding {
+    pub name: String,
+    /// The ClusterRole it binds.
+    pub role: String,
+    pub subjects: Vec<BindingSubject>,
+}
+
+/// Whom a binding binds: a `User`, a `Group` or a `ServiceAccount` (with its namespace).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BindingSubject {
+    pub kind: String,
+    pub name: String,
+    pub namespace: String,
 }
 
 /// A pod, as the checks need it.
@@ -51,6 +102,9 @@ pub struct Pod {
     pub env_secrets: Vec<String>,
     /// Its `k8s-app` label, which the dashboard's pods carry (`kubernetes-dashboard`).
     pub k8s_app: Option<String>,
+    /// Every variable its containers are given as a literal value (`env` with `value`), by name only:
+    /// `<container>:<variable>`.
+    pub env_literals: Vec<String>,
 }
 
 impl Pod {
@@ -71,6 +125,62 @@ pub fn parse(json: &str) -> Result<Cluster> {
         let kind = item["kind"].as_str().unwrap_or("");
         let namespace = item["metadata"]["namespace"].as_str().unwrap_or("");
         let name = item["metadata"]["name"].as_str().unwrap_or("");
+        let names = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        };
+        match kind {
+            "ClusterRole" => {
+                cluster.cluster_roles.push(Role {
+                    name: name.to_string(),
+                    rules: item["rules"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|r| RoleRule {
+                            api_groups: names(&r["apiGroups"]),
+                            resources: names(&r["resources"]),
+                            verbs: names(&r["verbs"]),
+                        })
+                        .collect(),
+                });
+                continue;
+            }
+            "ClusterRoleBinding" => {
+                cluster.cluster_role_bindings.push(Binding {
+                    name: name.to_string(),
+                    role: item["roleRef"]["name"].as_str().unwrap_or("").to_string(),
+                    subjects: item["subjects"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|s| BindingSubject {
+                            kind: s["kind"].as_str().unwrap_or("").to_string(),
+                            name: s["name"].as_str().unwrap_or("").to_string(),
+                            namespace: s["namespace"].as_str().unwrap_or("").to_string(),
+                        })
+                        .collect(),
+                });
+                continue;
+            }
+            "ConfigMap" => {
+                for key in item["data"]
+                    .as_object()
+                    .into_iter()
+                    .chain(item["binaryData"].as_object())
+                    .flat_map(|m| m.keys())
+                {
+                    cluster
+                        .config_keys
+                        .push(format!("{namespace}/{name}:{key}"));
+                }
+                continue;
+            }
+            _ => {}
+        }
         if kind == "ValidatingAdmissionPolicyBinding" {
             if let Some(policy) = item["spec"]["policyName"].as_str() {
                 cluster.bound_policies.push(policy.to_string());
@@ -116,9 +226,12 @@ fn pod(item: &Value, namespace: &str, name: &str) -> Pod {
             }
         }
         for env in container["env"].as_array().into_iter().flatten() {
+            let variable = env["name"].as_str().unwrap_or("");
             if !env["valueFrom"]["secretKeyRef"].is_null() {
-                pod.env_secrets
-                    .push(format!("{cname}:{}", env["name"].as_str().unwrap_or("")));
+                pod.env_secrets.push(format!("{cname}:{variable}"));
+            }
+            if env["value"].is_string() {
+                pod.env_literals.push(format!("{cname}:{variable}"));
             }
         }
         if container["envFrom"]

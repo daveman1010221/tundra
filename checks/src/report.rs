@@ -19,6 +19,7 @@ pub fn text(findings: &[Finding]) -> String {
             Status::NotMet => "NOT MET",
             Status::NotApplicable => "n/a",
             Status::Divergence => "divergence",
+            Status::Review => "review",
         };
         let _ = writeln!(
             out,
@@ -32,11 +33,12 @@ pub fn text(findings: &[Finding]) -> String {
     let count = |s: Status| findings.iter().filter(|f| f.status == s).count();
     let _ = writeln!(
         out,
-        "\n{} met, {} not met, {} divergence, {} not applicable",
+        "\n{} met, {} not met, {} divergence, {} not applicable, {} for review",
         count(Status::Met),
         count(Status::NotMet),
         count(Status::Divergence),
-        count(Status::NotApplicable)
+        count(Status::NotApplicable),
+        count(Status::Review)
     );
     out
 }

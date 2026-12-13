@@ -342,8 +342,10 @@ _settle control +nodes:
     echo "  {{control}} did not settle in three minutes; still waiting for: $(IFS=';'; echo "${waiting[*]}")"; exit 1
 
 # The cluster's state for tundra-check's cluster checks (--cluster), read on <container> as tundra:check, the read-only
-# identity tundra-pki issues (pods, workloads, Services and admission policy bindings, never a Secret), once the bootstrap
-# has bound its policies and CoreDNS runs. Two minutes at most.
+# identity tundra-pki issues (pods, workloads, Services, admission policy bindings, ConfigMaps and cluster RBAC, never a
+# Secret), once the bootstrap has bound its policies and CoreDNS runs. Two minutes at most. No value is written, only
+# names: a ConfigMap's values, a variable's literal value and kubectl's copy of what was applied are blanked first, so
+# the record never carries a secret put where it should not be (the checks judge names, V-274883).
 _cluster-state container out:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -356,8 +358,15 @@ _cluster-state container out:
         [ "$i" = 60 ] && { echo "  {{container}}: the cluster's policies were not bound, or CoreDNS not running, within two minutes"; exit 1; }
         sleep 2
     done
-    k get pods,services,replicationcontrollers,deployments,daemonsets,statefulsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,validatingadmissionpolicybindings \
-        --all-namespaces -o json > {{out}}
+    k get pods,services,replicationcontrollers,deployments,daemonsets,statefulsets,replicasets,jobs,cronjobs,horizontalpodautoscalers,validatingadmissionpolicybindings,configmaps,clusterroles,clusterrolebindings \
+        --all-namespaces -o json \
+        | jq 'del(.items[].metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"])
+              | .items |= map(if .kind == "ConfigMap"
+                              then (.data |= (if . then with_entries(.value = "") else . end))
+                                 | (.binaryData |= (if . then with_entries(.value = "") else . end))
+                              else . end)
+              | walk(if type == "object" and has("name") and (.value | type) == "string" then .value = "" else . end)' \
+        > {{out}}
 
 # ── private bootstrap steps ──────────────────────────────────────────────────
 

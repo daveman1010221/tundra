@@ -39,6 +39,9 @@ pub enum Status {
     /// The rule's letter is not met, by a decision written down with its reason: the evidence gives the reason, and
     /// what the check verified the divergence rests on.
     Divergence,
+    /// The rule asks for a person's judgement (the STIG's own check is a manual review): the finding names what to
+    /// look at, and fails nothing.
+    Review,
 }
 
 /// A check's finding: the rule, what it found, and the evidence for it, in words a reviewer can follow back to state;
@@ -80,6 +83,18 @@ pub fn not_applicable(evidence: String) -> Judgement {
 pub fn not_met(evidence: String, at_fault: impl IntoIterator<Item = Subject>) -> Judgement {
     let faults = at_fault.into_iter().map(Fault::new).collect();
     judgement(Status::NotMet, evidence, faults, None)
+}
+
+/// The rule asks a person to judge what is `to_look_at`, named as faults are, so the agent can report them; with
+/// nothing to look at, the rule is met.
+pub fn for_review(evidence: String, to_look_at: impl IntoIterator<Item = Subject>) -> Judgement {
+    let faults: Vec<Fault> = to_look_at.into_iter().map(Fault::new).collect();
+    let status = if faults.is_empty() {
+        Status::Met
+    } else {
+        Status::Review
+    };
+    judgement(status, evidence, faults, None)
 }
 
 /// The rule's letter is not met, by the decision `id` (in [`crate::decision::DECISIONS`]).
