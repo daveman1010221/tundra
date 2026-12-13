@@ -10,6 +10,7 @@
 
 pub mod certificate;
 pub mod cluster;
+pub mod decision;
 pub mod duration;
 pub mod flags;
 pub mod gobuild;
@@ -20,7 +21,7 @@ pub mod rule;
 pub mod snapshot;
 
 pub use certificate::Certificate;
-pub use rule::{Finding, Rule, Severity, Status};
+pub use rule::{Fault, Finding, Judgement, Remedy, Rule, Severity, Status, Subject};
 pub use snapshot::{
     AuditPolicy, AuditRule, Encryption, FileRole, NodeFile, PkiFile, PodSecurityDefaults, Process,
     Snapshot,

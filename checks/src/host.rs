@@ -346,7 +346,7 @@ fn node_files(
     if let Some(path) = flag_of("kube-proxy", "kubeconfig") {
         wanted.push((FileRole::KubeProxyKubeconfig, path));
     }
-    for conf in ["admin.conf", "scheduler.conf", "controller-manager.conf"] {
+    for conf in crate::kubernetes::CONTROL_PLANE_KUBECONFIGS {
         wanted.push((
             FileRole::ControlPlaneKubeconfig,
             format!("/etc/kubernetes/{conf}"),

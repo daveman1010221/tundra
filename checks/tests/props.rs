@@ -4,7 +4,7 @@
 use proptest::prelude::*;
 use tundra_check::flags::Flags;
 use tundra_check::kubernetes::checks;
-use tundra_check::{PkiFile, Process, Snapshot, Status};
+use tundra_check::{FileRole, NodeFile, PkiFile, Process, Remedy, Snapshot, Status, Subject};
 
 fn flag_name() -> impl Strategy<Value = String> {
     "[a-z][a-z0-9-]{0,20}"
@@ -76,6 +76,33 @@ proptest! {
         let check = checks().iter().find(|c| c.rule.vuln == "V-242467").unwrap();
         let expected = if modes.iter().all(|m| m & !0o600 == 0) { Status::Met } else { Status::NotMet };
         prop_assert_eq!(check.run(&snapshot).status, expected);
+    }
+
+    /// A file's remedy only tightens: for any modes etcd's data has, each file the rule names is proposed a mode with
+    /// no bit the file lacks, within the rule, and for the node half to apply; the rule is met exactly when none is
+    /// named.
+    #[test]
+    fn a_file_s_remedy_only_tightens(files in prop::collection::vec((0u32..0o10000, any::<bool>()), 1..6)) {
+        let snapshot = Snapshot {
+            processes: vec![Process {
+                pid: 1, program: "etcd".into(), args: vec!["--data-dir=/var/lib/etcd".into()], go_build: None, exe: None,
+            }],
+            files: files.iter().enumerate().map(|(i, (mode, dir))| NodeFile {
+                role: FileRole::EtcdData, path: format!("/var/lib/etcd/f{i}"), mode: *mode, uid: 0, gid: 0, dir: *dir,
+            }).collect(),
+            ..Default::default()
+        };
+        let finding = checks().iter().find(|c| c.rule.vuln == "V-242459").unwrap().run(&snapshot);
+        for fault in &finding.faults {
+            let Subject::FileMode { found, wanted, path } = &fault.subject else {
+                return Err(TestCaseError::fail(format!("not a file's mode: {:?}", fault.subject)));
+            };
+            let dir = snapshot.files.iter().find(|f| &f.path == path).unwrap().dir;
+            prop_assert_eq!(wanted & !found, 0, "a bit the file lacks");
+            prop_assert_eq!(wanted & !if dir { 0o755 } else { 0o644 }, 0, "beyond the rule");
+            prop_assert_eq!(fault.remedy, Remedy::NodeHalf);
+        }
+        prop_assert_eq!(finding.status == Status::Met, finding.faults.is_empty());
     }
 
     /// Renewal is judged by the clock: a certificate is past half its life exactly when more than half of it has gone.

@@ -157,8 +157,11 @@ range through that node, so pods reach each other directly, without NAT.
 ## Security
 
 `tundra-check` checks a running node against DISA's Kubernetes STIG and Tundra's own policy rules. It reads the node
-through `/proc` and runs nothing inside it. Today it covers 35 of the STIG's rules and 9 of Tundra's own
-(`TUNDRA-001` to `TUNDRA-009`). A hardened single node meets all of them, except 2 that diverge by decision:
+through `/proc` and runs nothing inside it. Today it covers 81 of the STIG's 92 rules and 9 of Tundra's own
+(`TUNDRA-001` to `TUNDRA-009`). Each finding is written for a person and for a program: its JSON names what is at fault
+(a file's mode or owner, a flag, a setting, a certificate, a cluster object) and who can remedy it (the node, the
+cluster, or only a new image), so an agent on the node can report it and propose a fix. A hardened single node meets
+every rule, except 2 that diverge by decisions recorded with the checks (`checks/src/decision.rs`):
 
 - **V-242392, the kubelet's authorization:** `AlwaysAllow`, with no webhook. Anonymous access is off, and the kubelet
   accepts only client certificates from a CA of its own, which issues exactly one certificate: the API server's.

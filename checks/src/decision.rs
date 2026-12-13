@@ -1,0 +1,51 @@
+//! Tundra's decisions to diverge from a rule's letter, as data: a finding of divergence names one by its id, so the
+//! report, the checklist and an authorization package read the reason from here, never from a check's prose.
+
+use serde::Serialize;
+
+/// Who settled a decision, and when; or that it is proposed and awaits review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Settled {
+    /// Decided by the maintainer, on the date given (ISO 8601).
+    Decided { on: &'static str },
+    /// Proposed, in force, and awaiting the maintainer's review.
+    ForReview { since: &'static str },
+}
+
+/// A decision to diverge from a rule's letter.
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    pub id: &'static str,
+    /// The rules it diverges from.
+    pub rules: &'static [&'static str],
+    /// What is done instead, and why that serves the rule's intent.
+    pub reason: &'static str,
+    pub settled: Settled,
+}
+
+pub static DECISIONS: &[Decision] = &[
+    Decision {
+        id: "kubelet-authorization-own-ca",
+        rules: &["V-242392"],
+        reason: "The kubelet authorizes with AlwaysAllow and no webhook. Anonymous access is off, and it accepts only \
+                 client certificates from a CA of its own, which issues exactly one certificate: the API server's. Who \
+                 may reach a kubelet is decided by RBAC at the API server, and no one is granted nodes/proxy.",
+        settled: Settled::Decided { on: "2026-12-11" },
+    },
+    Decision {
+        id: "audit-secrets-at-metadata",
+        rules: &["V-242403"],
+        reason: "Every request is recorded with its full bodies, except Secrets, service-account tokens and token \
+                 reviews, which are recorded at Metadata (who, what, when, the result): their bodies would carry the \
+                 secret into the record, and a record never carries a secret.",
+        settled: Settled::ForReview {
+            since: "2026-12-11",
+        },
+    },
+];
+
+/// The decision with `id`.
+pub fn decision(id: &str) -> Option<&'static Decision> {
+    DECISIONS.iter().find(|d| d.id == id)
+}

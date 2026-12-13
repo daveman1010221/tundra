@@ -7,22 +7,31 @@
 use serde_yaml::Value;
 
 use crate::duration;
-use crate::rule::{Finding, Rule, Severity, Status};
+use crate::rule::{
+    Finding, Judgement, Rule, Severity, Subject, diverges, met, not_applicable, not_met,
+};
 use crate::snapshot::{FileRole, Snapshot};
 
 /// A rule and how it is judged.
 pub struct Check {
     pub rule: Rule,
-    pub judge: fn(&Snapshot) -> (Status, String),
+    pub judge: fn(&Snapshot) -> Judgement,
 }
 
 impl Check {
     pub fn run(&'static self, snapshot: &Snapshot) -> Finding {
-        let (status, evidence) = (self.judge)(snapshot);
+        let Judgement {
+            status,
+            evidence,
+            faults,
+            decided,
+        } = (self.judge)(snapshot);
         Finding {
             rule: &self.rule,
             status,
             evidence,
+            faults,
+            decided,
         }
     }
 }
@@ -44,6 +53,10 @@ const ETCD: &str = "etcd";
 const KUBELET: &str = "kubelet";
 const KUBE_PROXY: &str = "kube-proxy";
 
+/// The control plane's kubeconfigs, in `/etc/kubernetes` (V-242446, V-242460).
+pub const CONTROL_PLANE_KUBECONFIGS: [&str; 3] =
+    ["admin.conf", "scheduler.conf", "controller-manager.conf"];
+
 /// `program`'s flag `name`, judged by `ok` on its value (`None` when not given); not applicable when the node does not
 /// run `program`.
 fn flag(
@@ -52,12 +65,9 @@ fn flag(
     name: &str,
     ok: impl Fn(Option<&str>) -> bool,
     default: &str,
-) -> (Status, String) {
+) -> Judgement {
     let Some(process) = snapshot.component(program) else {
-        return (
-            Status::NotApplicable,
-            format!("this node runs no {program}"),
-        );
+        return not_applicable(format!("this node runs no {program}"));
     };
     let flags = process.flags();
     let value = flags.get(name);
@@ -68,14 +78,18 @@ fn flag(
             process.pid
         ),
     };
-    (
-        if ok(value) {
-            Status::Met
-        } else {
-            Status::NotMet
-        },
-        said,
-    )
+    if ok(value) {
+        met(said)
+    } else {
+        not_met(
+            said,
+            [Subject::Flag {
+                program: program.to_string(),
+                name: name.to_string(),
+                found: value.map(str::to_string),
+            }],
+        )
+    }
 }
 
 fn tls_min_at_least_1_2(value: Option<&str>) -> bool {
@@ -95,35 +109,33 @@ fn setting_text(value: Option<&Value>) -> String {
 }
 
 /// The kubelet, and its configuration file; not applicable when the node runs no kubelet.
-fn kubelet(snapshot: &Snapshot) -> Result<crate::flags::Flags, (Status, String)> {
+fn kubelet(snapshot: &Snapshot) -> Result<crate::flags::Flags, Judgement> {
     match snapshot.component(KUBELET) {
         Some(p) => Ok(p.flags()),
-        None => Err((
-            Status::NotApplicable,
-            "this node runs no kubelet".to_string(),
-        )),
+        None => Err(not_applicable("this node runs no kubelet".to_string())),
     }
 }
 
 /// A kubelet flag the STIG forbids, because its configuration file must say it instead.
-fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<(Status, String)> {
+fn forbidden_kubelet_flag(flags: &crate::flags::Flags, name: &str) -> Option<Judgement> {
     flags.get(name).map(|v| {
-        (
-            Status::NotMet,
+        not_met(
             format!(
                 "the kubelet runs with --{name}={v}; the setting belongs in its configuration file"
             ),
+            [Subject::Flag {
+                program: KUBELET.to_string(),
+                name: name.to_string(),
+                found: Some(v.to_string()),
+            }],
         )
     })
 }
 
 /// `program`'s `names` flags, each set and not empty: a certificate and its key, given together or not at all.
-fn both(snapshot: &Snapshot, program: &str, names: [&str; 2]) -> (Status, String) {
+fn both(snapshot: &Snapshot, program: &str, names: [&str; 2]) -> Judgement {
     let Some(process) = snapshot.component(program) else {
-        return (
-            Status::NotApplicable,
-            format!("this node runs no {program}"),
-        );
+        return not_applicable(format!("this node runs no {program}"));
     };
     let flags = process.flags();
     let missing: Vec<&str> = names
@@ -131,16 +143,17 @@ fn both(snapshot: &Snapshot, program: &str, names: [&str; 2]) -> (Status, String
         .filter(|n| flags.get(n).is_none_or(str::is_empty))
         .collect();
     if missing.is_empty() {
-        (
-            Status::Met,
-            names
-                .map(|n| format!("--{n}={}", flags.get(n).unwrap_or("")))
-                .join(" "),
-        )
+        met(names
+            .map(|n| format!("--{n}={}", flags.get(n).unwrap_or("")))
+            .join(" "))
     } else {
-        (
-            Status::NotMet,
+        not_met(
             format!("{program} runs without --{}", missing.join(", --")),
+            missing.iter().map(|n| Subject::Flag {
+                program: program.to_string(),
+                name: n.to_string(),
+                found: flags.get(n).map(str::to_string),
+            }),
         )
     }
 }
@@ -161,12 +174,9 @@ fn modes(
     roles: &[crate::snapshot::FileRole],
     program: &str,
     what: &str,
-) -> (Status, String) {
+) -> Judgement {
     if snapshot.component(program).is_none() {
-        return (
-            Status::NotApplicable,
-            format!("this node runs no {program}"),
-        );
+        return not_applicable(format!("this node runs no {program}"));
     }
     let files: Vec<&crate::snapshot::NodeFile> = snapshot
         .files
@@ -174,9 +184,9 @@ fn modes(
         .filter(|f| roles.contains(&f.role))
         .collect();
     if files.is_empty() {
-        return (
-            Status::NotMet,
+        return not_met(
             format!("{what}: not found where the component says it is"),
+            expected_files(snapshot, roles),
         );
     }
     let loose: Vec<String> = files
@@ -195,23 +205,68 @@ fn modes(
         } else {
             String::new()
         };
-        (Status::Met, format!("{what}: {}{more}", shown.join(", ")))
+        met(format!("{what}: {}{more}", shown.join(", ")))
     } else {
-        (
-            Status::NotMet,
+        not_met(
             format!("{what} more permissive than 644: {}", listed(&loose)),
+            files
+                .iter()
+                .filter(|f| !within(f))
+                .map(|f| Subject::FileMode {
+                    path: f.path.clone(),
+                    found: f.mode,
+                    wanted: f.mode & if f.dir { 0o755 } else { 0o644 },
+                }),
         )
     }
 }
 
+/// What is at fault when the files of `roles` are not found: each file a component names that the node does not have
+/// (the control plane's kubeconfigs are at fixed paths); where the component names none, the flag or setting that
+/// should name it.
+fn expected_files(snapshot: &Snapshot, roles: &[FileRole]) -> Vec<Subject> {
+    let missing = |path: String| Subject::FileMissing { path };
+    let by_flag = |program: &str, name: &str| match snapshot
+        .component(program)
+        .and_then(|p| p.flags().get(name).map(str::to_string))
+    {
+        Some(path) => missing(path),
+        None => flag_of(snapshot, program, name),
+    };
+    roles
+        .iter()
+        .flat_map(|role| match role {
+            FileRole::KubeletConfig => vec![by_flag(KUBELET, "config")],
+            FileRole::KubeletKubeconfig => vec![by_flag(KUBELET, "kubeconfig")],
+            FileRole::KubeProxyKubeconfig => vec![by_flag(KUBE_PROXY, "kubeconfig")],
+            FileRole::EtcdData => vec![by_flag(ETCD, "data-dir")],
+            FileRole::KubeletClientCa => {
+                let key = ["authentication", "x509", "clientCAFile"];
+                match snapshot
+                    .kubelet_setting(&key)
+                    .and_then(Value::as_str)
+                    .filter(|p| !p.is_empty())
+                {
+                    Some(path) => vec![missing(path.to_string())],
+                    None => vec![kubelet_setting(snapshot, &key)],
+                }
+            }
+            FileRole::ControlPlaneKubeconfig => CONTROL_PLANE_KUBECONFIGS
+                .iter()
+                .map(|c| format!("/etc/kubernetes/{c}"))
+                .filter(|path| !snapshot.files.iter().any(|f| &f.path == path))
+                .map(missing)
+                .collect(),
+            FileRole::Manifest | FileRole::Pki => Vec::new(),
+        })
+        .collect()
+}
+
 /// The files of `roles` on a node that runs `program`, each owned by the node's root (`root:root` as the node sees
 /// it: uid and gid 0 in its user namespace, on a rootless node the unprivileged host user that runs it).
-fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> (Status, String) {
+fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> Judgement {
     if snapshot.component(program).is_none() {
-        return (
-            Status::NotApplicable,
-            format!("this node runs no {program}"),
-        );
+        return not_applicable(format!("this node runs no {program}"));
     }
     let files: Vec<&crate::snapshot::NodeFile> = snapshot
         .files
@@ -220,14 +275,13 @@ fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> 
         .collect();
     if files.is_empty() {
         if roles == [FileRole::Manifest] {
-            return (
-                Status::NotApplicable,
+            return not_applicable(
                 "no static pod manifests: the kubelet runs none (V-242397)".to_string(),
             );
         }
-        return (
-            Status::NotMet,
+        return not_met(
             format!("{what}: not found where the component says it is"),
+            expected_files(snapshot, roles),
         );
     }
     let others: Vec<String> = files
@@ -240,17 +294,21 @@ fn owned(snapshot: &Snapshot, roles: &[FileRole], program: &str, what: &str) -> 
         .map(|u| format!(", host uid {u}"))
         .unwrap_or_default();
     if others.is_empty() {
-        (
-            Status::Met,
-            format!(
-                "{what}: {} files, each root:root in the node (uid 0 in its user namespace{host})",
-                files.len()
-            ),
-        )
+        met(format!(
+            "{what}: {} files, each root:root in the node (uid 0 in its user namespace{host})",
+            files.len()
+        ))
     } else {
-        (
-            Status::NotMet,
+        not_met(
             format!("{what} not root:root: {}", listed(&others)),
+            files
+                .iter()
+                .filter(|f| f.uid != 0 || f.gid != 0)
+                .map(|f| Subject::FileOwner {
+                    path: f.path.clone(),
+                    uid: f.uid,
+                    gid: f.gid,
+                }),
         )
     }
 }
@@ -267,10 +325,109 @@ fn kubernetes_version(process: &crate::snapshot::Process) -> Option<String> {
     (version.split('.').count() == 3).then(|| format!("v{version}"))
 }
 
+/// The kubelet's configuration setting at `key`, as found, at fault.
+fn kubelet_setting(snapshot: &Snapshot, key: &[&str]) -> Subject {
+    let file = snapshot
+        .component(KUBELET)
+        .and_then(|k| k.flags().get("config").map(str::to_string))
+        .unwrap_or_default();
+    let found = snapshot.kubelet_setting(key).map(|v| setting_text(Some(v)));
+    setting(KUBELET, &file, &key.join("."), found)
+}
+
+/// A setting in `program`'s configuration `file`, at fault.
+fn setting(program: &str, file: &str, key: &str, found: Option<String>) -> Subject {
+    Subject::Setting {
+        program: program.to_string(),
+        file: file.to_string(),
+        key: key.to_string(),
+        found,
+    }
+}
+
+/// The API server's audit policy, at fault.
+fn audit_setting(snapshot: &Snapshot) -> Subject {
+    let file = snapshot
+        .component(APISERVER)
+        .and_then(|a| a.flags().get("audit-policy-file").map(str::to_string))
+        .unwrap_or_default();
+    setting(APISERVER, &file, "rules", None)
+}
+
+/// `program`'s flag `name`, as found, at fault.
+fn flag_of(snapshot: &Snapshot, program: &str, name: &str) -> Subject {
+    Subject::Flag {
+        program: program.to_string(),
+        name: name.to_string(),
+        found: snapshot
+            .component(program)
+            .and_then(|p| p.flags().get(name).map(str::to_string)),
+    }
+}
+
+/// A cluster object, from `<namespace>/<kind>/<name>`, at fault.
+fn object_at(at: &str) -> Subject {
+    let mut parts = at.splitn(3, '/');
+    let (namespace, kind, name) = (
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+        parts.next().unwrap_or(""),
+    );
+    Subject::Object {
+        kind: kind.to_string(),
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+    }
+}
+
+/// A pod, at fault.
+fn pod(pod: &crate::cluster::Pod) -> Subject {
+    Subject::Object {
+        kind: "Pod".to_string(),
+        namespace: pod.namespace.clone(),
+        name: pod.name.clone(),
+    }
+}
+
+/// The kubelet's serving certificate, at fault: the file its configuration names.
+fn kubelet_serving(snapshot: &Snapshot) -> Subject {
+    Subject::Certificate {
+        path: snapshot
+            .kubelet_setting(&["tlsCertFile"])
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    }
+}
+
+/// What a check found wrong, each in words and as what is at fault: the words joined by `separator`.
+fn said(faults: &[(String, Vec<Subject>)], separator: &str) -> String {
+    faults
+        .iter()
+        .map(|(words, _)| words.as_str())
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// Whether a Go build runs in FIPS mode by default.
+fn fips_mode(build: &crate::gobuild::GoBuild) -> bool {
+    build
+        .setting("DefaultGODEBUG")
+        .unwrap_or("")
+        .split(',')
+        .any(|d| d == "fips140=on" || d == "fips140=only")
+}
+
+/// Whether a Go program is built with a certified FIPS module, in FIPS mode by default.
+fn fips_built(process: &crate::snapshot::Process) -> bool {
+    process.go_build.as_ref().is_some_and(|b| {
+        CERTIFIED_FIPS_MODULES.contains(&b.setting("GOFIPS140").unwrap_or("unset")) && fips_mode(b)
+    })
+}
+
 /// A cluster check given no cluster state.
-fn no_cluster() -> (Status, String) {
-    (
-        Status::NotApplicable,
+fn no_cluster() -> Judgement {
+    not_applicable(
         "no cluster state was given (--cluster): the cluster's checks judge what its API answered"
             .to_string(),
     )
@@ -290,7 +447,7 @@ fn listed(items: &[impl AsRef<str>]) -> String {
 const SECRET_BEARING: &[&str] = &["secrets", "serviceaccounts/token", "tokenreviews"];
 
 /// The API server's `name` flag, a number at least `least`.
-fn at_least(snapshot: &Snapshot, name: &str, least: u64, default: &str) -> (Status, String) {
+fn at_least(snapshot: &Snapshot, name: &str, least: u64, default: &str) -> Judgement {
     flag(
         snapshot,
         APISERVER,
@@ -342,17 +499,14 @@ fn leaf_certificates(snapshot: &Snapshot) -> Vec<(&str, &crate::certificate::Cer
 pub const KUBELET_SERVING_CA: &str = "kubelet-serving-ca";
 
 /// Every file under the node's PKI with the extension `ext` is no more permissive than `allowed`.
-fn pki_modes(snapshot: &Snapshot, ext: &str, allowed: u32) -> (Status, String) {
+fn pki_modes(snapshot: &Snapshot, ext: &str, allowed: u32) -> Judgement {
     let files: Vec<_> = snapshot
         .pki
         .iter()
         .filter(|f| f.path.ends_with(ext))
         .collect();
     if files.is_empty() {
-        return (
-            Status::NotApplicable,
-            format!("this node has no {ext} files in its PKI"),
-        );
+        return not_applicable(format!("this node has no {ext} files in its PKI"));
     }
     let loose: Vec<String> = files
         .iter()
@@ -360,18 +514,22 @@ fn pki_modes(snapshot: &Snapshot, ext: &str, allowed: u32) -> (Status, String) {
         .map(|f| format!("{} {:o}", f.path, f.mode))
         .collect();
     if loose.is_empty() {
-        (
-            Status::Met,
-            format!(
-                "all {} {ext} files are {:o} or tighter",
-                files.len(),
-                allowed
-            ),
-        )
+        met(format!(
+            "all {} {ext} files are {:o} or tighter",
+            files.len(),
+            allowed
+        ))
     } else {
-        (
-            Status::NotMet,
+        not_met(
             format!("more permissive than {:o}: {}", allowed, loose.join(", ")),
+            files
+                .iter()
+                .filter(|f| f.mode & !allowed != 0)
+                .map(|f| Subject::FileMode {
+                    path: f.path.clone(),
+                    found: f.mode,
+                    wanted: f.mode & allowed,
+                }),
         )
     }
 }
@@ -528,15 +686,14 @@ static CHECKS: &[Check] = &[
                 return found;
             }
             match s.kubelet_setting(&["readOnlyPort"]) {
-                None => (
-                    Status::Met,
+                None => met(
                     "readOnlyPort is not set: 0 for a kubelet given a configuration file"
                         .to_string(),
                 ),
-                Some(v) if v.as_u64() == Some(0) => (Status::Met, "readOnlyPort: 0".to_string()),
-                Some(v) => (
-                    Status::NotMet,
+                Some(v) if v.as_u64() == Some(0) => met("readOnlyPort: 0".to_string()),
+                Some(v) => not_met(
                     format!("readOnlyPort: {}", setting_text(Some(v))),
+                    [kubelet_setting(s, &["readOnlyPort"])],
                 ),
             }
         },
@@ -583,8 +740,14 @@ static CHECKS: &[Check] = &[
                 setting_text(enabled)
             );
             match enabled.and_then(Value::as_bool) {
-                Some(false) => (Status::Met, said),
-                _ => (Status::NotMet, said),
+                Some(false) => met(said),
+                _ => not_met(
+                    said,
+                    [kubelet_setting(
+                        s,
+                        &["authentication", "anonymous", "enabled"],
+                    )],
+                ),
             }
         },
     },
@@ -631,28 +794,30 @@ static CHECKS: &[Check] = &[
                 (None, _) => false,
             };
             match (mode, anonymous, webhook, client_ca) {
-                (Some("Webhook"), _, _, _) => {
-                    (Status::Met, "authorization.mode: Webhook".to_string())
-                }
-                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) if !own_ca => (
-                    Status::NotMet,
-                    format!(
-                        "authorization.mode: AlwaysAllow with callers authenticated by {ca}, which is not a CA of \
+                (Some("Webhook"), _, _, _) => met("authorization.mode: Webhook".to_string()),
+                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) if !own_ca => {
+                    not_met(
+                        format!(
+                            "authorization.mode: AlwaysAllow with callers authenticated by {ca}, which is not a CA of \
                          the kubelet's own (it is the cluster's, or could not be read): every certificate the \
                          cluster issued may call this kubelet with everything allowed"
-                    ),
-                ),
-                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) => (
-                    Status::Divergence,
+                        ),
+                        [kubelet_setting(
+                            s,
+                            &["authentication", "x509", "clientCAFile"],
+                        )],
+                    )
+                }
+                (Some("AlwaysAllow"), Some(false), Some(false) | None, Some(ca)) => diverges(
                     format!(
                         "authorization.mode: AlwaysAllow, by decision: anonymous access off, no webhook, callers \
                          authenticated only by client certificates from {ca}, a CA of the kubelet's own, not the \
                          cluster's, issuing only the API server's certificate; who may reach the kubelet is decided \
                          by RBAC at the API server"
                     ),
+                    "kubelet-authorization-own-ca",
                 ),
-                _ => (
-                    Status::NotMet,
+                _ => not_met(
                     format!(
                         "authorization.mode: {}; anonymous access {}; client CA {}",
                         mode.unwrap_or("not set (default AlwaysAllow)"),
@@ -662,6 +827,17 @@ static CHECKS: &[Check] = &[
                         },
                         client_ca.unwrap_or("not set"),
                     ),
+                    [
+                        Some(kubelet_setting(s, &["authorization", "mode"])),
+                        (anonymous != Some(false)).then(|| {
+                            kubelet_setting(s, &["authentication", "anonymous", "enabled"])
+                        }),
+                        client_ca.is_none().then(|| {
+                            kubelet_setting(s, &["authentication", "x509", "clientCAFile"])
+                        }),
+                    ]
+                    .into_iter()
+                    .flatten(),
                 ),
             }
         },
@@ -688,11 +864,13 @@ static CHECKS: &[Check] = &[
                 .and_then(Value::as_str)
                 .filter(|p| !p.is_empty())
             {
-                None => (
-                    Status::Met,
-                    "staticPodPath is not set: the kubelet runs no static pods".to_string(),
+                None => {
+                    met("staticPodPath is not set: the kubelet runs no static pods".to_string())
+                }
+                Some(path) => not_met(
+                    format!("staticPodPath: {path}"),
+                    [kubelet_setting(s, &["staticPodPath"])],
                 ),
-                Some(path) => (Status::NotMet, format!("staticPodPath: {path}")),
             }
         },
     },
@@ -734,13 +912,13 @@ static CHECKS: &[Check] = &[
             }
             let ca = s.kubelet_setting(&["authentication", "x509", "clientCAFile"]);
             match ca.and_then(Value::as_str).filter(|p| !p.is_empty()) {
-                Some(path) => (
-                    Status::Met,
-                    format!("authentication.x509.clientCAFile: {path}"),
-                ),
-                None => (
-                    Status::NotMet,
+                Some(path) => met(format!("authentication.x509.clientCAFile: {path}")),
+                None => not_met(
                     format!("authentication.x509.clientCAFile: {}", setting_text(ca)),
+                    [kubelet_setting(
+                        s,
+                        &["authentication", "x509", "clientCAFile"],
+                    )],
                 ),
             }
         },
@@ -764,10 +942,10 @@ static CHECKS: &[Check] = &[
             }
             let set = s.kubelet_setting(&["tlsPrivateKeyFile"]);
             match set.and_then(Value::as_str).filter(|p| !p.is_empty()) {
-                Some(path) => (Status::Met, format!("tlsPrivateKeyFile: {path}")),
-                None => (
-                    Status::NotMet,
+                Some(path) => met(format!("tlsPrivateKeyFile: {path}")),
+                None => not_met(
                     format!("tlsPrivateKeyFile: {}", setting_text(set)),
+                    [kubelet_setting(s, &["tlsPrivateKeyFile"])],
                 ),
             }
         },
@@ -791,10 +969,10 @@ static CHECKS: &[Check] = &[
             }
             let set = s.kubelet_setting(&["tlsCertFile"]);
             match set.and_then(Value::as_str).filter(|p| !p.is_empty()) {
-                Some(path) => (Status::Met, format!("tlsCertFile: {path}")),
-                None => (
-                    Status::NotMet,
+                Some(path) => met(format!("tlsCertFile: {path}")),
+                None => not_met(
                     format!("tlsCertFile: {}", setting_text(set)),
+                    [kubelet_setting(s, &["tlsCertFile"])],
                 ),
             }
         },
@@ -862,8 +1040,11 @@ static CHECKS: &[Check] = &[
             let said = format!("streamingConnectionIdleTimeout: {}", setting_text(set));
             // The STIG's check: a finding if not configured, or less than five minutes.
             match set.and_then(Value::as_str).and_then(duration::parse) {
-                Some(d) if d >= 300_000_000_000 => (Status::Met, said),
-                _ => (Status::NotMet, said),
+                Some(d) if d >= 300_000_000_000 => met(said),
+                _ => not_met(
+                    said,
+                    [kubelet_setting(s, &["streamingConnectionIdleTimeout"])],
+                ),
             }
         },
     },
@@ -880,10 +1061,7 @@ static CHECKS: &[Check] = &[
             let apiserver = s.component(APISERVER);
             let kubelet = s.component(KUBELET);
             if apiserver.is_none() && kubelet.is_none() {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server and no kubelet".to_string(),
-                );
+                return not_applicable("this node runs no API server and no kubelet".to_string());
             }
             let mut faults = Vec::new();
             if let Some(a) = apiserver
@@ -891,28 +1069,36 @@ static CHECKS: &[Check] = &[
                     .get("feature-gates")
                     .is_some_and(|g| g.contains("DynamicAuditing=true"))
             {
-                faults.push("the API server's --feature-gates enable DynamicAuditing".to_string());
+                faults.push((
+                    "the API server's --feature-gates enable DynamicAuditing".to_string(),
+                    vec![flag_of(s, APISERVER, "feature-gates")],
+                ));
             }
             if let Some(k) = kubelet
                 && k.flags().has("feature-gates")
             {
-                faults
-                    .push("the kubelet runs with --feature-gates on its command line".to_string());
+                faults.push((
+                    "the kubelet runs with --feature-gates on its command line".to_string(),
+                    vec![flag_of(s, KUBELET, "feature-gates")],
+                ));
             }
             if s.kubelet_config
                 .as_ref()
                 .and_then(|c| c.get("featureGates")?.get("DynamicAuditing")?.as_bool())
                 == Some(true)
             {
-                faults.push("the kubelet's featureGates enable DynamicAuditing".to_string());
+                faults.push((
+                    "the kubelet's featureGates enable DynamicAuditing".to_string(),
+                    vec![kubelet_setting(s, &["featureGates", "DynamicAuditing"])],
+                ));
             }
             if faults.is_empty() {
-                (
-                    Status::Met,
-                    "DynamicAuditing is enabled nowhere".to_string(),
-                )
+                met("DynamicAuditing is enabled nowhere".to_string())
             } else {
-                (Status::NotMet, faults.join("; "))
+                not_met(
+                    said(&faults, "; "),
+                    faults.into_iter().flat_map(|(_, at)| at),
+                )
             }
         },
     },
@@ -959,26 +1145,22 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             if s.component(APISERVER).is_none() {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             }
             let Some(policy) = &s.audit_policy else {
-                return (
-                    Status::NotMet,
+                return not_met(
                     "the API server has no audit policy that reads as one".to_string(),
+                    [flag_of(s, APISERVER, "audit-policy-file")],
                 );
             };
             let Some((last, earlier)) = policy.rules.split_last() else {
-                return (
-                    Status::NotMet,
+                return not_met(
                     "the audit policy has no rules: nothing is recorded".to_string(),
+                    [audit_setting(s)],
                 );
             };
             if last.level != "RequestResponse" || !last.resources.is_empty() || last.narrowed {
-                return (
-                    Status::NotMet,
+                return not_met(
                     format!(
                         "the last rule is {} for {}, not RequestResponse for every request",
                         last.level,
@@ -988,13 +1170,11 @@ static CHECKS: &[Check] = &[
                             last.resources.join(", ")
                         }
                     ),
+                    [audit_setting(s)],
                 );
             }
             if earlier.is_empty() {
-                return (
-                    Status::Met,
-                    "every request recorded at RequestResponse".to_string(),
-                );
+                return met("every request recorded at RequestResponse".to_string());
             }
             let lowered: Vec<String> = earlier
                 .iter()
@@ -1023,21 +1203,21 @@ static CHECKS: &[Check] = &[
                     .iter()
                     .flat_map(|r| r.resources.iter().map(String::as_str))
                     .collect();
-                (
-                    Status::Divergence,
+                diverges(
                     format!(
                         "every request recorded at RequestResponse, but {} at Metadata (who, what, when, the result): \
                          by decision, a record never carries a secret, and their bodies would",
                         named.join(", ")
                     ),
+                    "audit-secrets-at-metadata",
                 )
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!(
                         "recorded at less than RequestResponse: {}",
                         lowered.join("; ")
                     ),
+                    [audit_setting(s)],
                 )
             }
         },
@@ -1053,27 +1233,24 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(apiserver) = s.component(APISERVER) else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             match (apiserver.flags().get("audit-policy-file"), &s.audit_policy) {
-                (None, _) => (
-                    Status::NotMet,
+                (None, _) => not_met(
                     "the API server runs without --audit-policy-file".to_string(),
+                    [flag_of(s, APISERVER, "audit-policy-file")],
                 ),
-                (Some(path), None) => (
-                    Status::NotMet,
+                (Some(path), None) => not_met(
                     format!("{path} does not read as an audit policy"),
+                    [audit_setting(s)],
                 ),
                 (Some(path), Some(p)) if p.rules.is_empty() => {
-                    (Status::NotMet, format!("{path} has no rules"))
+                    not_met(format!("{path} has no rules"), [audit_setting(s)])
                 }
-                (Some(path), Some(p)) => (
-                    Status::Met,
-                    format!("{path}: an audit policy of {} rules", p.rules.len()),
-                ),
+                (Some(path), Some(p)) => met(format!(
+                    "{path}: an audit policy of {} rules",
+                    p.rules.len()
+                )),
             }
         },
     },
@@ -1135,22 +1312,19 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(apiserver) = s.component(APISERVER) else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             match (apiserver.flags().get("audit-log-path"), s.audit_log_dir) {
-                (None, _) => (
-                    Status::NotMet,
+                (None, _) => not_met(
                     "the API server runs without --audit-log-path".to_string(),
+                    [flag_of(s, APISERVER, "audit-log-path")],
                 ),
                 (Some(path), Some(true)) if path != "-" => {
-                    (Status::Met, format!("{path}, in a directory the node has"))
+                    met(format!("{path}, in a directory the node has"))
                 }
-                (Some(path), _) => (
-                    Status::NotMet,
+                (Some(path), _) => not_met(
                     format!("{path} is not a path in a directory the node has"),
+                    [flag_of(s, APISERVER, "audit-log-path")],
                 ),
             }
         },
@@ -1166,10 +1340,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(apiserver) = s.component(APISERVER) else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             let disabled = apiserver
                 .flags()
@@ -1181,11 +1352,11 @@ static CHECKS: &[Check] = &[
                 .filter(|p| disabled.split(',').any(|d| d == *p))
                 .collect();
             if off.is_empty() {
-                (Status::Met, "ValidatingAdmissionWebhook and ValidatingAdmissionPolicy are on (defaults, not disabled)".to_string())
+                met("ValidatingAdmissionWebhook and ValidatingAdmissionPolicy are on (defaults, not disabled)".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("--disable-admission-plugins turns off {}", off.join(", ")),
+                    [flag_of(s, APISERVER, "disable-admission-plugins")],
                 )
             }
         },
@@ -1201,25 +1372,22 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(apiserver) = s.component(APISERVER) else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             let Some(path) = apiserver
                 .flags()
                 .get("admission-control-config-file")
                 .map(str::to_string)
             else {
-                return (
-                    Status::NotMet,
+                return not_met(
                     "the API server runs without --admission-control-config-file".to_string(),
+                    [flag_of(s, APISERVER, "admission-control-config-file")],
                 );
             };
             let Some(ps) = &s.pod_security else {
-                return (
-                    Status::NotMet,
+                return not_met(
                     format!("{path} configures no PodSecurity plugin"),
+                    [setting(APISERVER, &path, "plugins.PodSecurity", None)],
                 );
             };
             let mut faults = Vec::new();
@@ -1229,21 +1397,37 @@ static CHECKS: &[Check] = &[
                 ("warn", &ps.warn),
             ] {
                 if level != "restricted" {
-                    faults.push(format!("{mode} is {level}, not restricted"));
+                    faults.push((
+                        format!("{mode} is {level}, not restricted"),
+                        vec![setting(
+                            APISERVER,
+                            &path,
+                            &format!("plugins.PodSecurity.defaults.{mode}"),
+                            Some(level.clone()),
+                        )],
+                    ));
                 }
             }
             if !ps.exemptions.is_empty() {
-                faults.push(format!("exempted by name: {}", ps.exemptions.join(", ")));
+                faults.push((
+                    format!("exempted by name: {}", ps.exemptions.join(", ")),
+                    vec![setting(
+                        APISERVER,
+                        &path,
+                        "plugins.PodSecurity.exemptions",
+                        Some(ps.exemptions.join(",")),
+                    )],
+                ));
             }
             if faults.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "{path}: restricted enforced, audited and warned by default, nothing exempted"
-                    ),
-                )
+                met(format!(
+                    "{path}: restricted enforced, audited and warned by default, nothing exempted"
+                ))
             } else {
-                (Status::NotMet, format!("{path}: {}", faults.join("; ")))
+                not_met(
+                    format!("{path}: {}", said(&faults, "; ")),
+                    faults.into_iter().flat_map(|(_, at)| at),
+                )
             }
         },
     },
@@ -1260,10 +1444,7 @@ static CHECKS: &[Check] = &[
             let apiserver = s.component(APISERVER);
             let kubelet = s.component(KUBELET);
             if apiserver.is_none() && kubelet.is_none() {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server and no kubelet".to_string(),
-                );
+                return not_applicable("this node runs no API server and no kubelet".to_string());
             }
             let mut faults = Vec::new();
             if let Some(a) = apiserver {
@@ -1274,26 +1455,36 @@ static CHECKS: &[Check] = &[
                     .split(',')
                     .any(|p| p == "PodSecurity")
                 {
-                    faults.push("the API server disables PodSecurity".to_string());
+                    faults.push((
+                        "the API server disables PodSecurity".to_string(),
+                        vec![flag_of(s, APISERVER, "disable-admission-plugins")],
+                    ));
                 }
                 if flags
                     .get("feature-gates")
                     .is_some_and(|g| g.contains("PodSecurity=false"))
                 {
-                    faults
-                        .push("the API server's --feature-gates turn PodSecurity off".to_string());
+                    faults.push((
+                        "the API server's --feature-gates turn PodSecurity off".to_string(),
+                        vec![flag_of(s, APISERVER, "feature-gates")],
+                    ));
                 }
             }
             if let Some(k) = kubelet
                 && k.flags().has("feature-gates")
             {
-                faults
-                    .push("the kubelet runs with --feature-gates on its command line".to_string());
+                faults.push((
+                    "the kubelet runs with --feature-gates on its command line".to_string(),
+                    vec![flag_of(s, KUBELET, "feature-gates")],
+                ));
             }
             if faults.is_empty() {
-                (Status::Met, "PodSecurity admission is on (GA since 1.25, not disabled), and no static pods (V-242397)".to_string())
+                met("PodSecurity admission is on (GA since 1.25, not disabled), and no static pods (V-242397)".to_string())
             } else {
-                (Status::NotMet, faults.join("; "))
+                not_met(
+                    said(&faults, "; "),
+                    faults.into_iter().flat_map(|(_, at)| at),
+                )
             }
         },
     },
@@ -1317,11 +1508,11 @@ static CHECKS: &[Check] = &[
                 .filter(|o| *o != "default/Service/kubernetes")
                 .collect();
             if others.is_empty() {
-                (Status::Met, "default, kube-public and kube-node-lease hold nothing but the kubernetes Service".to_string())
+                met("default, kube-public and kube-node-lease hold nothing but the kubernetes Service".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("in the namespaces that must be empty: {}", listed(&others)),
+                    others.iter().map(|o| object_at(o)),
                 )
             }
         },
@@ -1347,17 +1538,21 @@ static CHECKS: &[Check] = &[
                 .map(|p| format!("{} ({:?})", p.at(), p.host_ports))
                 .collect();
             if privileged.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "no user pod of {} asks for a host port below 1024",
-                        cluster.pods.len()
-                    ),
-                )
+                met(format!(
+                    "no user pod of {} asks for a host port below 1024",
+                    cluster.pods.len()
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("host ports below 1024: {}", listed(&privileged)),
+                    cluster
+                        .pods
+                        .iter()
+                        .filter(|p| {
+                            !crate::cluster::SYSTEM_NAMESPACES.contains(&p.namespace.as_str())
+                        })
+                        .filter(|p| p.host_ports.iter().any(|port| *port < 1024))
+                        .map(pod),
                 )
             }
         },
@@ -1382,17 +1577,18 @@ static CHECKS: &[Check] = &[
                 .map(|p| format!("{} ({})", p.at(), p.env_secrets.join(", ")))
                 .collect();
             if taking.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "no pod of {} takes a Secret through its environment",
-                        cluster.pods.len()
-                    ),
-                )
+                met(format!(
+                    "no pod of {} takes a Secret through its environment",
+                    cluster.pods.len()
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("Secrets through the environment: {}", listed(&taking)),
+                    cluster
+                        .pods
+                        .iter()
+                        .filter(|p| !p.env_secrets.is_empty())
+                        .map(pod),
                 )
             }
         },
@@ -1422,9 +1618,15 @@ static CHECKS: &[Check] = &[
                 .map(|p| p.at())
                 .collect();
             if !elsewhere.is_empty() {
-                faults.push(format!(
-                    "pods in kube-public or kube-node-lease: {}",
-                    listed(&elsewhere)
+                faults.push((
+                    format!(
+                        "pods in kube-public or kube-node-lease: {}",
+                        listed(&elsewhere)
+                    ),
+                    elsewhere
+                        .iter()
+                        .map(|at| object_at(&at.replacen('/', "/Pod/", 1)))
+                        .collect(),
                 ));
             }
             let by_hand: Vec<String> = system
@@ -1433,9 +1635,15 @@ static CHECKS: &[Check] = &[
                 .map(|p| p.at())
                 .collect();
             if !by_hand.is_empty() {
-                faults.push(format!(
-                    "pods in kube-system made by hand, no controller's: {}",
-                    listed(&by_hand)
+                faults.push((
+                    format!(
+                        "pods in kube-system made by hand, no controller's: {}",
+                        listed(&by_hand)
+                    ),
+                    by_hand
+                        .iter()
+                        .map(|at| object_at(&at.replacen('/', "/Pod/", 1)))
+                        .collect(),
                 ));
             }
             if !cluster
@@ -1443,19 +1651,19 @@ static CHECKS: &[Check] = &[
                 .iter()
                 .any(|p| p == "tundra-system-namespace-components")
             {
-                faults.push("tundra-system-namespace-components is not bound: nothing holds who puts workloads into kube-system".to_string());
+                faults.push(("tundra-system-namespace-components is not bound: nothing holds who puts workloads into kube-system".to_string(), vec![object_at("/ValidatingAdmissionPolicyBinding/tundra-system-namespace-components")]));
             }
             if faults.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "kube-system holds {} pods, each a controller's, and only the cluster's own bootstrap and controllers \
+                met(format!(
+                    "kube-system holds {} pods, each a controller's, and only the cluster's own bootstrap and controllers \
                          may put workloads there (tundra-system-namespace-components)",
-                        system.len()
-                    ),
-                )
+                    system.len()
+                ))
             } else {
-                (Status::NotMet, faults.join("; "))
+                not_met(
+                    said(&faults, "; "),
+                    faults.into_iter().flat_map(|(_, at)| at),
+                )
             }
         },
     },
@@ -1489,10 +1697,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(a) = s.component(APISERVER) else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             let modes = a
                 .flags()
@@ -1501,13 +1706,13 @@ static CHECKS: &[Check] = &[
                 .to_string();
             let has = |m: &str| modes.split(',').any(|x| x == m);
             if has("Node") && has("RBAC") && !has("AlwaysAllow") {
-                (Status::Met, format!("--authorization-mode={modes}"))
+                met(format!("--authorization-mode={modes}"))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!(
                         "--authorization-mode={modes:?}: Node and RBAC both, and never AlwaysAllow"
                     ),
+                    [flag_of(s, APISERVER, "authorization-mode")],
                 )
             }
         },
@@ -1557,10 +1762,9 @@ static CHECKS: &[Check] = &[
                 .and_then(|c| c.get("featureGates")?.get("AllAlpha")?.as_bool())
                 == Some(true);
             if gates.is_empty() && !kubelet {
-                (Status::Met, "no component enables AllAlpha".to_string())
+                met("no component enables AllAlpha".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!(
                         "AllAlpha enabled by: {}{}",
                         gates.join(", "),
@@ -1570,6 +1774,10 @@ static CHECKS: &[Check] = &[
                             ""
                         }
                     ),
+                    gates
+                        .iter()
+                        .map(|p| flag_of(s, p, "feature-gates"))
+                        .chain(kubelet.then(|| kubelet_setting(s, &["featureGates", "AllAlpha"]))),
                 )
             }
         },
@@ -1928,8 +2136,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             if !s.files.iter().any(|f| f.role == FileRole::Manifest) {
-                return (
-                    Status::NotApplicable,
+                return not_applicable(
                     "no static pod manifests: the kubelet runs none (V-242397)".to_string(),
                 );
             }
@@ -1972,7 +2179,7 @@ static CHECKS: &[Check] = &[
             if let Some(k) = s.component(KUBELET)
                 && k.flags().has("client-ca-file")
             {
-                return (Status::NotMet, "the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string());
+                return not_met("the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string(), [flag_of(s, KUBELET, "client-ca-file")]);
             }
             modes(
                 s,
@@ -2064,11 +2271,17 @@ static CHECKS: &[Check] = &[
                 .map(|p| format!("{} (pid {})", p.program, p.pid))
                 .collect();
             if running.is_empty() {
-                (Status::Met, "no SSH server runs in the node".to_string())
+                met("no SSH server runs in the node".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("an SSH server runs: {}", running.join(", ")),
+                    s.processes
+                        .iter()
+                        .filter(|p| p.program == "sshd" || p.program == "dropbear")
+                        .map(|p| Subject::Program {
+                            program: p.program.clone(),
+                            pid: Some(p.pid),
+                        }),
                 )
             }
         },
@@ -2084,14 +2297,14 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             if s.ssh_servers.is_empty() {
-                (
-                    Status::Met,
-                    "the node has no SSH server (sshd, dropbear) to enable".to_string(),
-                )
+                met("the node has no SSH server (sshd, dropbear) to enable".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("the node has an SSH server: {}", s.ssh_servers.join(", ")),
+                    s.ssh_servers.iter().map(|path| Subject::Program {
+                        program: path.clone(),
+                        pid: None,
+                    }),
                 )
             }
         },
@@ -2116,14 +2329,13 @@ static CHECKS: &[Check] = &[
                 .map(|p| p.at())
                 .collect();
             if dashboard.is_empty() {
-                (
-                    Status::Met,
-                    "no pod is the Kubernetes dashboard (k8s-app=kubernetes-dashboard)".to_string(),
-                )
+                met("no pod is the Kubernetes dashboard (k8s-app=kubernetes-dashboard)".to_string())
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("the dashboard runs: {}", listed(&dashboard)),
+                    dashboard
+                        .iter()
+                        .map(|at| object_at(&at.replacen('/', "/Pod/", 1))),
                 )
             }
         },
@@ -2140,8 +2352,7 @@ static CHECKS: &[Check] = &[
         judge: |s| {
             let versions: Vec<String> = s.processes.iter().filter_map(kubernetes_version).collect();
             let Some(version) = versions.first() else {
-                return (
-                    Status::NotApplicable,
+                return not_applicable(
                     "no Kubernetes component here names its version".to_string(),
                 );
             };
@@ -2152,16 +2363,19 @@ static CHECKS: &[Check] = &[
                 .filter_map(|x| x.parse().ok())
                 .collect();
             if parts.len() == 3 && (parts[0], parts[1], parts[2]) >= (1, 12, 9) {
-                (
-                    Status::Met,
-                    format!(
-                        "kubectl is built with the components, from Kubernetes {version} (1.12.9 or newer)"
-                    ),
-                )
+                met(format!(
+                    "kubectl is built with the components, from Kubernetes {version} (1.12.9 or newer)"
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("Kubernetes {version}: kubectl before 1.12.9"),
+                    s.processes
+                        .iter()
+                        .filter(|p| kubernetes_version(p).is_some())
+                        .map(|p| Subject::Program {
+                            program: p.program.clone(),
+                            pid: Some(p.pid),
+                        }),
                 )
             }
         },
@@ -2177,7 +2391,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let _ = s;
-            (Status::NotApplicable, "DynamicKubeletConfig was removed in Kubernetes 1.24, so it cannot be enabled on this release".to_string())
+            not_applicable("DynamicKubeletConfig was removed in Kubernetes 1.24, so it cannot be enabled on this release".to_string())
         },
     },
     Check {
@@ -2227,7 +2441,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let _ = s;
-            (Status::NotApplicable, "PodSecurityPolicy was removed in Kubernetes 1.25; Pod Security admission holds pods instead (V-254800)".to_string())
+            not_applicable("PodSecurityPolicy was removed in Kubernetes 1.25; Pod Security admission holds pods instead (V-254800)".to_string())
         },
     },
     Check {
@@ -2290,7 +2504,7 @@ static CHECKS: &[Check] = &[
             if let Some(k) = s.component(KUBELET)
                 && k.flags().has("client-ca-file")
             {
-                return (Status::NotMet, "the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string());
+                return not_met("the kubelet runs with --client-ca-file on its command line, not in its configuration".to_string(), [flag_of(s, KUBELET, "client-ca-file")]);
             }
             owned(
                 s,
@@ -2311,7 +2525,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             if !s.files.iter().any(|f| f.role == FileRole::Pki) {
-                return (Status::NotApplicable, "this node has no PKI".to_string());
+                return not_applicable("this node has no PKI".to_string());
             }
             let program = if s.component(APISERVER).is_some() {
                 APISERVER
@@ -2350,7 +2564,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let _ = s;
-            (Status::NotApplicable, "no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
+            not_applicable("no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
         },
     },
     Check {
@@ -2364,7 +2578,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let _ = s;
-            (Status::NotApplicable, "no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
+            not_applicable("no kubeadm: Tundra makes its PKI and kubeconfigs with tundra-pki, and has no kubeadm.conf".to_string())
         },
     },
     Check {
@@ -2396,10 +2610,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             if s.pki.is_empty() {
-                return (
-                    Status::NotApplicable,
-                    "this node has no PKI directory".to_string(),
-                );
+                return not_applicable("this node has no PKI directory".to_string());
             }
             let masters: Vec<String> = s
                 .pki
@@ -2413,14 +2624,15 @@ static CHECKS: &[Check] = &[
                 .collect();
             if masters.is_empty() {
                 let certificates = s.pki.iter().filter(|f| !f.certificates.is_empty()).count();
-                (
-                    Status::Met,
-                    format!("none of the {certificates} certificate files is in system:masters"),
-                )
+                met(format!(
+                    "none of the {certificates} certificate files is in system:masters"
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("in system:masters: {}", masters.join(", ")),
+                    masters
+                        .iter()
+                        .map(|path| Subject::Certificate { path: path.clone() }),
                 )
             }
         },
@@ -2458,31 +2670,28 @@ static CHECKS: &[Check] = &[
                 return e;
             }
             match &s.kubelet_serving {
-                None => (
-                    Status::NotMet,
+                None => not_met(
                     "the kubelet names no tlsCertFile: it serves with one it signed itself"
                         .to_string(),
+                    [kubelet_setting(s, &["tlsCertFile"])],
                 ),
-                Some(c) if c.self_signed => (
-                    Status::NotMet,
+                Some(c) if c.self_signed => not_met(
                     format!(
                         "the kubelet's certificate ({}) is self-signed",
                         c.common_name
                     ),
+                    [kubelet_serving(s)],
                 ),
-                Some(c) if c.issuer == KUBELET_SERVING_CA => (
-                    Status::Met,
-                    format!(
-                        "the kubelet serves as {}, issued by {}",
-                        c.common_name, c.issuer
-                    ),
-                ),
-                Some(c) => (
-                    Status::NotMet,
+                Some(c) if c.issuer == KUBELET_SERVING_CA => met(format!(
+                    "the kubelet serves as {}, issued by {}",
+                    c.common_name, c.issuer
+                )),
+                Some(c) => not_met(
                     format!(
                         "the kubelet's certificate ({}) is issued by {}, not {KUBELET_SERVING_CA}",
                         c.common_name, c.issuer
                     ),
+                    [kubelet_serving(s)],
                 ),
             }
         },
@@ -2499,8 +2708,7 @@ static CHECKS: &[Check] = &[
         judge: |s| {
             let leaves = leaf_certificates(s);
             if leaves.is_empty() {
-                return (
-                    Status::NotApplicable,
+                return not_applicable(
                     "this node's PKI holds no component certificate".to_string(),
                 );
             }
@@ -2510,17 +2718,19 @@ static CHECKS: &[Check] = &[
                 .map(|(path, c)| format!("{path} ({} days)", (c.not_after - c.not_before) / 86_400))
                 .collect();
             if long.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "all {} component certificates live seven days or less",
-                        leaves.len()
-                    ),
-                )
+                met(format!(
+                    "all {} component certificates live seven days or less",
+                    leaves.len()
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("longer than seven days: {}", long.join(", ")),
+                    leaves
+                        .iter()
+                        .filter(|(_, c)| c.not_after - c.not_before > MAX_LEAF_LIFE)
+                        .map(|(path, _)| Subject::Certificate {
+                            path: path.to_string(),
+                        }),
                 )
             }
         },
@@ -2537,8 +2747,7 @@ static CHECKS: &[Check] = &[
         judge: |s| {
             let leaves = leaf_certificates(s);
             if leaves.is_empty() {
-                return (
-                    Status::NotApplicable,
+                return not_applicable(
                     "this node's PKI holds no component certificate".to_string(),
                 );
             }
@@ -2554,17 +2763,19 @@ static CHECKS: &[Check] = &[
                 })
                 .collect();
             if stale.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "all {} component certificates have more than half their life left",
-                        leaves.len()
-                    ),
-                )
+                met(format!(
+                    "all {} component certificates have more than half their life left",
+                    leaves.len()
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("past half their life: {}", stale.join(", ")),
+                    leaves
+                        .iter()
+                        .filter(|(_, c)| s.now - c.not_before > (c.not_after - c.not_before) / 2)
+                        .map(|(path, _)| Subject::Certificate {
+                            path: path.to_string(),
+                        }),
                 )
             }
         },
@@ -2585,10 +2796,7 @@ static CHECKS: &[Check] = &[
                 .flat_map(|f| f.certificates.iter().filter(|c| c.is_ca))
                 .collect();
             if cas.is_empty() {
-                return (
-                    Status::NotApplicable,
-                    "this node's PKI holds no CA".to_string(),
-                );
+                return not_applicable("this node's PKI holds no CA".to_string());
             }
             let fresh = |c: &crate::certificate::Certificate| {
                 s.now - c.not_before <= (c.not_after - c.not_before) / 2
@@ -2602,17 +2810,26 @@ static CHECKS: &[Check] = &[
                 .filter(|name| !cas.iter().any(|c| c.common_name == *name && fresh(c)))
                 .collect();
             if stale.is_empty() {
-                (
-                    Status::Met,
-                    format!("each of {} CAs has one within half its life", names.len()),
-                )
+                met(format!(
+                    "each of {} CAs has one within half its life",
+                    names.len()
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!(
                         "past half their life, with no successor: {}",
                         stale.join(", ")
                     ),
+                    s.pki
+                        .iter()
+                        .filter(|f| {
+                            f.certificates
+                                .iter()
+                                .any(|c| c.is_ca && stale.contains(&c.common_name.as_str()))
+                        })
+                        .map(|f| Subject::Certificate {
+                            path: f.path.clone(),
+                        }),
                 )
             }
         },
@@ -2633,21 +2850,14 @@ static CHECKS: &[Check] = &[
                 .filter(|p| p.go_build.is_some())
                 .collect();
             if go.is_empty() {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no Go program".to_string(),
-                );
+                return not_applicable("this node runs no Go program".to_string());
             }
             let mut faults: Vec<String> = Vec::new();
             for p in &go {
                 let build = p.go_build.as_ref().unwrap();
                 let module = build.setting("GOFIPS140").unwrap_or("unset");
-                let mode = build
-                    .setting("DefaultGODEBUG")
-                    .unwrap_or("")
-                    .split(',')
-                    .any(|d| d == "fips140=on" || d == "fips140=only");
-                if !CERTIFIED_FIPS_MODULES.contains(&module) || !mode {
+                let mode = fips_mode(build);
+                if !fips_built(p) {
                     faults.push(format!(
                         "{} (GOFIPS140 {module}, FIPS mode {})",
                         p.program,
@@ -2661,17 +2871,19 @@ static CHECKS: &[Check] = &[
                 let mut names: Vec<&str> = go.iter().map(|p| p.program.as_str()).collect();
                 names.sort();
                 names.dedup();
-                (
-                    Status::Met,
-                    format!(
-                        "{} built with a certified module, in FIPS mode",
-                        names.join(", ")
-                    ),
-                )
+                met(format!(
+                    "{} built with a certified module, in FIPS mode",
+                    names.join(", ")
+                ))
             } else {
-                (
-                    Status::NotMet,
+                not_met(
                     format!("not so built: {}", faults.join(", ")),
+                    go.iter()
+                        .filter(|p| !fips_built(p))
+                        .map(|p| Subject::Program {
+                            program: p.program.clone(),
+                            pid: Some(p.pid),
+                        }),
                 )
             }
         },
@@ -2687,22 +2899,19 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(apiserver) = s.component("kube-apiserver") else {
-                return (
-                    Status::NotApplicable,
-                    "this node runs no API server".to_string(),
-                );
+                return not_applicable("this node runs no API server".to_string());
             };
             let Some(path) = apiserver
                 .flags()
                 .get("encryption-provider-config")
                 .map(str::to_string)
             else {
-                return (Status::NotMet, "the API server has no --encryption-provider-config: Secrets are stored as they are".to_string());
+                return not_met("the API server has no --encryption-provider-config: Secrets are stored as they are".to_string(), [flag_of(s, APISERVER, "encryption-provider-config")]);
             };
             let Some(encryption) = &s.encryption else {
-                return (
-                    Status::NotMet,
+                return not_met(
                     format!("{path} does not read as an encryption configuration"),
+                    [setting(APISERVER, &path, "resources", None)],
                 );
             };
             let first = encryption
@@ -2712,30 +2921,51 @@ static CHECKS: &[Check] = &[
                 .unwrap_or("none");
             let mut faults = Vec::new();
             if !matches!(first, "aesgcm" | "kms") {
-                faults.push(format!(
-                    "Secrets are written by {first}, not AES-GCM or KMS"
+                faults.push((
+                    format!("Secrets are written by {first}, not AES-GCM or KMS"),
+                    vec![setting(
+                        APISERVER,
+                        &path,
+                        "resources.providers",
+                        Some(first.to_string()),
+                    )],
                 ));
             }
             if encryption.providers.iter().any(|p| p == "secretbox") {
-                faults.push("secretbox (XSalsa20-Poly1305) is not FIPS-approved".to_string());
+                faults.push((
+                    "secretbox (XSalsa20-Poly1305) is not FIPS-approved".to_string(),
+                    vec![setting(
+                        APISERVER,
+                        &path,
+                        "resources.providers",
+                        Some("secretbox".to_string()),
+                    )],
+                ));
             }
             if encryption.mode & 0o077 != 0 {
-                faults.push(format!(
-                    "{path} is mode {:o}, readable beyond its owner",
-                    encryption.mode
+                faults.push((
+                    format!(
+                        "{path} is mode {:o}, readable beyond its owner",
+                        encryption.mode
+                    ),
+                    vec![Subject::FileMode {
+                        path: path.clone(),
+                        found: encryption.mode,
+                        wanted: encryption.mode & !0o077,
+                    }],
                 ));
             }
             if faults.is_empty() {
-                (
-                    Status::Met,
-                    format!(
-                        "Secrets written by {first} ({}), from {path}, mode {:o}",
-                        encryption.providers.join(", then "),
-                        encryption.mode
-                    ),
-                )
+                met(format!(
+                    "Secrets written by {first} ({}), from {path}, mode {:o}",
+                    encryption.providers.join(", then "),
+                    encryption.mode
+                ))
             } else {
-                (Status::NotMet, faults.join("; "))
+                not_met(
+                    said(&faults, "; "),
+                    faults.into_iter().flat_map(|(_, at)| at),
+                )
             }
         },
     },
@@ -2750,7 +2980,7 @@ static CHECKS: &[Check] = &[
         },
         judge: |s| {
             let Some(etcd) = s.component(ETCD) else {
-                return (Status::NotApplicable, "this node runs no etcd".to_string());
+                return not_applicable("this node runs no etcd".to_string());
             };
             let flags = etcd.flags();
             let mut exposed = Vec::new();
@@ -2767,16 +2997,16 @@ static CHECKS: &[Check] = &[
                     .filter(|u| !u.is_empty())
                 {
                     if !loopback_url(url) {
-                        exposed.push(format!("--{flag}={url}"));
+                        exposed.push((format!("--{flag}={url}"), vec![flag_of(s, ETCD, flag)]));
                     }
                 }
             }
             if exposed.is_empty() {
-                (Status::Met, "etcd listens on loopback only".to_string())
+                met("etcd listens on loopback only".to_string())
             } else {
-                (
-                    Status::NotMet,
-                    format!("etcd listens beyond the node: {}", exposed.join(", ")),
+                not_met(
+                    format!("etcd listens beyond the node: {}", said(&exposed, ", ")),
+                    exposed.into_iter().flat_map(|(_, at)| at),
                 )
             }
         },
@@ -2786,6 +3016,7 @@ static CHECKS: &[Check] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rule::Status;
     use crate::snapshot::Process;
 
     fn process(pid: u32, program: &str, args: &[&str]) -> Process {
@@ -2873,6 +3104,21 @@ mod tests {
          "spec": {"policyName": "tundra-system-namespace-components"}}
     ]}"#;
 
+    /// A cluster that breaks each of the cluster's checks: a stray pod in default and a Deployment in kube-public, a
+    /// host port and Secrets in the environment, a pod made by hand in kube-system, and no system-namespace policy.
+    const BROKEN_CLUSTER: &str = r#"{"kind": "List", "items": [
+        {"kind": "Pod", "metadata": {"namespace": "default", "name": "stray"},
+         "spec": {"containers": [{"name": "c"}]}},
+        {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-1",
+            "ownerReferences": [{"kind": "ReplicaSet"}]},
+         "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 80, "hostPort": 80}],
+            "env": [{"name": "PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db", "key": "p"}}}],
+            "envFrom": [{"secretRef": {"name": "all"}}]}]}},
+        {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "by-hand"},
+         "spec": {"containers": [{"name": "c"}]}},
+        {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}}
+        ]}"#;
+
     /// The decided audit policy: Secrets, tokens and token reviews at Metadata, every other request at RequestResponse.
     fn decided_policy() -> crate::snapshot::AuditPolicy {
         crate::snapshot::AuditPolicy {
@@ -2901,10 +3147,6 @@ mod tests {
             settings: vec![
                 ("GOFIPS140".into(), "v1.0.0-c2097c7c".into()),
                 ("DefaultGODEBUG".into(), "fips140=on".into()),
-                (
-                    "-ldflags".into(),
-                    "-X k8s.io/component-base/version.gitVersion=v1.37.1 -w -s".into(),
-                ),
             ],
         }
     }
@@ -3563,19 +3805,7 @@ mod tests {
                 judged(&snapshot, vuln).evidence
             );
         }
-        let broken = r#"{"kind": "List", "items": [
-            {"kind": "Pod", "metadata": {"namespace": "default", "name": "stray"},
-             "spec": {"containers": [{"name": "c"}]}},
-            {"kind": "Pod", "metadata": {"namespace": "app", "name": "web-1",
-                "ownerReferences": [{"kind": "ReplicaSet"}]},
-             "spec": {"containers": [{"name": "web", "ports": [{"containerPort": 80, "hostPort": 80}],
-                "env": [{"name": "PASSWORD", "valueFrom": {"secretKeyRef": {"name": "db", "key": "p"}}}],
-                "envFrom": [{"secretRef": {"name": "all"}}]}]}},
-            {"kind": "Pod", "metadata": {"namespace": "kube-system", "name": "by-hand"},
-             "spec": {"containers": [{"name": "c"}]}},
-            {"kind": "Deployment", "metadata": {"namespace": "kube-public", "name": "d"}}
-        ]}"#;
-        snapshot.cluster = Some(crate::cluster::parse(broken).unwrap());
+        snapshot.cluster = Some(crate::cluster::parse(BROKEN_CLUSTER).unwrap());
         let said = |vuln| {
             let f = judged(&snapshot, vuln);
             assert_eq!(f.status, Status::NotMet, "{vuln}");
@@ -3748,6 +3978,82 @@ mod tests {
             ));
         }
         assert_eq!(judged(&snapshot, "V-242396").status, Status::NotMet);
+    }
+
+    /// What the node agent reports must be data: a rule not met names what is at fault, so the agent can say what and
+    /// propose who remedies it, without reading English.
+    #[test]
+    fn every_rule_not_met_names_what_is_at_fault() {
+        let mut snapshot = as_built();
+        snapshot.cluster = Some(crate::cluster::parse(BROKEN_CLUSTER).unwrap());
+        let unnamed: Vec<String> = run_all(&snapshot)
+            .iter()
+            .filter(|f| f.status == Status::NotMet && f.faults.is_empty())
+            .map(|f| format!("{}: {}", f.rule.vuln, f.evidence))
+            .collect();
+        assert!(
+            unnamed.is_empty(),
+            "{} not met with nothing named:\n{}",
+            unnamed.len(),
+            unnamed.join("\n")
+        );
+    }
+
+    #[test]
+    fn every_divergence_rests_on_a_recorded_decision_that_names_its_rule() {
+        for finding in run_all(&hardened()) {
+            let at = |f: &crate::rule::Finding| format!("{}: {}", f.rule.vuln, f.evidence);
+            match (finding.status, finding.decided) {
+                (Status::Divergence, Some(id)) => {
+                    let decision =
+                        crate::decision::decision(id).unwrap_or_else(|| panic!("no decision {id}"));
+                    assert!(
+                        decision.rules.contains(&finding.rule.vuln),
+                        "{id} does not name {}",
+                        at(&finding)
+                    );
+                }
+                (Status::Divergence, None) => {
+                    panic!("a divergence resting on no decision: {}", at(&finding))
+                }
+                (_, Some(id)) => panic!(
+                    "{id} named by a finding that is not a divergence: {}",
+                    at(&finding)
+                ),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_s_remedy_only_tightens_and_is_the_node_half_s() {
+        let mut snapshot = hardened();
+        for f in &mut snapshot.files {
+            if f.path.ends_with("admin.conf") {
+                f.mode = 0o4666;
+            }
+        }
+        let finding = judged(&snapshot, "V-242460");
+        let fault = &finding.faults[0];
+        assert_eq!(fault.remedy, crate::rule::Remedy::NodeHalf);
+        assert_eq!(
+            fault.subject,
+            Subject::FileMode {
+                path: "/etc/kubernetes/admin.conf".into(),
+                found: 0o4666,
+                wanted: 0o644
+            }
+        );
+        let json = serde_json::to_value(&finding).unwrap();
+        assert_eq!(json["faults"][0]["found"], "4666");
+        assert_eq!(json["faults"][0]["subject"], "file_mode");
+        assert_eq!(json["faults"][0]["remedy"], "node_half");
+        let flagged = judged(&as_built(), "V-242376");
+        assert_eq!(
+            flagged.faults[0].remedy,
+            crate::rule::Remedy::Image,
+            "a flag is built into the image"
+        );
     }
 
     #[test]

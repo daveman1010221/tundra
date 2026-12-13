@@ -1,4 +1,5 @@
-//! A STIG rule, as DISA identifies it, and a check's finding against it.
+//! A STIG rule, as DISA identifies it, and a check's finding against it: in words for a reviewer, and in faults typed
+//! for the node agent, which reports them and proposes their remedy.
 
 use serde::Serialize;
 
@@ -40,11 +41,146 @@ pub enum Status {
     Divergence,
 }
 
-/// A check's finding: the rule, what it found, and the evidence for it, in words a reviewer can follow back to state.
+/// A check's finding: the rule, what it found, and the evidence for it, in words a reviewer can follow back to state;
+/// what is at fault, typed; and for a divergence, the decision it rests on.
 #[derive(Debug, Serialize)]
 pub struct Finding {
     #[serde(flatten)]
     pub rule: &'static Rule,
     pub status: Status,
     pub evidence: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<Fault>,
+    /// The decision a divergence rests on, by its id in [`crate::decision::DECISIONS`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decided: Option<&'static str>,
+}
+
+/// What a check judged: the status, its evidence in words, and what is at fault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Judgement {
+    pub status: Status,
+    pub evidence: String,
+    pub faults: Vec<Fault>,
+    pub decided: Option<&'static str>,
+}
+
+/// The rule is met.
+pub fn met(evidence: String) -> Judgement {
+    judgement(Status::Met, evidence, Vec::new(), None)
+}
+
+/// The rule does not apply here, as `evidence` says.
+pub fn not_applicable(evidence: String) -> Judgement {
+    judgement(Status::NotApplicable, evidence, Vec::new(), None)
+}
+
+/// The rule is not met, by what is `at_fault`: a check must say what, so the node agent can report it and propose a
+/// remedy without reading the evidence's words.
+pub fn not_met(evidence: String, at_fault: impl IntoIterator<Item = Subject>) -> Judgement {
+    let faults = at_fault.into_iter().map(Fault::new).collect();
+    judgement(Status::NotMet, evidence, faults, None)
+}
+
+/// The rule's letter is not met, by the decision `id` (in [`crate::decision::DECISIONS`]).
+pub fn diverges(evidence: String, id: &'static str) -> Judgement {
+    judgement(Status::Divergence, evidence, Vec::new(), Some(id))
+}
+
+fn judgement(
+    status: Status,
+    evidence: String,
+    faults: Vec<Fault>,
+    decided: Option<&'static str>,
+) -> Judgement {
+    Judgement {
+        status,
+        evidence,
+        faults,
+        decided,
+    }
+}
+
+/// Something at fault, and who can remedy it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Fault {
+    #[serde(flatten)]
+    pub subject: Subject,
+    pub remedy: Remedy,
+}
+
+impl Fault {
+    /// A fault in `subject`, with the remedy its kind allows: decided here, once, never by a check.
+    pub fn new(subject: Subject) -> Self {
+        let remedy = match &subject {
+            Subject::FileMode { .. } | Subject::FileOwner { .. } | Subject::Certificate { .. } => {
+                Remedy::NodeHalf
+            }
+            Subject::Flag { .. }
+            | Subject::Setting { .. }
+            | Subject::FileMissing { .. }
+            | Subject::Program { .. } => Remedy::Image,
+            Subject::Object { .. } => Remedy::ClusterHalf,
+        };
+        Fault { subject, remedy }
+    }
+}
+
+/// What is at fault, as the node has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "subject", rename_all = "snake_case")]
+pub enum Subject {
+    /// A file looser than the rule allows. `wanted` is its mode tightened to the rule's, keeping every bit it already
+    /// lacks: a remedy only ever tightens.
+    FileMode {
+        path: String,
+        #[serde(serialize_with = "octal")]
+        found: u32,
+        #[serde(serialize_with = "octal")]
+        wanted: u32,
+    },
+    /// A file owned by other than the node's root (uid and gid as the node sees them).
+    FileOwner { path: String, uid: u32, gid: u32 },
+    /// A file a component names that the node does not have.
+    FileMissing { path: String },
+    /// A component's command-line flag, as found (`None`: not given, its default).
+    Flag {
+        program: String,
+        name: String,
+        found: Option<String>,
+    },
+    /// A setting in a component's configuration file, at its dotted key, as found.
+    Setting {
+        program: String,
+        file: String,
+        key: String,
+        found: Option<String>,
+    },
+    /// A certificate in the node's PKI, which tundra-pki issues again.
+    Certificate { path: String },
+    /// A program the node has or runs, as built into its image.
+    Program { program: String, pid: Option<u32> },
+    /// An object in the cluster.
+    Object {
+        kind: String,
+        namespace: String,
+        name: String,
+    },
+}
+
+/// Who can remedy a fault. Nothing is remedied by the checks: the node agent proposes, and acts only on a signed change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Remedy {
+    /// The node half, by a signed run-time change (a file's mode or owner, a certificate issued again), an open item
+    /// until an image carries it.
+    NodeHalf,
+    /// The cluster half, by a signed change to a cluster object.
+    ClusterHalf,
+    /// Only a new image: the node is read-only, and its components' flags and configuration are built into it.
+    Image,
+}
+
+fn octal<S: serde::Serializer>(mode: &u32, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&format!("{mode:04o}"))
 }
