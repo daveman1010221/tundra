@@ -304,7 +304,10 @@ check-cluster keep="":
 
 # Kubernetes's [Conformance] tests (e2e.test from the same source) against the throwaway cluster, which
 # `just check-cluster 1` leaves up: that the hardening broke nothing Kubernetes promises. About two hours. Findings
-# (junit, and the log) in check-results/conformance-<time>/. `focus` narrows it, to re-run what failed.
+# (junit, the JSON report, and the log) in check-results/conformance-<time>/. `focus` narrows it, among the
+# [Conformance] tests only, to re-run what failed.
+# Judged against tests/conformance-refused.json (_conformance-judge): the tests Tundra's admission policies refuse, each
+# by its policy, either because what it exercises is refused or because of how it exercises it.
 conformance focus="\\[Conformance\\]":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -317,8 +320,37 @@ conformance focus="\\[Conformance\\]":
     out=check-results/conformance-$(date -u +%Y%m%dT%H%M%SZ)
     mkdir -p $out
     echo "Conformance against u7t; findings in $out"
+    # e2e.test fails when a test does; the judge decides, from the report.
     result-e2e-test/bin/e2e.test --kubeconfig kubeconfig-u7t --provider skeleton --report-dir $out \
-        --ginkgo.focus '{{focus}}' --ginkgo.timeout 4h --ginkgo.no-color 2>&1 | tee $out/e2e.log
+        --ginkgo.json-report $out/report.json \
+        --ginkgo.label-filter Conformance --ginkgo.focus '{{focus}}' --ginkgo.timeout 4h --ginkgo.no-color 2>&1 \
+        | tee $out/e2e.log || true
+    just _conformance-judge $out/report.json
+
+# A conformance run's report (e2e.test's --ginkgo.json-report), judged against tests/conformance-refused.json: each
+# test listed there that ran must have failed, refused by its policy (named in its failure or in the events it dumped);
+# every other test that ran must have passed. A listed test that passes is a policy no longer enforced; a failure not
+# listed, or a listed one failing otherwise, is a fault. A listed test the run did not include (a narrowed focus) is
+# passed over.
+_conformance-judge report:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jq -r --slurpfile refused tests/conformance-refused.json '
+        [.[].SpecReports[] | select(.LeafNodeType == "It" and .State != "skipped" and .State != "pending")
+         | ((.ContainerHierarchyTexts + [.LeafNodeText]) | join(" ")) as $name
+         | ([$refused[0][] | select(. as $r | ($name | contains($r.in)) and ($name | contains($r.test)))] | first) as $listed
+         | ((.Failure.Message // "") + (.CapturedGinkgoWriterOutput // "")) as $said
+         | if $listed == null then
+               (if .State == "passed" then empty else "UNEXPECTED  \(.State): \($name)" end)
+           elif .State == "passed" then "NOT REFUSED  passed, so \($listed.policy) did not refuse it: \($name)"
+           elif ($said | contains("ValidatingAdmissionPolicy \u0027\($listed.policy)\u0027")) then
+               "refused     by \($listed.policy) (\($listed.refused)): \($name)"
+           else "OTHERWISE   \(.State), not by \($listed.policy): \($name)" end] as $lines
+        | ($lines[]),
+          "",
+          "\([.[].SpecReports[] | select(.LeafNodeType == "It" and .State == "passed")] | length) passed, \([$lines[] | select(startswith("refused"))] | length) refused by policy as listed, \([$lines[] | select(startswith("refused") | not)] | length) faults"
+    ' {{report}} | tee {{report}}.judged.txt
+    ! grep -qE '^(UNEXPECTED|NOT REFUSED|OTHERWISE)' {{report}}.judged.txt
 
 # After a node's services restart (renewal, rotation), what they serve, waited for: the API server ready, every node
 # Ready, and each given node's kube-proxy synced (its healthz answers 200 once its rules are written). Three minutes at
