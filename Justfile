@@ -131,11 +131,12 @@ kubeconfig: _check-running
 # image is loaded under its own tag (never the node image's), started as `tundra-check` with no published port and no named
 # volume, initialised, checked natively through /proc, and removed (`just check keep` leaves it running). The findings
 # go to check-results/<time>.txt and .json; the recipe fails if any rule is not met.
-check keep="":
+# `image`: another flake's node image archive (Polar's, with its end effector), checked instead of this checkout's.
+check keep="" image="":
     #!/usr/bin/env bash
     set -euo pipefail
     name=u7s-check node=u7s-check-node tag=localhost/tundra-node:check
-    nix build .#node-image -o result-node-image-check
+    if [ -n "{{image}}" ]; then ln -sfn "{{image}}" result-node-image-check; else nix build .#node-image -o result-node-image-check; fi
     nix build .#tundra-check -o result-tundra-check
     # The checker runs in the node's user namespace (podman unshare), as its root: from outside it, this user can read
     # nothing a node's own user keeps to itself (etcd's data, 700).
