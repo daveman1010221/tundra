@@ -23,13 +23,57 @@ pub const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
 /// The node's PKI directory: its CAs, certificates and keys.
 pub const PKI_DIR: &str = "/etc/kubernetes/pki";
 
-/// The snapshot of the node whose PID namespace `pid` is in (the node container's first process, for one).
+/// The snapshot of the node whose PID namespace `pid` is in (the node container's first process, for one), read from
+/// outside it: its files through `/proc/<pid>/root`.
 pub fn snapshot(pid: u32) -> Result<Snapshot> {
     snapshot_from(Path::new("/proc"), pid)
 }
 
 /// As [`snapshot`], from a `/proc` at `proc_root`: a test gives a directory laid out as `/proc` is.
 pub fn snapshot_from(proc_root: &Path, pid: u32) -> Result<Snapshot> {
+    snapshot_of(
+        &Proc {
+            dir: proc_root.to_path_buf(),
+            in_place: false,
+        },
+        pid,
+    )
+}
+
+/// The snapshot of the node this process runs in, `pid` its first process as this process sees it: its files read at
+/// their own paths, as the node sees them, never through `/proc/<pid>/root`. For a reader inside the node's mount
+/// namespace (the node agent's end effector), which a Landlock lock can then hold to exactly what it reads: Landlock
+/// refuses every path through a process's root link, whatever it grants.
+pub fn snapshot_in_place(pid: u32) -> Result<Snapshot> {
+    snapshot_of(
+        &Proc {
+            dir: PathBuf::from("/proc"),
+            in_place: true,
+        },
+        pid,
+    )
+}
+
+/// Where the checks read the node: a `/proc`, and whether the node's files are at their own paths (`in_place`) or
+/// through each process's root link there.
+struct Proc {
+    dir: PathBuf,
+    in_place: bool,
+}
+
+impl Proc {
+    fn join(&self, path: impl AsRef<Path>) -> PathBuf {
+        self.dir.join(path)
+    }
+}
+
+impl AsRef<Path> for Proc {
+    fn as_ref(&self) -> &Path {
+        &self.dir
+    }
+}
+
+fn snapshot_of(proc_root: &Proc, pid: u32) -> Result<Snapshot> {
     let namespace = fs::read_link(proc_root.join(pid.to_string()).join("ns/pid"))
         .with_context(|| format!("cannot read the PID namespace of process {pid}"))?;
     let mut processes = Vec::new();
@@ -364,7 +408,7 @@ fn pod_security(file: &Path) -> Option<PodSecurityDefaults> {
 /// The files the STIG names, found where the components say they are, with their modes and owners as the node sees
 /// them (its user namespace's ids, from `/proc/<pid>/uid_map` and `gid_map`).
 fn node_files(
-    proc_root: &Path,
+    proc_root: &Proc,
     pid: u32,
     processes: &[Process],
     kubelet_config: Option<&serde_yaml::Value>,
@@ -441,7 +485,7 @@ fn node_files(
 }
 
 /// The file `path` is in the node, its symlinks followed there (each a path in the node, not the host), when it exists.
-fn resolved(proc_root: &Path, pid: u32, path: &str) -> Option<String> {
+fn resolved(proc_root: &Proc, pid: u32, path: &str) -> Option<String> {
     let mut path = path.to_string();
     for _ in 0..16 {
         match fs::read_link(in_root(proc_root, pid, &path)) {
@@ -493,7 +537,7 @@ pub fn registered_ports_from(text: &str) -> Option<Vec<RegisteredPort>> {
 
 /// Every socket listening in the node's network namespace, from its `/proc/<pid>/net` tables (TCP listening, UDP bound;
 /// the IPv6 tables where the node has them), each with the node's process holding it, found by its socket's inode.
-fn listeners(proc_root: &Path, pid: u32, processes: &[Process]) -> Vec<Listener> {
+fn listeners(proc_root: &Proc, pid: u32, processes: &[Process]) -> Vec<Listener> {
     let mut found = Vec::new();
     for (table, protocol, v6, state) in [
         ("tcp", "tcp", false, "0A"),
@@ -571,7 +615,7 @@ fn socket_address(hex: &str, v6: bool) -> Option<(String, u16)> {
 }
 
 /// The SSH servers the node has, by path.
-fn ssh_servers(proc_root: &Path, pid: u32) -> Vec<String> {
+fn ssh_servers(proc_root: &Proc, pid: u32) -> Vec<String> {
     [
         "/usr/sbin/sshd",
         "/sbin/sshd",
@@ -588,7 +632,7 @@ fn ssh_servers(proc_root: &Path, pid: u32) -> Vec<String> {
 }
 
 fn node_file(
-    proc_root: &Path,
+    proc_root: &Proc,
     pid: u32,
     role: FileRole,
     path: &str,
@@ -611,7 +655,7 @@ fn node_file(
 /// where the checks run outside it (as the node agent does, as the host's root); as they are, where they run inside it
 /// (`podman unshare`, which a rootless node's files need, its user unable to read what the node's users own 700). Read
 /// from inside, the maps still name the parent's ids, so mapping again would make every owner nobody.
-fn node_ids(proc_root: &Path, pid: u32) -> (IdMap, IdMap) {
+fn node_ids(proc_root: &Proc, pid: u32) -> (IdMap, IdMap) {
     let namespace = |p: &Path| fs::read_link(p.join("ns/user")).ok();
     let node = namespace(&proc_root.join(pid.to_string()));
     if node.is_some() && node == namespace(&proc_root.join("self")) {
@@ -650,7 +694,10 @@ fn inside(map: &[(u32, u32, u32)], outside: u32) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-fn in_root(proc_root: &Path, pid: u32, path: &str) -> PathBuf {
+fn in_root(proc_root: &Proc, pid: u32, path: &str) -> PathBuf {
+    if proc_root.in_place {
+        return PathBuf::from(path);
+    }
     proc_root
         .join(pid.to_string())
         .join("root")
