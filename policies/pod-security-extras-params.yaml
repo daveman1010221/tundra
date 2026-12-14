@@ -1,0 +1,7 @@
+# The named extras tundra-named-extras reads (its paramRef): `<namespace>.<serviceaccount>.capabilities` and `.hostPaths`.
+# The cluster's bootstrap creates it, empty, only when it is absent, and never applies it again: its data is whoever
+# deploys the workloads it names (Polar's deployer), and an apply of it here deleted what they had written (u7c,
+# 2026-12-14).
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: tundra-pod-security-extras, namespace: kube-system }

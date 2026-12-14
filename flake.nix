@@ -689,6 +689,10 @@
         # lowered without any is baseline. Every control baseline holds is held here, the capabilities and host paths
         # widened only by name.
         podSecurityExtras = pkgs.writeText "pod-security-extras.yaml" (builtins.readFile ./policies/pod-security-extras.yaml);
+        # Its ConfigMap of named extras, created by the bootstrap when absent and never applied again (its data is the
+        # deployer's).
+        podSecurityExtrasParams = pkgs.writeText "pod-security-extras-params.yaml"
+          (builtins.readFile ./policies/pod-security-extras-params.yaml);
 
         # The cluster's other admission policies (Kubernetes STIG), CEL in the API server, no webhook:
         # - no Secret through a container's environment, in any namespace (V-242415): a Secret is mounted as a file;
@@ -1008,6 +1012,9 @@
           # As the cluster's own bootstrap, not its administrator: the one name that may put components into kube-system.
           ${waitFor "/etc/kubernetes/cluster-bootstrap.conf"}
           kubectl --kubeconfig /etc/kubernetes/cluster-bootstrap.conf apply -f /var/lib/cluster-bootstrap/
+          # The named extras' ConfigMap: made when absent, never applied, so what its deployer wrote stays.
+          kubectl --kubeconfig /etc/kubernetes/cluster-bootstrap.conf get -f ${podSecurityExtrasParams} >/dev/null 2>&1 \
+            || kubectl --kubeconfig /etc/kubernetes/cluster-bootstrap.conf create -f ${podSecurityExtrasParams}
         '';
 
         # ── boot step: prepare ────────────────────────────────────────────────

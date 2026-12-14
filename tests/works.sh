@@ -448,6 +448,38 @@ test_supervisor_keeps_restarting() {
     fi
 }
 
+# The cluster's bootstrap runs at every control-plane start, and the named extras' ConfigMap is the deployer's to fill:
+# the bootstrap makes it when absent and never applies it, so what the deployer wrote stays, however it wrote it. u7c,
+# 2026-12-14: the bootstrap applied it client-side, over a last-applied annotation that named the deployer's keys, and
+# the three-way merge deleted every one. Both ways a deployer writes it are held: client-side (the annotation names its
+# keys) and server-side (no annotation).
+test_bootstrap_keeps_others_data() {
+    local key=tundra-test.deployer.hostPaths problems="" found how
+    for how in client-side server-side; do
+        k -n kube-system delete configmap tundra-pod-security-extras >/dev/null 2>&1
+        local apply=(apply)
+        [ "$how" = server-side ] && apply=(apply --server-side --field-manager=tundra-test-deployer)
+        kin "${apply[@]}" -f - >/dev/null <<EOF
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: tundra-pod-security-extras, namespace: kube-system }
+data: { $key: /opt/deployer }
+EOF
+        podman exec "$control" tundra-cluster-bootstrap >/dev/null 2>&1
+        found=$(k -n kube-system get configmap tundra-pod-security-extras -o json | jq -r --arg k "$key" '.data[$k] // empty')
+        [ "$found" = /opt/deployer ] || problems+="written $how, the deployer's extra is '${found}' after the bootstrap; "
+    done
+    k -n kube-system delete configmap tundra-pod-security-extras >/dev/null 2>&1
+    podman exec "$control" tundra-cluster-bootstrap >/dev/null 2>&1
+    k -n kube-system get configmap tundra-pod-security-extras >/dev/null 2>&1 \
+        || problems+="the bootstrap did not make the ConfigMap when it was absent; "
+    if [ -z "$problems" ]; then
+        pass "the cluster's bootstrap makes the named extras' ConfigMap when absent, and keeps what a deployer wrote there"
+    else
+        fail "bootstrap" "$problems"
+    fi
+}
+
 test_restart() {
     podman restart --time 30 "$node" >/dev/null
     local up=no
@@ -484,6 +516,7 @@ test_refusals_recorded
 test_key_exchange
 test_resize
 test_supervisor_keeps_restarting
+test_bootstrap_keeps_others_data
 test_restart
 [ "$failed" -eq 0 ] && k delete namespace "$ns" --wait=false >/dev/null 2>&1
 exit "$failed"
