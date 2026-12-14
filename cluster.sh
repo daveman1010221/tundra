@@ -409,6 +409,35 @@ cmd_init() {
     echo "  kubectl get nodes -o wide"
 }
 
+# A cluster made before Tundra's hardening, brought onto these images with its state (run after `up` on them). Its
+# control plane's PKI is made anew as a fresh cluster's (P-384, seven-day leaves, no system:masters, the kubelets' own
+# CAs, the encryption config), the old one moved aside in its volume (/etc/kubernetes/pre-tundra): reissuing leaves under
+# the old CAs (RSA, ten years) would keep a PKI no check here was made for. The control plane then starts again on it,
+# so etcd is given its keys (tundra-prepare does, once issued.json is there); init gives each worker its certificates;
+# and every Secret is rewritten once, so those written before are encrypted at rest, not left until the first key
+# rotation. A cluster whose PKI is Tundra's already (issued.json) has nothing moved: upgrade is init and the rewrite.
+# Rehearsed on a copy of u7c, its own images and Tundra 92a1c00's cluster.sh, state kept (2026-12-14).
+cmd_upgrade() {
+    local cp recut=no; cp=$(ctr "$CP")
+    [ "$(state "$cp")" = running ] || { echo "The control plane $cp is not running. Run '$0 up' on the new images first." >&2; exit 1; }
+    if podman exec "$cp" test -f /etc/kubernetes/pki/issued.json; then
+        echo "The control plane's PKI is Tundra's already: nothing moved."
+    else
+        echo "The control plane's PKI predates Tundra's: moving it to /etc/kubernetes/pre-tundra and making it anew."
+        podman exec "$cp" sh -c 'cd /etc/kubernetes && mkdir -p pre-tundra && for f in *; do [ "$f" = pre-tundra ] || mv "$f" pre-tundra/; done'
+        just _gen-pki "$cp" "$CP" control-plane
+        echo "Starting the control plane again on its new PKI."
+        podman restart --time 30 "$cp" >/dev/null
+        recut=yes
+    fi
+    cmd_init
+    echo "Rewriting every Secret once, so each is encrypted at rest..."
+    podman exec "$cp" sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces -o json \
+        | kubectl --kubeconfig /etc/kubernetes/admin.conf replace -f - >/dev/null'
+    echo "✓ Cluster '$CLUSTER' upgraded."
+    [ "$recut" = no ] || echo "  An administrator's kubeconfig from before its PKI was made anew no longer works: run '$0 kubeconfig'."
+}
+
 # ── the rest ─────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 cmd_kubeconfig() {
@@ -451,10 +480,11 @@ cmd_status() {
 case "${1:-}" in
     up)         cmd_up ;;
     init)       cmd_init ;;
+    upgrade)    cmd_upgrade ;;
     down)       cmd_down ;;
     reset)      cmd_reset ;;
     kubeconfig) cmd_kubeconfig ;;
     renew)      shift; cmd_renew "$@" ;;
     status)     cmd_status ;;
-    *)          echo "usage: $0 up|init|down|reset|kubeconfig|renew [--force] [--rotate-now]|status" >&2; exit 2 ;;
+    *)          echo "usage: $0 up|init|upgrade|down|reset|kubeconfig|renew [--force] [--rotate-now]|status" >&2; exit 2 ;;
 esac

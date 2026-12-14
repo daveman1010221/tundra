@@ -552,6 +552,10 @@ cluster-up:
 cluster-init:
     ./cluster.sh init
 
+# A pre-hardening cluster onto these images, its state kept (after cluster-up on them): PKI anew, init, Secrets rewritten
+cluster-upgrade:
+    ./cluster.sh upgrade
+
 # The workers' certificates renewed (each at half its life) and carried to them, their services restarted; the control
 # plane renews its own by itself. Run by `cluster-up`, and hourly while the cluster is up by the user timer that
 # `cluster-up` starts and `cluster-down` stops (tundra-renew-<cluster>; `force`: every certificate now, the
