@@ -434,6 +434,20 @@ cmd_upgrade() {
     echo "Rewriting every Secret once, so each is encrypted at rest..."
     podman exec "$cp" sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces -o json \
         | kubectl --kubeconfig /etc/kubernetes/admin.conf replace -f - >/dev/null'
+    # A legacy service-account token (a Secret of type kubernetes.io/service-account-token) was signed once, under the
+    # old key, and stored: every pod that mounts it is refused, a new pod too (u7c, 2026-12-14: attestation, the
+    # deployer and two more answered Unauthorized). Emptied, the token controller signs it again under the new key, and
+    # the kubelet carries the new token into the pods that mount it.
+    if [ "$recut" = yes ]; then
+        echo "Signing each legacy service-account token again under the new key..."
+        podman exec "$cp" sh -c "kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces \
+            --field-selector type=kubernetes.io/service-account-token -o json \
+            | jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv'" \
+        | while IFS=$'\t' read -r ns name; do
+            podman exec "$cp" kubectl --kubeconfig /etc/kubernetes/admin.conf -n "$ns" patch secret "$name" \
+                --type json -p '[{"op":"remove","path":"/data/token"}]' >/dev/null && echo "  $ns/$name"
+        done
+    fi
     echo "✓ Cluster '$CLUSTER' upgraded."
     [ "$recut" = no ] || echo "  An administrator's kubeconfig from before its PKI was made anew no longer works: run '$0 kubeconfig'."
 }
