@@ -1097,7 +1097,7 @@
         #   worker        — a cluster's: containerd, the kubelet and kube-proxy, and the CoreDNS image
         # `extraServices` and `extraDerivations`: what another flake adds to the node, a service of the node's own
         # supervisor and what it runs (Polar's end effector, docs in Polar's node-base plan); Tundra knows nothing of them.
-        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [] }:
+        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [], tag ? k8sVersion }:
           let
             base = import configNixPath;
             runsPods         = role != "control-plane";
@@ -1111,7 +1111,7 @@
           inherit system pkgs;
           config = base // { services = base.services ++ extraServices; };
           inputs        = { inherit vigil-rs; };
-          tag           = k8sVersion;
+          inherit tag;
 
           extraDerivations =
             [ (pkgs.symlinkJoin {
@@ -1397,10 +1397,11 @@
       in {
         # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
         # Polar's, with its end effector.
-        lib.nodeImages = { extraServices ? [], extraDerivations ? [] }: {
-          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations; }).image;
-          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations; }).image;
-          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations; }).image;
+        # Tagged by the caller (`tag`, "1.37.1-polar" say), so they never take the name of Tundra's own.
+        lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
+          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
+          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; }).image;
+          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; }).image;
         };
 
         checks.tundra-check = tundraCheck;
