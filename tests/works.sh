@@ -313,15 +313,23 @@ EOF
         pod-security.kubernetes.io/warn=restricted pod-security.kubernetes.io/audit=restricted >/dev/null
     k -n "$x" create serviceaccount locker >/dev/null 2>&1
     k -n kube-system patch configmap tundra-pod-security-extras --type merge \
-        -p "{\"data\":{\"$x.locker.capabilities\":\"IPC_LOCK\"}}" >/dev/null
+        -p "{\"data\":{\"$x.locker.capabilities\":\"IPC_LOCK\",\"$x.locker.hostPaths\":\"/opt/named\"}}" >/dev/null
     admits "$x" locker "$lock" || problems+="IPC_LOCK refused for $x's locker, which names it; "
     admits "$x" default "$lock" && problems+="IPC_LOCK admitted for $x's default, which does not name it; "
     admits "$x" locker '{ capabilities: { add: [SYS_ADMIN] } }' && problems+="SYS_ADMIN admitted in $x; "
     admits "$x" locker '{ privileged: true }' && problems+="a privileged pod admitted in $x; "
     admits "$x" locker '{}' /etc && problems+="a host path admitted in $x; "
+    # A named path is the directory it names, written with or without one trailing slash (local-path-provisioner asks for
+    # its own with one); nothing past it, beside it or above it.
+    admits "$x" locker '{}' /opt/named || problems+="the named host path refused in $x; "
+    admits "$x" locker '{}' /opt/named/ || problems+="the named host path with a trailing slash refused in $x; "
+    admits "$x" locker '{}' /opt/named/sub && problems+="a path under the named one admitted in $x; "
+    admits "$x" locker '{}' /opt/namedx && problems+="a path beside the named one admitted in $x; "
+    admits "$x" locker '{}' /opt && problems+="the named path's parent admitted in $x; "
+    admits "$x" locker '{}' /opt/named// && problems+="the named path with two trailing slashes admitted in $x; "
     admits "$x" locker '{}' || problems+="a plain pod refused in $x; "
     k -n kube-system patch configmap tundra-pod-security-extras --type json \
-        -p "[{\"op\":\"remove\",\"path\":\"/data/$x.locker.capabilities\"}]" >/dev/null 2>&1
+        -p "[{\"op\":\"remove\",\"path\":\"/data/$x.locker.capabilities\"},{\"op\":\"remove\",\"path\":\"/data/$x.locker.hostPaths\"}]" >/dev/null 2>&1
     k delete namespace "$x" --wait=false >/dev/null 2>&1
     if [ -z "$problems" ]; then
         pass "Pod Security: restricted by default, and only a ServiceAccount's named extras past baseline"
