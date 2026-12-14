@@ -55,11 +55,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797127240,
-        "narHash": "sha256-UA56Gt4FUf6EYymgqJxxqaWKWk8m93Y/+QVI7BJXfSg=",
+        "lastModified": 1797219430,
+        "narHash": "sha256-xwflZEGeOvvCerOxqhnbxEzKvG2g1ZesF43VpMBgue4=",
         "owner": "daveman1010221",
         "repo": "nix-container-lib",
-        "rev": "9a3494c809ca0eb53361ed4f2f2ea5d2f53757e2",
+        "rev": "bdfdd33bec00a622c4e4ecd1d5ee661271802746",
         "type": "github"
       },
       "original": {

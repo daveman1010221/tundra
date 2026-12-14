@@ -1095,8 +1095,11 @@
         #   single        — u7s: the control plane and the pods
         #   control-plane — a cluster's: etcd and the control plane, CoreDNS as a Deployment it applies; no kubelet
         #   worker        — a cluster's: containerd, the kubelet and kube-proxy, and the CoreDNS image
-        mkNode = { configNixPath, role }:
+        # `extraServices` and `extraDerivations`: what another flake adds to the node, a service of the node's own
+        # supervisor and what it runs (Polar's end effector, docs in Polar's node-base plan); Tundra knows nothing of them.
+        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [] }:
           let
+            base = import configNixPath;
             runsPods         = role != "control-plane";
             runsControlPlane = role != "worker";
             description = {
@@ -1105,7 +1108,8 @@
               worker          = "Rootless Kubernetes for developer workstations: a cluster's worker node";
             }.${role};
           in nix-container-lib.lib.${system}.mkContainer {
-          inherit system pkgs configNixPath;
+          inherit system pkgs;
+          config = base // { services = base.services ++ extraServices; };
           inputs        = { inherit vigil-rs; };
           tag           = k8sVersion;
 
@@ -1126,7 +1130,8 @@
             ++ pkgs.lib.optionals runsPods [ kubernetes.kubelet kubernetes.proxy ]
             ++ pkgs.lib.optionals runsControlPlane [
               kubernetes.out kubernetes.apiserver kubernetes.controllerManager kubernetes.scheduler
-            ];
+            ]
+            ++ extraDerivations;
 
           # Files the node carries as files: a volume mounted over one of these directories (tundra-pki over
           # /etc/kubernetes) is filled from the image when it is created, and keeps what it was filled with.
@@ -1390,6 +1395,14 @@
         };
 
       in {
+        # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
+        # Polar's, with its end effector.
+        lib.nodeImages = { extraServices ? [], extraDerivations ? [] }: {
+          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations; }).image;
+          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations; }).image;
+          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations; }).image;
+        };
+
         checks.tundra-check = tundraCheck;
         checks.tundra-pki = tundraPki;
 
