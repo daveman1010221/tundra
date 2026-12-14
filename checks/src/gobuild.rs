@@ -38,7 +38,7 @@ pub struct GoBuild {
 }
 
 /// A Go module as a binary records it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Module {
     pub path: String,
     pub version: String,

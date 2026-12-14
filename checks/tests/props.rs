@@ -100,7 +100,7 @@ proptest! {
             let dir = snapshot.files.iter().find(|f| &f.path == path).unwrap().dir;
             prop_assert_eq!(wanted & !found, 0, "a bit the file lacks");
             prop_assert_eq!(wanted & !if dir { 0o755 } else { 0o644 }, 0, "beyond the rule");
-            prop_assert_eq!(fault.remedy, Remedy::NodeHalf);
+            prop_assert_eq!(fault.remedy, Remedy::Node);
         }
         prop_assert_eq!(finding.status == Status::Met, finding.faults.is_empty());
     }
@@ -255,5 +255,63 @@ proptest! {
         let events = vec![Event::Introduced(i.clone()), Event::Fixed(f.clone())];
         let inside = iv <= vv && vv < fv;
         prop_assert_eq!(affects(&events, &v), inside.then_some(Some(f.clone())));
+    }
+}
+
+fn subject() -> impl Strategy<Value = tundra_check::rule::Subject> {
+    use tundra_check::rule::Subject;
+    let text = || "[ -~]{0,24}";
+    prop_oneof![
+        (text(), 0u32..0o10000, 0u32..0o10000).prop_map(|(path, found, wanted)| {
+            Subject::FileMode {
+                path,
+                found,
+                wanted,
+            }
+        }),
+        (text(), any::<u32>(), any::<u32>(), any::<(u32, u32)>()).prop_map(
+            |(path, uid, gid, wanted)| Subject::FileOwner {
+                path,
+                uid,
+                gid,
+                wanted
+            }
+        ),
+        (text(), text(), prop::option::of(text())).prop_map(|(program, name, found)| {
+            Subject::Flag {
+                program,
+                name,
+                found,
+            }
+        }),
+        (text(), prop::option::of(any::<u32>()))
+            .prop_map(|(program, pid)| Subject::Program { program, pid }),
+        (text(), text(), text(), any::<u16>(), any::<bool>()).prop_map(
+            |(program, protocol, address, port, found)| {
+                Subject::Listener {
+                    program,
+                    protocol,
+                    address,
+                    port,
+                    found,
+                }
+            }
+        ),
+        (text(), text(), text()).prop_map(|(kind, namespace, name)| Subject::Object {
+            kind,
+            namespace,
+            name
+        }),
+    ]
+}
+
+proptest! {
+    /// A fault, written as the checks write it, reads back as itself, whatever it holds: the node agent in the cluster
+    /// reads exactly what the node agent on the node found.
+    #[test]
+    fn a_fault_reads_back_as_itself(subject in subject()) {
+        let fault = tundra_check::rule::Fault::new(subject);
+        let text = serde_json::to_string(&fault).unwrap();
+        prop_assert_eq!(serde_json::from_str::<tundra_check::rule::Fault>(&text).unwrap(), fault);
     }
 }

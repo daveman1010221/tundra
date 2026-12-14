@@ -74,8 +74,8 @@ pub struct Proposal {
 pub enum Who {
     /// The workload's own, by changing what it asks for.
     Workload,
-    /// The cluster half, by a signed change naming the extra for the workload's service account.
-    ClusterHalf,
+    /// The node agent in the cluster, by a signed change naming the extra for the workload's service account.
+    Cluster,
     /// No one yet: what was asked is refused to every pod, and only the maintainer's decision can open a way.
     Decision,
 }
@@ -150,7 +150,7 @@ pub static POLICY_CHECKS: &[PolicyCheck] = &[
         "capabilities past baseline are refused",
         "a capability not named for its service account",
         by(
-            Who::ClusterHalf,
+            Who::Cluster,
             "name the capability for its namespace and service account in tundra-pod-security-extras, if it needs it",
         ),
     ),
@@ -160,7 +160,7 @@ pub static POLICY_CHECKS: &[PolicyCheck] = &[
         "host paths are refused",
         "a host path not named for its service account",
         by(
-            Who::ClusterHalf,
+            Who::Cluster,
             "name the path for its namespace and service account in tundra-pod-security-extras, if it needs it",
         ),
     ),

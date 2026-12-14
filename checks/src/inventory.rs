@@ -3,19 +3,19 @@
 //! software bill of materials as it is, not as an image said it would be: what a vulnerability is judged against
 //! (vulns.rs), and what the node agent reports.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::gobuild::Module;
 use crate::snapshot::Snapshot;
 
 /// A node's runtime inventory: each binary it runs, once.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Inventory {
     pub components: Vec<Component>,
 }
 
 /// One binary the node runs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Component {
     /// The program's name (`kube-apiserver`).
     pub program: String,

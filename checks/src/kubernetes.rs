@@ -5087,7 +5087,7 @@ mod tests {
     }
 
     #[test]
-    fn a_file_s_remedy_only_tightens_and_is_the_node_half_s() {
+    fn a_file_s_remedy_only_tightens_and_is_the_node_s() {
         let mut snapshot = hardened();
         for f in &mut snapshot.files {
             if f.path.ends_with("admin.conf") {
@@ -5096,7 +5096,7 @@ mod tests {
         }
         let finding = judged(&snapshot, "V-242460");
         let fault = &finding.faults[0];
-        assert_eq!(fault.remedy, crate::rule::Remedy::NodeHalf);
+        assert_eq!(fault.remedy, crate::rule::Remedy::Node);
         assert_eq!(
             fault.subject,
             Subject::FileMode {
@@ -5108,7 +5108,7 @@ mod tests {
         let json = serde_json::to_value(&finding).unwrap();
         assert_eq!(json["faults"][0]["found"], "4666");
         assert_eq!(json["faults"][0]["subject"], "file_mode");
-        assert_eq!(json["faults"][0]["remedy"], "node_half");
+        assert_eq!(json["faults"][0]["remedy"], "node");
         let flagged = judged(&as_built(), "V-242376");
         assert_eq!(
             flagged.faults[0].remedy,
@@ -5159,7 +5159,7 @@ mod tests {
                 wanted: ETCD_USER
             }
         );
-        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::NodeHalf);
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::Node);
 
         // A key etcd's flags do not name, given to etcd, is not excused.
         let mut stray = hardened.clone();
@@ -5206,7 +5206,7 @@ mod tests {
                 name: "everyone-reads-secrets".into()
             }
         );
-        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::ClusterHalf);
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::Cluster);
 
         let f = judged(&broken, "V-274883");
         assert_eq!(f.status, Status::Review, "{}", f.evidence);
@@ -5325,7 +5325,7 @@ mod tests {
             f.evidence
         );
         assert_eq!(f.faults.len(), 2);
-        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::ClusterHalf);
+        assert_eq!(f.faults[0].remedy, crate::rule::Remedy::Cluster);
         assert_eq!(
             image_version("localhost:5000/web:1.0"),
             ("localhost:5000/web".into(), "1.0".into())
@@ -5492,6 +5492,21 @@ mod tests {
         );
         s.advisories = None;
         assert_eq!(judged(&s, "TUNDRA-011").status, Status::NotApplicable);
+    }
+
+    // A finding travels to the node agent in the cluster as JSON and is read back there (report::Record): every finding
+    // of a node that meets the rules, and of one that meets none, reads back as itself.
+    #[test]
+    fn every_finding_reads_back_as_it_was_written() {
+        for snapshot in [hardened(), Snapshot::default()] {
+            let findings = run_all(&snapshot);
+            let written: serde_json::Value =
+                serde_json::from_str(&crate::report::json(&findings).unwrap()).unwrap();
+            let read: Vec<crate::report::Record> = serde_json::from_value(written.clone()).unwrap();
+            let made: Vec<crate::report::Record> = findings.iter().map(Into::into).collect();
+            assert_eq!(read, made);
+            assert_eq!(serde_json::to_value(&read).unwrap(), written);
+        }
     }
 
     #[test]
