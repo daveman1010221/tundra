@@ -37,6 +37,14 @@ let
   hostIp = "10.77.${i}.1";
   nodeIp = "10.77.${i}.2";
   podCidr = "10.244.${i}.0/24";
+  # The other machines' nodes and pods, routed through each machine's own address (until the overlay carries them,
+  # part 3.3).
+  peerRoutes = lib.concatMapStrings (p: ''
+    ip route replace 10.77.${toString p.index}.0/30 via ${p.address}
+    ip route replace 10.244.${toString p.index}.0/24 via ${p.address}
+  '') cfg.peers;
+  # A control plane runs no pods: like cluster.sh's, it is given no privilege, no host modules.
+  runsPods = cfg.role != "control-plane";
   # Every Tundra image's name for the host (its CoreDNS forwards to 10.0.2.2:5300).
   theHost = "10.0.2.2";
   # Where the node's user says which process holds its network namespace.
@@ -58,7 +66,8 @@ let
 
   # The machine's side, as root: the node's link, once the holding process is shown to be the user's, and again
   # whenever the namespace it holds changes. Its traffic out is the machine's (masqueraded), except to Azure's
-  # metadata service and platform endpoint, which no pod reaches.
+  # metadata service and platform endpoint, which no pod reaches; to another node or its pods it keeps its own address,
+  # so a control plane sees each kubelet as the node it is.
   netRules = pkgs.writeText "tundra-node.nft" ''
     table ip tundra-node
     delete table ip tundra-node
@@ -69,7 +78,7 @@ let
       }
       chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        ip saddr { 10.77.0.0/16, 10.244.0.0/16 } oifname != "tundra0" masquerade
+        ip saddr { 10.77.0.0/16, 10.244.0.0/16 } ip daddr != { 10.77.0.0/16, 10.244.0.0/16 } oifname != "tundra0" masquerade
       }
     }
   '';
@@ -100,6 +109,7 @@ let
         in_node ip link set eth0 up
         in_node ip route add default via ${hostIp}
         ip route replace ${podCidr} via ${nodeIp} dev tundra0
+        ${peerRoutes}
         echo "tundra-node-network: the node's link is up (process $pid; node ${nodeIp}, pods ${podCidr})"
       }
 
@@ -139,16 +149,10 @@ let
         --hostname ${config.networking.hostName} \
         --network "ns:/proc/$pid/ns/net" \
         --dns ${theHost} --dns-search=. \
-        --privileged \
-        --pids-limit -1 \
-        --cgroupns=private \
-        --ipc=host \
-        --security-opt seccomp=unconfined \
-        --security-opt apparmor=unconfined \
+        ${lib.optionalString runsPods "--privileged --pids-limit -1 --cgroupns=private --ipc=host --security-opt seccomp=unconfined --security-opt apparmor=unconfined --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro"} \
         --rootfs --read-only --read-only-tmpfs=false \
         --volume /nix/store:/nix/store:ro \
         ${lib.concatStringsSep " " (lib.mapAttrsToList (path: size: "--mount type=tmpfs,destination=${path},tmpfs-size=${size}") node.scratch)} \
-        --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
         ${lib.concatMapStringsSep " " (path: "--volume ${volumeName path}:${path}") (node.volumes ++ node.writtenVolumes)} \
         --user "$(jq -r .User "$settings")" --workdir "$(jq -r .WorkingDir "$settings")" "''${env[@]}" \
         --env NODE_NAME=${config.networking.hostName} \
@@ -158,18 +162,37 @@ let
     '';
   };
 
-  # Once, and again harmlessly: the node's PKI (`just init`'s _gen-pki), then the single node untainted once it is
-  # Ready (_untaint), so its own pods schedule.
+  # Once, and again harmlessly, by the node's role. A single node: its PKI (`just init`'s _gen-pki), then untainted
+  # once Ready (_untaint), so its own pods schedule. A control plane: its PKI, as cluster.sh's _gen-pki makes it, until
+  # its API server answers. A worker: joined once its credentials are carried to it, until its node is Ready.
+  name = config.networking.hostName;
   init = pkgs.writeShellApplication {
     name = "tundra-node-init";
-    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep ];
-    text = ''
-      podman exec ${container} tundra-pki init --role single --node ${config.networking.hostName} --ip ${nodeIp}
-      k() { podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
-      until k get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
-      k taint nodes --all node-role.kubernetes.io/control-plane- 2>/dev/null || true
-      echo "tundra-node: ${config.networking.hostName} is Ready"
-    '';
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.jq ];
+    text = {
+      single = ''
+        podman exec ${container} tundra-pki init --role single --node ${name} --ip ${nodeIp}
+        k() { podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+        until k get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
+        k taint nodes --all node-role.kubernetes.io/control-plane- 2>/dev/null || true
+        echo "tundra-node: ${name} is Ready"
+      '';
+      control-plane = ''
+        podman exec ${container} tundra-pki init --role control-plane --node ${name} --ip ${nodeIp}
+        until podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz >/dev/null 2>&1; do
+          sleep 3
+        done
+        echo "tundra-node: ${name}, the control plane, answers"
+      '';
+      # A worker carries no kubectl: its kubelet's own health, on the port its image registers, says it runs; the
+      # control plane says it is Ready.
+      worker = ''
+        until podman exec ${container} test -s /etc/kubernetes/kubelet.conf 2>/dev/null; do sleep 3; done
+        healthz=$(jq -r '.kubelet.healthz | "http://\(.bind):\(.port)/healthz"' ${node.rootfs}/etc/tundra/ports.json)
+        until podman exec ${container} curl -fsS "$healthz" >/dev/null 2>&1; do sleep 3; done
+        echo "tundra-node: ${name}, joined, runs its kubelet"
+      '';
+    }.${cfg.role};
   };
 in
 {
@@ -181,6 +204,19 @@ in
     stateDevice = lib.mkOption {
       type = lib.types.str;
       description = "The disk the node's state is kept on, by a name of its own (never the kernel's), given a filesystem the first time it is used.";
+    };
+    role = lib.mkOption {
+      type = lib.types.enum [ "single" "control-plane" "worker" ];
+      default = "single";
+      description = "What the machine's node is: a whole cluster on one node, a cluster's control plane, or a worker.";
+    };
+    peers = lib.mkOption {
+      type = lib.types.listOf (lib.types.submodule {
+        options.index = lib.mkOption { type = lib.types.ints.between 1 200; description = "The peer's index."; };
+        options.address = lib.mkOption { type = lib.types.str; description = "The peer machine's own address."; };
+      });
+      default = [ ];
+      description = "The cluster's other machines, whose nodes and pods are routed through their own addresses.";
     };
     index = lib.mkOption {
       type = lib.types.ints.between 1 200;

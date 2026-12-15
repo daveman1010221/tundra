@@ -1287,8 +1287,10 @@
 
         nodeSingle        = mkNode { configNixPath = ./node.nix; role = "single"; };
         nodeImage         = nodeSingle.image;
-        controlPlaneImage = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; }).image;
-        workerImage       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        }).image;
+        nodeControlPlane  = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; };
+        nodeWorker        = mkNode { configNixPath = ./worker.nix; role = "worker"; };
+        controlPlaneImage = nodeControlPlane.image;
+        workerImage       = nodeWorker.image;
 
         debugScript = pkgs.writeTextFile {
           name = "tundra-debug";
@@ -1482,6 +1484,8 @@
         checks.tundra-check = tundraCheck;
         checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
         checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { node = nodeSingle; });
+        checks.host-cluster = hostPkgs.testers.runNixOSTest
+          (import ./tests/host-cluster.nix { controlPlane = nodeControlPlane; worker = nodeWorker; });
         checks.tundra-pki = tundraPki;
 
         packages = {

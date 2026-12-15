@@ -8,7 +8,7 @@ let host = import ./host-machine.nix; in
 {
   name = "host-image";
   nodes.machine = host.machine;
-  testScript = { nodes, ... }: host.bootFromImage nodes.machine + ''
+  testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) machine; } + ''
     machine.wait_for_unit("multi-user.target")
     with subtest("the store is on dm-verity, and the root is a tmpfs"):
       assert "ACTIVE" in machine.succeed("dmsetup info --target verity usr")

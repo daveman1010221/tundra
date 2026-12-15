@@ -17,14 +17,17 @@
     };
   };
 
-  # The test script's start: the machine's disk, a copy-on-write layer over the built image, so it boots from that.
-  bootFromImage = machine: ''
+  # The test script's start: each machine's disk, a copy-on-write layer over its built image, and the machine started
+  # from it (the disk is named to QEMU at start, so each machine is started as its disk is made).
+  bootFromImage = machines: ''
     import os, subprocess, tempfile
-    disk = tempfile.NamedTemporaryFile()
-    subprocess.run([
-      "${machine.virtualisation.qemu.package}/bin/qemu-img", "create", "-f", "qcow2", "-b",
-      "${machine.system.build.image}/${machine.image.filePath}", "-F", "raw", disk.name,
-    ], check=True)
-    os.environ['NIX_DISK_IMAGE'] = disk.name
-  '';
+    def start_from_image(machine, qemu_img, image):
+      disk = tempfile.NamedTemporaryFile(delete=False)
+      subprocess.run([qemu_img, "create", "-f", "qcow2", "-b", image, "-F", "raw", disk.name], check=True)
+      os.environ['NIX_DISK_IMAGE'] = disk.name
+      machine.start()
+  '' + builtins.concatStringsSep "" (builtins.attrValues (builtins.mapAttrs (name: node: ''
+    start_from_image(${name}, "${node.virtualisation.qemu.package}/bin/qemu-img",
+      "${node.system.build.image}/${node.image.filePath}")
+  '') machines));
 }

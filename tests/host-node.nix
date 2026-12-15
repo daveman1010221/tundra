@@ -19,7 +19,7 @@ let host = import ./host-machine.nix; in
       cores = 4;
     };
   };
-  testScript = { nodes, ... }: host.bootFromImage nodes.machine + ''
+  testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) machine; } + ''
     def in_node(command):
       return machine.succeed(
         "su -s /bin/sh tundra -c 'cd; XDG_RUNTIME_DIR=/run/user/$(id -u) podman exec tundra-node " + command + "'")
