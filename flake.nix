@@ -79,6 +79,20 @@
           finalImageTag  = "v${coreDNSVersion}";
         };
 
+        # ── the pause image ───────────────────────────────────────────────────
+        # Every pod's sandbox (containerd's pinned `sandbox` image), fetched by Nix and preloaded like CoreDNS's, so a
+        # node pulls nothing to run its first pod: a machine that boots with no registry in reach still runs pods.
+        pauseImage = pkgs.dockerTools.pullImage {
+          imageName      = "registry.k8s.io/pause";
+          imageDigest    = "sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4";
+          sha256         = {
+            x86_64-linux  = "sha256-cUFZbZrduX9FQBtrZnceMqXtK0qgRwFqySZT2YlPOJs=";
+            aarch64-linux = "sha256-M8EdukbZ0cHiswRfkKo1umwnq0eCcvCbWHvMCISpFac=";
+          }.${system};
+          finalImageName = "registry.k8s.io/pause";
+          finalImageTag  = "3.10.2";
+        };
+
         # ── packages from nixpkgs ─────────────────────────────────────────────
         inherit (pkgs)
           go
@@ -564,7 +578,7 @@
                   # user, so they share its keyrings regardless, and one each draws the user's kernel key quota down,
                   # every cluster's containers together (README, Requirements; found 2026-12-10).
                   NoNewKeyring = true
-          # The pause image, which _prepull-images in the Justfile loads.
+          # The pause image, preloaded (pauseImage).
           [plugins."io.containerd.cri.v1.images".pinned_images]
             sandbox = "registry.k8s.io/pause:3.10.2"
           [plugins."io.containerd.cri.v1.images".registry]
@@ -1190,9 +1204,11 @@
             cp ${kubeletConfig} etc/kubelet/kubelet-config.yaml
 
             # The CoreDNS image, imported by the image-preload service, for the Deployment cluster-bootstrap applies:
-            # on the single node itself, or on whichever of a cluster's workers it is scheduled
+            # on the single node itself, or on whichever of a cluster's workers it is scheduled; and the pause image,
+            # every pod's sandbox
             mkdir -p var/lib/preload-images
             cp ${coreDNSImage} var/lib/preload-images/coredns.tar
+            cp ${pauseImage} var/lib/preload-images/pause.tar
 
             mkdir -p var/lib/kubelet run/containerd run/kubernetes lib/modules
           '' + pkgs.lib.optionalString runsControlPlane ''
@@ -1405,9 +1421,18 @@
           meta.mainProgram = "tundra-pki";
         };
 
-        # The machine a node runs on in Azure, its first experiment (host/azure.nix): the image, and the same as a fixed
-        # VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires).
-        hostAzure = nixpkgs-host.lib.nixosSystem { modules = [ { nixpkgs.hostPlatform = system; } ./host/azure.nix ]; };
+        # The machine a node runs on in Azure (host/azure.nix), carrying the single node (host/node.nix): the image, and
+        # the same as a fixed VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires). The
+        # node's state is on the machine's first data disk: on Azure's NVMe sizes the OS disk is nvme0n1 and the data
+        # disks follow it.
+        hostAzure = nixpkgs-host.lib.nixosSystem {
+          modules = [
+            { nixpkgs.hostPlatform = system; }
+            ./host/azure.nix
+            ./host/node.nix
+            { tundra.node = { image = nodeImage; stateDevice = "/dev/nvme0n2"; }; }
+          ];
+        };
         hostPkgs = nixpkgs-host.legacyPackages.${system};
         hostImage = hostAzure.config.system.build.image;
         hostImageAzure = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
@@ -1430,6 +1455,7 @@
 
         checks.tundra-check = tundraCheck;
         checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
+        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { inherit nodeImage; });
         checks.tundra-pki = tundraPki;
 
         packages = {
