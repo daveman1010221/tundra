@@ -272,7 +272,9 @@ in
       device = cfg.stateDevice;
       fsType = "ext4";
       autoFormat = true;
-      options = [ "nofail" "x-systemd.device-timeout=30s" ];
+      # Long enough for a disk attached just after the machine is made (OpenTofu attaches it as a separate step); the
+      # boot does not wait on a `nofail` disk, only the node does.
+      options = [ "nofail" "x-systemd.device-timeout=5min" ];
     };
     # In order, since the boot does not wait for a `nofail` disk: the disk mounted, its root made the user's, and only
     # then the user's manager, so the node starts in a home of its own. (A rule run at boot instead found the directory
