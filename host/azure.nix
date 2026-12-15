@@ -1,0 +1,118 @@
+# host/azure.nix
+#
+# The machine a Tundra node runs on in Azure: its first experiment (Polar's docs/plans/node-base.md, part 3.2, E1).
+# Whether NixOS boots as an Azure Government confidential VM (AMD SEV-SNP), Secure Boot off, from an image of our own,
+# reporting itself ready with no Azure agent. The shape is the plan's from the start: the Nix store on a dm-verity
+# partition, read-only and checked as it is read; a tmpfs root; one kernel image (a UKI, kernel, initrd and command
+# line together, the command line carrying the store's root hash) booted directly as the EFI boot file. It runs no
+# node yet, takes no login (no password, no SSH), and says what it is on the serial console, which is all a test
+# reads.
+{ config, lib, pkgs, modulesPath, ... }:
+let
+  inherit (config.image.repart.verityStore) partitionIds;
+
+  # Azure's platform endpoint, where a VM reports itself ready; an image without Microsoft's agent does it itself, as
+  # Azure documents ("Create generalized images without a provisioning agent"). It is Azure's own address for this, not
+  # a rule of ours.
+  wireserver = "168.63.129.16";
+
+  reportReady = pkgs.writeShellApplication {
+    name = "tundra-host-report-ready";
+    runtimeInputs = [ pkgs.curl pkgs.gnugrep pkgs.gnused ];
+    text = ''
+      goal=$(curl -fsS --retry 30 --retry-delay 2 --retry-all-errors -m 10 \
+        -H 'x-ms-version: 2012-11-30' "http://${wireserver}/machine/?comp=goalstate")
+      field() { echo "$goal" | grep -o "<$1>[^<]*</$1>" | head -1 | sed -E "s#</?$1>##g"; }
+      incarnation=$(field Incarnation)
+      container=$(field ContainerId)
+      instance=$(field InstanceId)
+      curl -fsS -m 10 -X POST -H 'x-ms-version: 2012-11-30' -H 'Content-Type: text/xml;charset=utf-8' \
+        --data-binary @- "http://${wireserver}/machine/?comp=health" <<XML
+      <?xml version="1.0" encoding="utf-8"?>
+      <Health xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+        <GoalStateIncarnation>$incarnation</GoalStateIncarnation>
+        <Container>
+          <ContainerId>$container</ContainerId>
+          <RoleInstanceList><Role><InstanceId>$instance</InstanceId><Health><State>Ready</State></Health></Role></RoleInstanceList>
+        </Container>
+      </Health>
+      XML
+      echo "tundra-host: reported ready to Azure (incarnation $incarnation)"
+    '';
+  };
+
+  # What the machine is, on the serial console: whether its memory is encrypted, as the kernel says, and its store's
+  # verity.
+  marker = pkgs.writeShellApplication {
+    name = "tundra-host-marker";
+    runtimeInputs = [ pkgs.util-linux pkgs.lvm2 pkgs.gnugrep pkgs.coreutils ];
+    text = ''
+      {
+        echo "tundra-host: booted $(uname -r)"
+        echo "tundra-host: memory encryption: $(dmesg | grep -iE 'Memory Encryption Features active|isolation type|SEV-SNP' | head -3 | tr '\n' ';' || true)"
+        echo "tundra-host: store: $(dmsetup info --target verity usr 2>&1 | grep -E 'State' | tr -s ' ')"
+        echo "tundra-host: root: $(findmnt --noheadings --output FSTYPE /)"
+      } | tee /dev/ttyS0
+    '';
+  };
+in
+{
+  imports = [ "${modulesPath}/image/repart.nix" ];
+
+  system.stateVersion = "26.05";
+  system.image.id = "tundra-host";
+  system.image.version = "0";
+
+  boot.loader.grub.enable = false;
+  # Hyper-V's devices, as nixpkgs' Azure image has them; the console where Azure's serial console reads.
+  boot.initrd.kernelModules = [ "hv_vmbus" "hv_netvsc" "hv_utils" "hv_storvsc" ];
+  boot.kernelParams = [ "console=ttyS0,115200" "earlyprintk=ttyS0" ];
+  virtualisation.hypervGuest.enable = true;
+
+  fileSystems."/" = {
+    fsType = "tmpfs";
+    options = [ "mode=0755" ];
+  };
+
+  image.repart = {
+    enable = true;
+    name = "tundra-host";
+    verityStore = {
+      enable = true;
+      ukiPath = "/EFI/BOOT/BOOT${lib.toUpper config.nixpkgs.hostPlatform.efiArch}.EFI";
+    };
+    partitions.${partitionIds.esp}.repartConfig = {
+      Type = "esp";
+      Format = "vfat";
+      SizeMinBytes = "96M";
+    };
+  };
+  # A read-only /usr would need more for /usr/bin/env; nothing here needs it.
+  system.activationScripts.usrbinenv = lib.mkForce "";
+
+  networking.enableIPv6 = false;
+  networking.useNetworkd = true;
+  networking.useDHCP = false;
+  systemd.network.networks."10-uplink" = {
+    matchConfig.Name = "eth* en*";
+    networkConfig.DHCP = "ipv4";
+  };
+
+  # No way in: no password, no SSH. What it is, it says on the serial console.
+  users.mutableUsers = false;
+  users.users.root.hashedPassword = "!";
+  users.allowNoPasswordLogin = true;
+  services.openssh.enable = false;
+
+  systemd.services.tundra-host-marker = {
+    wantedBy = [ "multi-user.target" ];
+    after = [ "local-fs.target" ];
+    serviceConfig = { Type = "oneshot"; ExecStart = lib.getExe marker; };
+  };
+  systemd.services.tundra-host-report-ready = {
+    wantedBy = [ "multi-user.target" ];
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = { Type = "oneshot"; ExecStart = lib.getExe reportReady; StandardOutput = "journal+console"; };
+  };
+}

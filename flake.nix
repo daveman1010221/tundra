@@ -1401,6 +1401,18 @@
           meta.mainProgram = "tundra-pki";
         };
 
+        # The machine a node runs on in Azure, its first experiment (host/azure.nix): the image, and the same as a fixed
+        # VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires).
+        hostAzure = nixpkgs.lib.nixosSystem { modules = [ { nixpkgs.hostPlatform = system; } ./host/azure.nix ]; };
+        hostImage = hostAzure.config.system.build.image;
+        hostImageAzure = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
+          raw=${hostImage}/${hostAzure.config.image.filePath}
+          cp "$raw" disk.raw && chmod u+w disk.raw
+          mib=$(( ( $(stat -c %s disk.raw) + 1048575 ) / 1048576 ))
+          truncate -s "''${mib}M" disk.raw
+          qemu-img convert -f raw -O vpc -o subformat=fixed,force_size disk.raw "$out"
+        '';
+
       in {
         # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
         # Polar's, with its end effector.
@@ -1412,6 +1424,7 @@
         };
 
         checks.tundra-check = tundraCheck;
+        checks.host-image = pkgs.testers.runNixOSTest ./tests/host-image.nix;
         checks.tundra-pki = tundraPki;
 
         packages = {
@@ -1423,6 +1436,8 @@
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
           debug-image  = debugImage;
+          host-image   = hostImage;
+          host-image-azure = hostImageAzure;
           test-image   = testImage;
           default     = nodeImage;
         };
