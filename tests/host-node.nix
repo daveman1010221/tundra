@@ -4,15 +4,15 @@
 # runs the single node rootless as its user `tundra`, from the image in its own store, with nothing pulled (the test
 # machine has no network beyond itself), until the node is Ready and runs its own pods. (Polar's
 # docs/plans/node-base.md, part 3.2.)
-{ node }:
+{ builds }:
 { lib, ... }:
 let host = import ./host-machine.nix; in
 {
   name = "host-node";
   nodes.machine = { ... }: {
-    imports = [ host.machine ../host/node.nix ];
+    imports = [ host.machine ../host/node.nix (host.topology { name = "machine"; role = "single"; index = 1; }) ];
     # Named by its serial, as every disk is named: the kernel's names follow the order disks are found in.
-    tundra.node = { build = node; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
+    tundra.node = { inherit builds; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     virtualisation = {
       emptyDiskImages = [ { size = 16384; driveConfig.deviceExtraOpts.serial = "tundra-state"; } ];
       memorySize = 6144;

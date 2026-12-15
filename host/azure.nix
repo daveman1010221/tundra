@@ -121,6 +121,30 @@ in
     after = [ "local-fs.target" ];
     serviceConfig = { Type = "oneshot"; ExecStart = lib.getExe marker; };
   };
+  # The machine's topology (host/node.nix), from its user data, which OpenTofu sets (Polar's node-base, part 3.3): read
+  # from Azure's metadata service, which only the machine itself reaches (its node's traffic to it is dropped). Not
+  # signed yet: the operator's signature, checked before the topology is believed, comes with the overlay.
+  systemd.services.tundra-topology-source = {
+    description = "The machine's topology, from its Azure user data";
+    after = [ "network-online.target" ];
+    wants = [ "network-online.target" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = lib.getExe (pkgs.writeShellApplication {
+        name = "tundra-topology-azure";
+        runtimeInputs = [ pkgs.curl pkgs.coreutils ];
+        text = ''
+          mkdir -p /run/tundra
+          curl -fsS --noproxy '*' --retry 30 --retry-delay 2 --retry-all-errors -m 10 -H 'Metadata: true' \
+            "http://169.254.169.254/metadata/instance/compute/userData?api-version=2021-01-01&format=text" \
+            | base64 -d > /run/tundra/topology.in.partial
+          mv /run/tundra/topology.in.partial /run/tundra/topology.in
+        '';
+      });
+    };
+  };
+
   systemd.services.tundra-host-report-ready = {
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];

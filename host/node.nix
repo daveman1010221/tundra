@@ -22,29 +22,51 @@
 # address, and a route to the node's pods. The node waits for its address before it starts. Inside, the node manages
 # its pods' network itself. The machine is also 10.0.2.2 on that link, the address every Tundra image calls the host
 # (where slirp4netns put it on a development host), and answers DNS there, on the port the images ask (5300).
+#
+# The topology. One image serves every machine: what a machine is (its node's role, its name, its index among the
+# cluster's machines, the others' addresses) is its topology, read at boot (Polar's node-base, part 3.3). Each machine
+# says where it comes from (`tundra-topology-source`: on Azure its user data, in a test a file), into
+# /run/tundra/topology.in; `tundra-topology` checks it and publishes it as /run/tundra/topology.json, and sets the
+# kernel's hostname to the node's name (V-242404: a node's name is its host's). Everything after reads that. A machine
+# whose topology is missing or malformed holds: its node never starts.
 { config, lib, pkgs, ... }:
 let
   cfg = config.tundra.node;
   uid = 900;
   podman = config.virtualisation.podman.package;
   container = "tundra-node";
-  node = cfg.build;
+  topology = "/run/tundra/topology.json";
   # Each of the node's volumes, by a name made from where it is mounted (/var/lib/kubelet: tundra-var-lib-kubelet).
   volumeName = path: "tundra" + lib.replaceStrings [ "/" ] [ "-" ] path;
 
-  # The node's addresses, from its index among the cluster's machines: the link's two ends (a /30), and its pods' range.
-  i = toString cfg.index;
-  hostIp = "10.77.${i}.1";
-  nodeIp = "10.77.${i}.2";
-  podCidr = "10.244.${i}.0/24";
-  # The other machines' nodes and pods, routed through each machine's own address (until the overlay carries them,
-  # part 3.3).
-  peerRoutes = lib.concatMapStrings (p: ''
-    ip route replace 10.77.${toString p.index}.0/30 via ${p.address}
-    ip route replace 10.244.${toString p.index}.0/24 via ${p.address}
-  '') cfg.peers;
-  # A control plane runs no pods: like cluster.sh's, it is given no privilege, no host modules.
-  runsPods = cfg.role != "control-plane";
+  # The node's addresses, from its index among the cluster's machines (the topology's): the link's two ends (a /30), and
+  # its pods' range. Shell, for the scripts below, read once from the published topology; exported, since not every
+  # script uses all four.
+  addresses = ''
+    index=$(jq -r .index ${topology})
+    name=$(jq -r .name ${topology})
+    host_ip=10.77.$index.1
+    node_ip=10.77.$index.2
+    pod_cidr=10.244.$index.0/24
+    export name host_ip node_ip pod_cidr
+  '';
+
+  # The topology, checked: a name a node may have, one of the roles, an index in range, and peers each with an index
+  # in range, not the machine's own, and an IPv4 address.
+  checkTopology = pkgs.writeShellApplication {
+    name = "tundra-topology";
+    runtimeInputs = [ pkgs.jq pkgs.coreutils ];
+    text = ''
+      until [ -s /run/tundra/topology.in ]; do sleep 1; done
+      jq -e -f ${./topology.jq} /run/tundra/topology.in >/dev/null || { echo "tundra-topology: malformed; the node holds" >&2; exit 1; }
+      jq '{name, role, index, peers: (.peers // [])}' /run/tundra/topology.in > ${topology}.partial
+      chmod 0444 ${topology}.partial
+      mv ${topology}.partial ${topology}
+      name=$(jq -r .name ${topology})
+      echo "$name" > /proc/sys/kernel/hostname
+      echo "tundra-topology: $name, $(jq -r .role ${topology}), index $(jq -r .index ${topology}), $(jq '.peers | length' ${topology}) peers"
+    '';
+  };
   # Every Tundra image's name for the host (its CoreDNS forwards to 10.0.2.2:5300).
   theHost = "10.0.2.2";
   # Where the node's user says which process holds its network namespace.
@@ -84,8 +106,9 @@ let
   '';
   plumb = pkgs.writeShellApplication {
     name = "tundra-node-network";
-    runtimeInputs = [ pkgs.iproute2 pkgs.util-linux pkgs.nftables pkgs.coreutils pkgs.gnugrep ];
+    runtimeInputs = [ pkgs.iproute2 pkgs.util-linux pkgs.nftables pkgs.coreutils pkgs.gnugrep pkgs.jq ];
     text = ''
+      ${addresses}
       # The process named is the node's user's, in a network and a user namespace that are not the machine's: what the
       # machine plumbs is then the user's own, and gives it nothing it could not have made itself.
       theirs() {
@@ -101,16 +124,21 @@ let
         in_node() { nsenter --target "$pid" --net "$@"; }
         ip link del tundra0 2>/dev/null || true
         ip link add tundra0 type veth peer name eth0 netns "$pid"
-        ip addr add ${hostIp}/30 dev tundra0
+        ip addr add "$host_ip/30" dev tundra0
         ip addr add ${theHost}/32 dev tundra0
         ip link set tundra0 up
         in_node ip link set lo up
-        in_node ip addr add ${nodeIp}/30 dev eth0
+        in_node ip addr add "$node_ip/30" dev eth0
         in_node ip link set eth0 up
-        in_node ip route add default via ${hostIp}
-        ip route replace ${podCidr} via ${nodeIp} dev tundra0
-        ${peerRoutes}
-        echo "tundra-node-network: the node's link is up (process $pid; node ${nodeIp}, pods ${podCidr})"
+        in_node ip route add default via "$host_ip"
+        ip route replace "$pod_cidr" via "$node_ip" dev tundra0
+        # The other machines' nodes and pods, through each machine's own address (until the overlay carries them,
+        # part 3.3).
+        jq -r '.peers[] | "\(.index) \(.address)"' ${topology} | while read -r peer address; do
+          ip route replace "10.77.$peer.0/30" via "$address"
+          ip route replace "10.244.$peer.0/24" via "$address"
+        done
+        echo "tundra-node-network: the node's link is up (process $pid; node $node_ip, pods $pod_cidr)"
       }
 
       nft -f ${netRules}
@@ -129,24 +157,26 @@ let
   # The node's container, as `just up` runs it, in the foreground under its service: systemd supervises conmon, and
   # hears from it once the container runs. It joins the namespace its user holds, once the machine has given that its
   # address, and is told its address and pods' range, as cluster.sh tells a cluster's node. Its root and its settings
-  # (command, user, working directory, environment) are what its image would carry.
-  run = pkgs.writeShellApplication {
-    name = "tundra-node-run";
+  # (command, user, working directory, environment) are what its image would carry. One for each role the image
+  # carries; the topology's role chooses.
+  runFor = role: node: let runsPods = role != "control-plane"; in pkgs.writeShellApplication {
+    name = "tundra-node-run-${role}";
     runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.util-linux pkgs.jq ];
     text = ''
+      ${addresses}
       settings=${node.rootfsConfig}
       env=()
       while IFS= read -r e; do env+=(--env "$e"); done < <(jq -r '.Env[]' "$settings")
       mapfile -t command < <(jq -r '.Cmd[]' "$settings")
       until [ -s ${netnsPid} ]; do sleep 1; done
       pid=$(cat ${netnsPid})
-      until podman unshare nsenter --target "$pid" --net ip -4 -o addr show dev eth0 2>/dev/null | grep -q ' ${nodeIp}/'; do
+      until podman unshare nsenter --target "$pid" --net ip -4 -o addr show dev eth0 2>/dev/null | grep -q " $node_ip/"; do
         sleep 2
       done
       exec podman run \
         --name ${container} --replace --rm \
         --sdnotify=conmon --cgroups=split \
-        --hostname ${config.networking.hostName} \
+        --hostname "$name" \
         --network "ns:/proc/$pid/ns/net" \
         --dns ${theHost} --dns-search=. \
         ${lib.optionalString runsPods "--privileged --pids-limit -1 --cgroupns=private --ipc=host --security-opt seccomp=unconfined --security-opt apparmor=unconfined --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro"} \
@@ -155,34 +185,47 @@ let
         ${lib.concatStringsSep " " (lib.mapAttrsToList (path: size: "--mount type=tmpfs,destination=${path},tmpfs-size=${size}") node.scratch)} \
         ${lib.concatMapStringsSep " " (path: "--volume ${volumeName path}:${path}") (node.volumes ++ node.writtenVolumes)} \
         --user "$(jq -r .User "$settings")" --workdir "$(jq -r .WorkingDir "$settings")" "''${env[@]}" \
-        --env NODE_NAME=${config.networking.hostName} \
-        --env NODE_IP=${nodeIp} \
-        --env POD_CIDR=${podCidr} \
+        --env NODE_NAME="$name" \
+        --env NODE_IP="$node_ip" \
+        --env POD_CIDR="$pod_cidr" \
         ${node.rootfs} "''${command[@]}"
     '';
   };
+  # The role, from the topology, chooses which of the image's nodes runs.
+  byRole = what: pkgs.writeShellApplication {
+    name = "tundra-node-${what.name}";
+    runtimeInputs = [ pkgs.jq ];
+    text = ''
+      case "$(jq -r .role ${topology})" in
+      ${lib.concatStrings (lib.mapAttrsToList (role: node: ''
+        ${role}) exec ${lib.getExe (what.for role node)} ;;
+      '') cfg.builds)}
+        *) echo "tundra-node: this image carries no node of the role its topology names" >&2; exit 1 ;;
+      esac
+    '';
+  };
+  run = byRole { name = "run"; for = runFor; };
 
   # Once, and again harmlessly, by the node's role. A single node: its PKI (`just init`'s _gen-pki), then untainted
   # once Ready (_untaint), so its own pods schedule. A control plane: its PKI, as cluster.sh's _gen-pki makes it, until
   # its API server answers. A worker: joined once its credentials are carried to it, until its node is Ready.
-  name = config.networking.hostName;
-  init = pkgs.writeShellApplication {
-    name = "tundra-node-init";
+  initFor = role: node: pkgs.writeShellApplication {
+    name = "tundra-node-init-${role}";
     runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.jq ];
-    text = {
+    text = addresses + {
       single = ''
-        podman exec ${container} tundra-pki init --role single --node ${name} --ip ${nodeIp}
+        podman exec ${container} tundra-pki init --role single --node "$name" --ip "$node_ip"
         k() { podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
         until k get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
         k taint nodes --all node-role.kubernetes.io/control-plane- 2>/dev/null || true
-        echo "tundra-node: ${name} is Ready"
+        echo "tundra-node: $name is Ready"
       '';
       control-plane = ''
-        podman exec ${container} tundra-pki init --role control-plane --node ${name} --ip ${nodeIp}
+        podman exec ${container} tundra-pki init --role control-plane --node "$name" --ip "$node_ip"
         until podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf get --raw /readyz >/dev/null 2>&1; do
           sleep 3
         done
-        echo "tundra-node: ${name}, the control plane, answers"
+        echo "tundra-node: $name, the control plane, answers"
       '';
       # A worker carries no kubectl: its kubelet's own health, on the port its image registers, says it runs; the
       # control plane says it is Ready.
@@ -190,38 +233,21 @@ let
         until podman exec ${container} test -s /etc/kubernetes/kubelet.conf 2>/dev/null; do sleep 3; done
         healthz=$(jq -r '.kubelet.healthz | "http://\(.bind):\(.port)/healthz"' ${node.rootfs}/etc/tundra/ports.json)
         until podman exec ${container} curl -fsS "$healthz" >/dev/null 2>&1; do sleep 3; done
-        echo "tundra-node: ${name}, joined, runs its kubelet"
+        echo "tundra-node: $name, joined, runs its kubelet"
       '';
-    }.${cfg.role};
+    }.${role};
   };
+  init = byRole { name = "init"; for = initFor; };
 in
 {
   options.tundra.node = {
-    build = lib.mkOption {
-      type = lib.types.attrs;
-      description = "The node as the flake's mkNode builds it: its rootfs and rootfsConfig, its volumes and writtenVolumes, and its scratch tmpfs with their sizes.";
+    builds = lib.mkOption {
+      type = lib.types.attrsOf lib.types.attrs;
+      description = "The nodes the image carries, by role (single, control-plane, worker), each as the flake's mkNode builds it: its rootfs and rootfsConfig, its volumes and writtenVolumes, and its scratch tmpfs with their sizes. The topology's role chooses which runs.";
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;
       description = "The disk the node's state is kept on, by a name of its own (never the kernel's), given a filesystem the first time it is used.";
-    };
-    role = lib.mkOption {
-      type = lib.types.enum [ "single" "control-plane" "worker" ];
-      default = "single";
-      description = "What the machine's node is: a whole cluster on one node, a cluster's control plane, or a worker.";
-    };
-    peers = lib.mkOption {
-      type = lib.types.listOf (lib.types.submodule {
-        options.index = lib.mkOption { type = lib.types.ints.between 1 200; description = "The peer's index."; };
-        options.address = lib.mkOption { type = lib.types.str; description = "The peer machine's own address."; };
-      });
-      default = [ ];
-      description = "The cluster's other machines, whose nodes and pods are routed through their own addresses.";
-    };
-    index = lib.mkOption {
-      type = lib.types.ints.between 1 200;
-      default = 1;
-      description = "The machine's place among the cluster's: its node is 10.77.<index>.2, its pods 10.244.<index>.0/24.";
     };
   };
 
@@ -265,8 +291,23 @@ in
     };
     systemd.services."user@${toString uid}" = {
       overrideStrategy = "asDropin";
-      requires = [ "tundra-home.service" ];
-      after = [ "tundra-home.service" ];
+      requires = [ "tundra-home.service" "tundra-topology.service" ];
+      after = [ "tundra-home.service" "tundra-topology.service" ];
+    };
+
+    # The machine's topology, from wherever the machine says (`tundra-topology-source`), checked and published.
+    systemd.services.tundra-topology = {
+      description = "The machine's topology, checked";
+      wantedBy = [ "multi-user.target" ];
+      wants = [ "tundra-topology-source.service" ];
+      after = [ "tundra-topology-source.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = lib.getExe checkTopology;
+        StandardOutput = "journal+console";
+        TimeoutStartSec = 600;
+      };
     };
 
     virtualisation.podman.enable = true;
@@ -304,7 +345,8 @@ in
     systemd.services.tundra-node-network = {
       description = "The Tundra node's network, plumbed by the machine";
       wantedBy = [ "multi-user.target" ];
-      after = [ "network.target" ];
+      requires = [ "tundra-topology.service" ];
+      after = [ "network.target" "tundra-topology.service" ];
       serviceConfig = {
         ExecStart = lib.getExe plumb;
         StandardOutput = "journal+console";

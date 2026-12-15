@@ -7,17 +7,20 @@
 # across machines, on its own evidence, is the identity work's (Polar's docs/plans/node-base.md, part 3.7), and not
 # built yet. What this shows is the rest: both roles on machines, the API server reaching a kubelet on another machine
 # at its node's own address, and pods running on the worker. (Polar's docs/plans/node-base.md, part 3.2, step 3a.)
-{ controlPlane, worker }:
+{ builds }:
 { lib, ... }:
 let
   host = import ./host-machine.nix;
-  machine = { role, build, index, peer, peerIndex }: { nodes, ... }: {
-    imports = [ host.machine ../host/node.nix ];
-    tundra.node = {
-      inherit role build index;
-      stateDevice = "/dev/disk/by-id/virtio-tundra-state";
-      peers = [ { index = peerIndex; address = nodes.${peer}.networking.primaryIPAddress; } ];
-    };
+  # A machine of the cluster: the same image for both (every role's node), its topology saying which it is.
+  machine = { name, role, index, peer, peerIndex }: { nodes, ... }: {
+    imports = [
+      host.machine ../host/node.nix
+      (host.topology {
+        inherit name role index;
+        peers = [ { index = peerIndex; address = nodes.${peer}.networking.primaryIPAddress; } ];
+      })
+    ];
+    tundra.node = { inherit builds; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     # The machine's uplink is its first interface; the test's network between machines is the second, which the test
     # framework addresses itself.
     systemd.network.networks."10-uplink".matchConfig.Name = lib.mkForce "eth0";
@@ -30,8 +33,8 @@ let
 in
 {
   name = "host-cluster";
-  nodes.cp = machine { role = "control-plane"; build = controlPlane; index = 1; peer = "w1"; peerIndex = 2; };
-  nodes.w1 = machine { role = "worker"; build = worker; index = 2; peer = "cp"; peerIndex = 1; };
+  nodes.cp = machine { name = "cp"; role = "control-plane"; index = 1; peer = "w1"; peerIndex = 2; };
+  nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "cp"; peerIndex = 1; };
 
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) cp w1; } + ''
     import base64, json, shlex

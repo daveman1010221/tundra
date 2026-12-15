@@ -1289,6 +1289,8 @@
         nodeImage         = nodeSingle.image;
         nodeControlPlane  = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; };
         nodeWorker        = mkNode { configNixPath = ./worker.nix; role = "worker"; };
+        # Every role's node, as a machine's image carries them: its topology chooses which runs (host/node.nix).
+        nodeBuilds = { single = nodeSingle; control-plane = nodeControlPlane; worker = nodeWorker; };
         controlPlaneImage = nodeControlPlane.image;
         workerImage       = nodeWorker.image;
 
@@ -1458,7 +1460,12 @@
             { nixpkgs.hostPlatform = system; }
             ./host/azure.nix
             ./host/node.nix
-            { tundra.node = { build = nodeSingle; stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2"; }; }
+            {
+              tundra.node = {
+                builds = nodeBuilds;
+                stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2";
+              };
+            }
           ];
         };
         hostPkgs = nixpkgs-host.legacyPackages.${system};
@@ -1483,9 +1490,42 @@
 
         checks.tundra-check = tundraCheck;
         checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
-        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { node = nodeSingle; });
-        checks.host-cluster = hostPkgs.testers.runNixOSTest
-          (import ./tests/host-cluster.nix { controlPlane = nodeControlPlane; worker = nodeWorker; });
+        # The topology's check (host/topology.jq), which decides whether a machine's node may start: what it accepts, and
+        # each malformed topology it refuses, for its own reason.
+        checks.host-topology = let
+          good = [
+            { name = "u7a-single"; role = "single"; index = 1; }
+            { name = "cp"; role = "control-plane"; index = 1; peers = [ { index = 2; address = "10.0.0.5"; } ]; }
+            { name = "w12"; role = "worker"; index = 12; peers = [ { index = 1; address = "192.168.1.1"; } { index = 200; address = "255.255.255.0"; } ]; }
+          ];
+          bad = {
+            no-name = { role = "single"; index = 1; };
+            upper-case-name = { name = "Node"; role = "single"; index = 1; };
+            name-ends-in-dash = { name = "node-"; role = "single"; index = 1; };
+            unknown-role = { name = "n"; role = "master"; index = 1; };
+            index-zero = { name = "n"; role = "single"; index = 0; };
+            index-too-large = { name = "n"; role = "single"; index = 201; };
+            index-not-whole = { name = "n"; role = "single"; index = 1.5; };
+            index-a-string = { name = "n"; role = "single"; index = "1"; };
+            peers-not-a-list = { name = "n"; role = "worker"; index = 1; peers = { index = 2; address = "10.0.0.2"; }; };
+            peer-address-out-of-range = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "300.0.0.1"; } ]; };
+            peer-address-a-name = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "cp.local"; } ]; };
+            peer-address-v6 = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "fd00::1"; } ]; };
+            peer-is-itself = { name = "n"; role = "worker"; index = 1; peers = [ { index = 1; address = "10.0.0.1"; } ]; };
+            peer-twice = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "10.0.0.2"; } { index = 2; address = "10.0.0.3"; } ]; };
+          };
+          json = t: pkgs.writeText "topology.json" (builtins.toJSON t);
+        in pkgs.runCommand "tundra-host-topology" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          ${pkgs.lib.concatMapStrings (t: ''
+            jq -e -f ${./host/topology.jq} ${json t} >/dev/null || { echo "refused a good topology: ${t.name}"; exit 1; }
+          '') good}
+          ${pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (why: t: ''
+            if jq -e -f ${./host/topology.jq} ${json t} >/dev/null 2>&1; then echo "accepted a malformed topology: ${why}"; exit 1; fi
+          '') bad)}
+          echo "${toString (builtins.length good)} accepted, ${toString (builtins.length (builtins.attrNames bad))} refused" > $out
+        '';
+        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { builds = nodeBuilds; });
+        checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPki;
 
         packages = {

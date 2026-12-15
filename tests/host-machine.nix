@@ -17,6 +17,15 @@
     };
   };
 
+  # A machine's topology as a test gives it (host/node.nix reads it from `tundra-topology-source`), in place of Azure's
+  # user data, which the machine's own source reads.
+  topology = t: { lib, pkgs, ... }: {
+    systemd.services.tundra-topology-source.serviceConfig.ExecStart = lib.mkForce (pkgs.writeShellScript "tundra-topology-test" ''
+      mkdir -p /run/tundra
+      cp ${pkgs.writeText "topology.json" (builtins.toJSON t)} /run/tundra/topology.in
+    '');
+  };
+
   # The test script's start: each machine's disk, a copy-on-write layer over its built image, and the machine started
   # from it (the disk is named to QEMU at start, so each machine is started as its disk is made).
   bootFromImage = machines: ''
