@@ -4,7 +4,7 @@
 # runs the single node rootless as its user `tundra`, from the image in its own store, with nothing pulled (the test
 # machine has no network beyond itself), until the node is Ready and runs its own pods. (Polar's
 # docs/plans/node-base.md, part 3.2.)
-{ nodeImage }:
+{ node }:
 { lib, ... }:
 let host = import ./host-machine.nix; in
 {
@@ -12,7 +12,7 @@ let host = import ./host-machine.nix; in
   nodes.machine = { ... }: {
     imports = [ host.machine ../host/node.nix ];
     # Named by its serial, as every disk is named: the kernel's names follow the order disks are found in.
-    tundra.node = { image = nodeImage; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
+    tundra.node = { build = node; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     virtualisation = {
       emptyDiskImages = [ { size = 16384; driveConfig.deviceExtraOpts.serial = "tundra-state"; } ];
       memorySize = 6144;
@@ -34,6 +34,13 @@ let host = import ./host-machine.nix; in
       machine.wait_until_succeeds("systemctl --user -M tundra@ is-active tundra-node.service", timeout=600)
       owner = machine.succeed("ps -o user= -p $(pgrep -f 'conmon.*tundra-node' | head -1)").strip()
       assert owner == "tundra", f"the node's conmon runs as {owner!r}"
+    with subtest("the node runs from the machine's store, read-only, with nothing loaded or copied"):
+      assert in_node("readlink -f /bin/kubelet").startswith("/nix/store/")
+      machine.fail("su -s /bin/sh tundra -c 'cd; XDG_RUNTIME_DIR=/run/user/$(id -u) podman exec tundra-node touch /bin/written'")
+      images = machine.succeed("su -s /bin/sh tundra -c 'cd; XDG_RUNTIME_DIR=/run/user/$(id -u) podman images -q'").strip()
+      assert images == "", f"podman holds images: {images!r}"
+      # Its scratch space is bounded: /run's tmpfs is 64 MiB, not half the machine's memory.
+      assert in_node("df -k --output=size /run").split()[-1] == "65536"
     with subtest("the machine plumbs the node's network: its link, its address, its resolver"):
       machine.wait_until_succeeds("journalctl -u tundra-node-network | grep -q 'the node.s link is up'", timeout=120)
       assert "10.77.1.1/30" in machine.succeed("ip -4 -o addr show dev tundra0")

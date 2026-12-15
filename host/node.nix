@@ -10,7 +10,10 @@
 #   - the kernel key quota raised, since every container on the node draws on the user's;
 #   - its state on a disk of its own, the machine's root being in memory;
 #   - its network, which the machine plumbs (part 3.3), as cluster.sh's hub does on a development host.
-# The node's image is in the machine's own store, loaded by the node's service: nothing is pulled.
+# The node runs from the machine's own store: its root is the node's directory there (nix-container-lib's rootfs),
+# read-only, with the store mounted in read-only, so every byte it runs is read from the store, as dm-verity checks it
+# there, and none is copied out of it; nothing is pulled. It writes only to its volumes, on the state disk, and to the
+# small tmpfs its image names, each of a bounded size.
 #
 # The network. The node's user makes the node's network namespace, inside its own user namespace (podman's), so the
 # node holds the network rights a kubelet and its CNI need there, and no others; a process of the user holds it open
@@ -25,15 +28,9 @@ let
   uid = 900;
   podman = config.virtualisation.podman.package;
   container = "tundra-node";
-  # What `just up` names its volumes, and where the node keeps each (the image's own Volumes).
-  volumes = {
-    pki = "/etc/kubernetes";
-    etcd = "/var/lib/etcd";
-    kubelet = "/var/lib/kubelet";
-    containerd = "/var/lib/containerd";
-    local-path = "/opt/local-path-provisioner";
-    audit = "/var/log/kubernetes/audit";
-  };
+  node = cfg.build;
+  # Each of the node's volumes, by a name made from where it is mounted (/var/lib/kubelet: tundra-var-lib-kubelet).
+  volumeName = path: "tundra" + lib.replaceStrings [ "/" ] [ "-" ] path;
 
   # The node's addresses, from its index among the cluster's machines: the link's two ends (a /30), and its pods' range.
   i = toString cfg.index;
@@ -121,12 +118,17 @@ let
 
   # The node's container, as `just up` runs it, in the foreground under its service: systemd supervises conmon, and
   # hears from it once the container runs. It joins the namespace its user holds, once the machine has given that its
-  # address, and is told its address and pods' range, as cluster.sh tells a cluster's node.
+  # address, and is told its address and pods' range, as cluster.sh tells a cluster's node. Its root and its settings
+  # (command, user, working directory, environment) are what its image would carry.
   run = pkgs.writeShellApplication {
     name = "tundra-node-run";
-    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.util-linux ];
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.util-linux pkgs.jq ];
     text = ''
-      podman image exists ${cfg.imageName} || podman load --input ${cfg.image}
+      settings=${node.rootfsConfig}
+      env=()
+      while IFS= read -r e; do env+=(--env "$e"); done < <(jq -r '.Env[]' "$settings")
+      mapfile -t command < <(jq -r '.Cmd[]' "$settings")
+      until [ -s ${netnsPid} ]; do sleep 1; done
       pid=$(cat ${netnsPid})
       until podman unshare nsenter --target "$pid" --net ip -4 -o addr show dev eth0 2>/dev/null | grep -q ' ${nodeIp}/'; do
         sleep 2
@@ -143,13 +145,16 @@ let
         --ipc=host \
         --security-opt seccomp=unconfined \
         --security-opt apparmor=unconfined \
-        --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
+        --rootfs --read-only --read-only-tmpfs=false \
+        --volume /nix/store:/nix/store:ro \
+        ${lib.concatStringsSep " " (lib.mapAttrsToList (path: size: "--mount type=tmpfs,destination=${path},tmpfs-size=${size}") node.scratch)} \
         --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
-        ${lib.concatStringsSep " " (lib.mapAttrsToList (v: path: "--volume tundra-${v}:${path}") volumes)} \
+        ${lib.concatMapStringsSep " " (path: "--volume ${volumeName path}:${path}") (node.volumes ++ node.writtenVolumes)} \
+        --user "$(jq -r .User "$settings")" --workdir "$(jq -r .WorkingDir "$settings")" "''${env[@]}" \
         --env NODE_NAME=${config.networking.hostName} \
         --env NODE_IP=${nodeIp} \
         --env POD_CIDR=${podCidr} \
-        ${cfg.imageName}
+        ${node.rootfs} "''${command[@]}"
     '';
   };
 
@@ -169,14 +174,9 @@ let
 in
 {
   options.tundra.node = {
-    image = lib.mkOption {
-      type = lib.types.package;
-      description = "The node's image, as the flake builds it (a docker archive, `podman load`'s input).";
-    };
-    imageName = lib.mkOption {
-      type = lib.types.str;
-      default = "localhost/tundra-node:1.37.1";
-      description = "The name the image carries once loaded.";
+    build = lib.mkOption {
+      type = lib.types.attrs;
+      description = "The node as the flake's mkNode builds it: its rootfs and rootfsConfig, its volumes and writtenVolumes, and its scratch tmpfs with their sizes.";
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;

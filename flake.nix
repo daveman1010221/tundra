@@ -1051,7 +1051,6 @@
           set -eu
           name=''${NODE_NAME:-u7s-node}
           grep -qw "$name" /etc/hosts || echo "127.0.0.1 $name" >> /etc/hosts
-          grep -q '^gpu:' /etc/group || echo "gpu:x:${gpuGid}:" >> /etc/group
           ${nodeIp}
           if [ -e /etc/tundra/10-tundra.conflist.in ]; then
             sed "s|@POD_CIDR@|''${POD_CIDR:-10.244.0.0/24}|" /etc/tundra/10-tundra.conflist.in > /etc/cni/net.d/10-tundra.conflist
@@ -1132,7 +1131,36 @@
               "control-plane" = "Rootless Kubernetes for developer workstations: a cluster's control plane";
               worker          = "Rootless Kubernetes for developer workstations: a cluster's worker node";
             }.${role};
-          in nix-container-lib.lib.${system}.mkContainer {
+
+            # The node's state, each a volume. Not /sys/fs/cgroup, /lib/modules or /run, which `just up` mounts (the
+            # cgroup filesystem, the host's modules, a tmpfs): as image volumes each was also an anonymous volume, a new
+            # one at every `podman run` and left behind by `podman rm`.
+            volumes = [ "/etc/kubernetes" ]
+              ++ pkgs.lib.optionals runsPods [ "/var/lib/kubelet" "/var/lib/containerd" "/opt/local-path-provisioner" ]
+              # The API server's audit log: 11 files of 100 MB at most (V-242462, V-242463).
+              ++ pkgs.lib.optionals runsControlPlane [ "/var/lib/etcd" "/var/log/kubernetes/audit" ];
+            # Where a node whose root is read-only (a machine's, host/node.nix) keeps what else it writes. Its pods'
+            # logs grow (23 to 188 MB on u7c's workers in a day), so they are a volume; the rest is runtime state, small
+            # (`podman diff` and `du` on u7c's nodes, 2026-12-15: at most 2 MB each), each a tmpfs of at most the size
+            # given, since a tmpfs's pages are the node's memory. Only the containerd registry directory
+            # tundra-prepare writes into, not the one beside it the image ships.
+            writtenVolumes = pkgs.lib.optionals runsPods [ "/var/log/pods" ];
+            scratch = {
+              "/run" = "64m";
+              "/run/lock" = "1m";
+              "/tmp" = "64m";
+              "/usr/libexec/kubernetes" = "1m";
+            } // pkgs.lib.optionalAttrs runsPods {
+              "/var/run" = "16m";
+              "/var/log/containers" = "4m";
+              "/var/lib/cni" = "16m";
+              "/etc/cni/net.d" = "1m";
+              "/etc/containerd/certs.d/localhost:30500" = "1m";
+              "/opt/containerd" = "16m";
+            } // pkgs.lib.optionalAttrs runsControlPlane {
+              "/root" = "32m";
+            };
+          in (nix-container-lib.lib.${system}.mkContainer {
           inherit system pkgs;
           config = base // { services = base.services ++ extraServices; };
           inputs        = { inherit vigil-rs; };
@@ -1163,6 +1191,10 @@
           extraCommands = ''
             # tools that look in /sbin find them in /bin (every package here has its sbin tools in bin too)
             [ -e sbin ] || ln -s bin sbin
+
+            # The gpu group, at its fixed ID, in the image's own /etc/group: written here once, not at every start (a
+            # node whose root is read-only cannot write it then)
+            grep -q '^gpu:' etc/group || echo "gpu:x:${gpuGid}:" >> etc/group
 
             # /etc/kubernetes is populated at runtime by just init
             mkdir -p etc/kubernetes/pki
@@ -1236,33 +1268,25 @@
             cp ${hostDnsRules} etc/tundra/host-dns.nft
           '' + ''
 
-            touch etc/resolv.conf
+            touch etc/resolv.conf etc/hosts
             echo "u7s-node" > etc/hostname
+
+            # Every mount point, made here: a read-only root cannot make one (the store, the volumes, the tmpfs)
+            mkdir -p nix/store ${pkgs.lib.concatMapStringsSep " " (d: pkgs.lib.removePrefix "/" d)
+              (volumes ++ writtenVolumes ++ builtins.attrNames scratch)}
           '';
 
           extraConfig = {
-            # The node's state. Not /sys/fs/cgroup, /lib/modules or /run, which `just up` mounts (the cgroup filesystem,
-            # the host's modules, a tmpfs): as image volumes each was also an anonymous volume, a new one at every
-            # `podman run` and left behind by `podman rm`.
-            Volumes = {
-              "/etc/kubernetes"       = {};
-            } // pkgs.lib.optionalAttrs runsPods {
-              "/var/lib/kubelet"      = {};
-              "/var/lib/containerd"   = {};
-              "/opt/local-path-provisioner" = {};
-            } // pkgs.lib.optionalAttrs runsControlPlane {
-              "/var/lib/etcd"         = {};
-              # The API server's audit log: 11 files of 100 MB at most (V-242462, V-242463).
-              "/var/log/kubernetes/audit" = {};
-            };
+            Volumes = pkgs.lib.genAttrs volumes (_: {});
             Labels = {
               "org.opencontainers.image.description" = description;
               "org.opencontainers.image.version"     = k8sVersion;
             };
           };
-        };
+        }) // { inherit volumes writtenVolumes scratch; };
 
-        nodeImage         = (mkNode { configNixPath = ./node.nix;          role = "single";        }).image;
+        nodeSingle        = mkNode { configNixPath = ./node.nix; role = "single"; };
+        nodeImage         = nodeSingle.image;
         controlPlaneImage = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; }).image;
         workerImage       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        }).image;
 
@@ -1432,7 +1456,7 @@
             { nixpkgs.hostPlatform = system; }
             ./host/azure.nix
             ./host/node.nix
-            { tundra.node = { image = nodeImage; stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2"; }; }
+            { tundra.node = { build = nodeSingle; stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2"; }; }
           ];
         };
         hostPkgs = nixpkgs-host.legacyPackages.${system};
@@ -1457,7 +1481,7 @@
 
         checks.tundra-check = tundraCheck;
         checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
-        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { inherit nodeImage; });
+        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { node = nodeSingle; });
         checks.tundra-pki = tundraPki;
 
         packages = {
