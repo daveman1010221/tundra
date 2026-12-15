@@ -11,9 +11,10 @@ let host = import ./host-machine.nix; in
   name = "host-node";
   nodes.machine = { ... }: {
     imports = [ host.machine ../host/node.nix ];
-    tundra.node = { image = nodeImage; stateDevice = "/dev/vdb"; };
+    # Named by its serial, as every disk is named: the kernel's names follow the order disks are found in.
+    tundra.node = { image = nodeImage; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     virtualisation = {
-      emptyDiskImages = [ 16384 ];
+      emptyDiskImages = [ { size = 16384; driveConfig.deviceExtraOpts.serial = "tundra-state"; } ];
       memorySize = 6144;
       cores = 4;
     };
@@ -21,7 +22,9 @@ let host = import ./host-machine.nix; in
   testScript = { nodes, ... }: host.bootFromImage nodes.machine + ''
     machine.wait_for_unit("multi-user.target")
     with subtest("the node's state is on its own disk, the user's"):
-      machine.wait_until_succeeds("test \"$(findmnt -no SOURCE /var/lib/tundra)\" = /dev/vdb", timeout=120)
+      machine.wait_until_succeeds(
+        "test \"$(findmnt -no SOURCE /var/lib/tundra)\" = \"$(readlink -f /dev/disk/by-id/virtio-tundra-state)\"",
+        timeout=120)
       assert machine.succeed("stat -c %U /var/lib/tundra").strip() == "tundra"
     with subtest("the node runs, rootless, as tundra"):
       machine.wait_until_succeeds("systemctl --user -M tundra@ is-active tundra-node.service", timeout=600)

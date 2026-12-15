@@ -57,6 +57,7 @@ let
           echo "tundra-host: disk $(basename "$d"): namespace $(cat "$d/nsid"), $(find "$d/" -maxdepth 1 -name 'nvme*p*' | wc -l) partitions"
         done
         echo "tundra-host: data disks: $(find /dev/disk/azure/data/by-lun -mindepth 1 -printf '%f ' 2>/dev/null || true)"
+        echo "tundra-host: disks by id: $(find /dev/disk/by-id -mindepth 1 -name 'nvme-*' -printf '%f ' 2>/dev/null || true)"
       } | tee /dev/ttyS0
     '';
   };
