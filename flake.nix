@@ -1455,33 +1455,55 @@
         # same serial (SN: 00000) and a random EUI, so the namespace is what tells them apart: namespace 1 is the OS
         # disk and a data disk's is its LUN plus 2 (seen on a D2as_v6, 2026-12-15; Microsoft's azure-vm-utils rules
         # map them so). The name without the namespace is any one of them.
-        hostAzure = nixpkgs-host.lib.nixosSystem {
-          modules = [
-            { nixpkgs.hostPlatform = system; }
-            ./host/azure.nix
-            ./host/node.nix
-            {
-              tundra.node = {
-                builds = nodeBuilds;
-                stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2";
-              };
-            }
-          ];
+        # A machine for Azure carrying the given nodes (`builds`, by role) and whatever else `modules` add: the machine,
+        # its image and the same as a fixed VHD. Tundra's own carries Tundra's nodes; a composer (Polar) gives its own
+        # nodes and modules (lib.host).
+        mkHost = { builds, modules ? [ ] }: let
+          machine = nixpkgs-host.lib.nixosSystem {
+            modules = [
+              { nixpkgs.hostPlatform = system; }
+              ./host/azure.nix
+              ./host/node.nix
+              {
+                tundra.node = {
+                  inherit builds;
+                  stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2";
+                };
+              }
+            ] ++ modules;
+          };
+          image = machine.config.system.build.image;
+        in {
+          inherit machine image;
+          vhd = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
+            raw=${image}/${machine.config.image.filePath}
+            cp "$raw" disk.raw && chmod u+w disk.raw
+            mib=$(( ( $(stat -c %s disk.raw) + 1048575 ) / 1048576 ))
+            truncate -s "''${mib}M" disk.raw
+            qemu-img convert -f raw -O vpc -o subformat=fixed,force_size disk.raw "$out"
+          '';
         };
+        tundraHost = mkHost { builds = nodeBuilds; };
+        hostAzure = tundraHost.machine;
         hostPkgs = nixpkgs-host.legacyPackages.${system};
-        hostImage = hostAzure.config.system.build.image;
-        hostImageAzure = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
-          raw=${hostImage}/${hostAzure.config.image.filePath}
-          cp "$raw" disk.raw && chmod u+w disk.raw
-          mib=$(( ( $(stat -c %s disk.raw) + 1048575 ) / 1048576 ))
-          truncate -s "''${mib}M" disk.raw
-          qemu-img convert -f raw -O vpc -o subformat=fixed,force_size disk.raw "$out"
-        '';
+        hostImage = tundraHost.image;
+        hostImageAzure = tundraHost.vhd;
 
       in {
         # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
         # Polar's, with its end effector.
         # Tagged by the caller (`tag`, "1.37.1-polar" say), so they never take the name of Tundra's own.
+        # Every role's node with what another flake adds to every node, as a machine carries them (lib.host's `builds`).
+        lib.nodeBuilds = { extraServices ? [], extraDerivations ? [], tag }: {
+          single          = mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; };
+          control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; };
+          worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; };
+        };
+        # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost).
+        lib.host = mkHost;
+        # The machine's modules and the tests' helpers, for a composer's own tests of its machine.
+        lib.hostTests = ./tests/host-machine.nix;
+
         lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
           node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
           controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; }).image;
