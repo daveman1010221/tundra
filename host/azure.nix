@@ -45,13 +45,18 @@ let
   # verity.
   marker = pkgs.writeShellApplication {
     name = "tundra-host-marker";
-    runtimeInputs = [ pkgs.util-linux pkgs.lvm2 pkgs.gnugrep pkgs.coreutils ];
+    runtimeInputs = [ pkgs.util-linux pkgs.lvm2 pkgs.gnugrep pkgs.coreutils pkgs.findutils ];
     text = ''
       {
         echo "tundra-host: booted $(uname -r)"
         echo "tundra-host: memory encryption: $(dmesg | grep -iE 'Memory Encryption Features active|isolation type|SEV-SNP' | head -3 | tr '\n' ';' || true)"
         echo "tundra-host: store: $(dmsetup info --target verity usr 2>&1 | grep -E 'State' | tr -s ' ')"
         echo "tundra-host: root: $(findmnt --noheadings --output FSTYPE /)"
+        for d in /sys/block/nvme*; do
+          [ -e "$d/nsid" ] || continue
+          echo "tundra-host: disk $(basename "$d"): namespace $(cat "$d/nsid"), $(find "$d/" -maxdepth 1 -name 'nvme*p*' | wc -l) partitions"
+        done
+        echo "tundra-host: data disks: $(find /dev/disk/azure/data/by-lun -mindepth 1 -printf '%f ' 2>/dev/null || true)"
       } | tee /dev/ttyS0
     '';
   };
@@ -73,6 +78,15 @@ in
   boot.consoleLogLevel = 7;
   boot.kernelParams = [ "console=ttyS0,115200" "earlyprintk=ttyS0" ];
   virtualisation.hypervGuest.enable = true;
+
+  # Azure's disks by what they are, not by the kernel's names for them, which follow the order the disks are found in
+  # (the OS disk was nvme0n2 on a D2as_v6, 2026-12-15). Microsoft's own rule (azure-vm-utils, udev/80-azure-disk.rules)
+  # for a remote NVMe disk: namespace 1 is the OS disk, and a data disk's namespace is its LUN plus 2. So LUN 0, the
+  # node's state disk, is always /dev/disk/azure/data/by-lun/0.
+  services.udev.extraRules = ''
+    ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme*", ENV{DEVTYPE}=="disk", ENV{ID_MODEL}=="MSFT NVMe Accelerator v1.0", ATTR{nsid}=="1", SYMLINK+="disk/azure/os"
+    ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="nvme*", ENV{DEVTYPE}=="disk", ENV{ID_MODEL}=="MSFT NVMe Accelerator v1.0", ATTR{nsid}!="1", PROGRAM="${pkgs.bash}/bin/sh -ec 'echo $$((%s{nsid}-2))'", SYMLINK+="disk/azure/data/by-lun/%c"
+  '';
 
   fileSystems."/" = {
     fsType = "tmpfs";

@@ -1423,14 +1423,13 @@
 
         # The machine a node runs on in Azure (host/azure.nix), carrying the single node (host/node.nix): the image, and
         # the same as a fixed VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires). The
-        # node's state is on the machine's first data disk: on Azure's NVMe sizes the OS disk is nvme0n1 and the data
-        # disks follow it.
+        # node's state is on the machine's data disk at LUN 0, as host/azure.nix names it.
         hostAzure = nixpkgs-host.lib.nixosSystem {
           modules = [
             { nixpkgs.hostPlatform = system; }
             ./host/azure.nix
             ./host/node.nix
-            { tundra.node = { image = nodeImage; stateDevice = "/dev/nvme0n2"; }; }
+            { tundra.node = { image = nodeImage; stateDevice = "/dev/disk/azure/data/by-lun/0"; }; }
           ];
         };
         hostPkgs = nixpkgs-host.legacyPackages.${system};
