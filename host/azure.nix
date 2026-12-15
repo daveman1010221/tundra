@@ -93,6 +93,8 @@ in
   networking.enableIPv6 = false;
   networking.useNetworkd = true;
   networking.useDHCP = false;
+  # One interface up is enough to call the network online (a test machine has two).
+  systemd.network.wait-online.anyInterface = true;
   systemd.network.networks."10-uplink" = {
     matchConfig.Name = "eth* en*";
     networkConfig.DHCP = "ipv4";
@@ -113,6 +115,7 @@ in
     wantedBy = [ "multi-user.target" ];
     after = [ "network-online.target" ];
     wants = [ "network-online.target" ];
-    serviceConfig = { Type = "oneshot"; ExecStart = lib.getExe reportReady; StandardOutput = "journal+console"; };
+    # Started, not waited for: the boot does not hang on Azure's answer, and where there is no Azure it fails alone.
+    serviceConfig = { Type = "exec"; ExecStart = lib.getExe reportReady; StandardOutput = "journal+console"; };
   };
 }

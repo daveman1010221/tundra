@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # The Azure host image's own (host/azure.nix), newer than the nodes': at the nodes' pin (3ec63636) a dm-verity store
+    # never comes up in the initrd (nixpkgs' own appliance-repart-image-verity-store test times out there, on this host
+    # as well as ours), and at a349d4b3 it passes. It rejoins `nixpkgs` at the next update of the nodes' pin.
+    nixpkgs-host.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
     # vigild is the node's PID 1 and supervises its services; vigil is its CLI (`vigil services list`, `vigil logs`).
     vigil-rs.url = "github:daveman1010221/vigil-rs-nix";
@@ -19,7 +23,7 @@
     kube-nftpolicy.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
+  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
     # x86_64 Linux, and aarch64 Linux: an Apple-silicon Mac's podman machine, or an arm64 server.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -1403,7 +1407,8 @@
 
         # The machine a node runs on in Azure, its first experiment (host/azure.nix): the image, and the same as a fixed
         # VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires).
-        hostAzure = nixpkgs.lib.nixosSystem { modules = [ { nixpkgs.hostPlatform = system; } ./host/azure.nix ]; };
+        hostAzure = nixpkgs-host.lib.nixosSystem { modules = [ { nixpkgs.hostPlatform = system; } ./host/azure.nix ]; };
+        hostPkgs = nixpkgs-host.legacyPackages.${system};
         hostImage = hostAzure.config.system.build.image;
         hostImageAzure = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
           raw=${hostImage}/${hostAzure.config.image.filePath}
@@ -1424,7 +1429,7 @@
         };
 
         checks.tundra-check = tundraCheck;
-        checks.host-image = pkgs.testers.runNixOSTest ./tests/host-image.nix;
+        checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
         checks.tundra-pki = tundraPki;
 
         packages = {
