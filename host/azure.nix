@@ -64,8 +64,13 @@ in
   system.image.version = "0";
 
   boot.loader.grub.enable = false;
-  # Hyper-V's devices, as nixpkgs' Azure image has them; the console where Azure's serial console reads.
-  boot.initrd.kernelModules = [ "hv_vmbus" "hv_netvsc" "hv_utils" "hv_storvsc" ];
+  # Hyper-V's devices, as nixpkgs' Azure image has them; and its virtual PCI bus with the NVMe disk on it, which is how
+  # Azure's v6 sizes (the confidential ones among them) give a machine its disk: without pci_hyperv the initrd never
+  # sees the disk (found on Azure, 2026-12-14). MANA, the v6 sizes' network adapter, is on that bus too. The console where
+  # Azure's serial console reads, its kernel messages shown while this is an experiment.
+  boot.initrd.kernelModules = [ "hv_vmbus" "hv_netvsc" "hv_utils" "hv_storvsc" "pci_hyperv" "nvme" ];
+  boot.initrd.availableKernelModules = [ "mana" ];
+  boot.consoleLogLevel = 7;
   boot.kernelParams = [ "console=ttyS0,115200" "earlyprintk=ttyS0" ];
   virtualisation.hypervGuest.enable = true;
 
