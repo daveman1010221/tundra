@@ -63,6 +63,16 @@ pub static DECISIONS: &[Decision] = &[
                  the register and its checks meet; DoD's registration does not apply to it.",
         settled: Settled::Decided { on: "2026-12-13" },
     },
+    Decision {
+        id: "kernel-tunables-the-hosts",
+        rules: &["V-242434"],
+        reason: "The kubelet's kernel protection is off only where the kernel holds other values than the kubelet's \
+                 (vm.overcommit_memory, vm.panic_on_oom, kernel.panic, kernel.panic_on_oops, the root key quotas): a \
+                 development host's own kernel, which a rootless node cannot set, and with protection on the kubelet \
+                 would not start. It is judged from the values the kernel holds, never a declared marker: on Polar's \
+                 base image, which sets the kubelet's values, protection off is not met.",
+        settled: Settled::Decided { on: "2026-12-14" },
+    },
 ];
 
 /// The decision with `id`.
