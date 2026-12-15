@@ -1423,13 +1423,16 @@
 
         # The machine a node runs on in Azure (host/azure.nix), carrying the single node (host/node.nix): the image, and
         # the same as a fixed VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires). The
-        # node's state is on the machine's data disk at LUN 0, as host/azure.nix names it.
+        # node's state is on the machine's data disk at LUN 0, by the name udev gives it. Every Azure NVMe disk reports the
+        # same serial (SN: 00000) and a random EUI, so the namespace is what tells them apart: namespace 1 is the OS
+        # disk and a data disk's is its LUN plus 2 (seen on a D2as_v6, 2026-12-15; Microsoft's azure-vm-utils rules
+        # map them so). The name without the namespace is any one of them.
         hostAzure = nixpkgs-host.lib.nixosSystem {
           modules = [
             { nixpkgs.hostPlatform = system; }
             ./host/azure.nix
             ./host/node.nix
-            { tundra.node = { image = nodeImage; stateDevice = "/dev/disk/azure/data/by-lun/0"; }; }
+            { tundra.node = { image = nodeImage; stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2"; }; }
           ];
         };
         hostPkgs = nixpkgs-host.legacyPackages.${system};
