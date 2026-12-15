@@ -8,11 +8,17 @@
 #   - the cgroup controllers a kubelet in a user namespace needs, delegated to that user;
 #   - the kernel modules its pods' networking uses, loaded, since a rootless node cannot load them;
 #   - the kernel key quota raised, since every container on the node draws on the user's;
-#   - its state on a disk of its own, the machine's root being in memory.
+#   - its state on a disk of its own, the machine's root being in memory;
+#   - its network, which the machine plumbs (part 3.3), as cluster.sh's hub does on a development host.
 # The node's image is in the machine's own store, loaded by the node's service: nothing is pulled.
 #
-# This first form runs the single node (`tundra-node`) on podman's own user-mode network, as `just up` does; the host's
-# own plumbing of the node's network (part 3.3) replaces it next.
+# The network. The node's user makes the node's network namespace, inside its own user namespace (podman's), so the
+# node holds the network rights a kubelet and its CNI need there, and no others; a process of the user holds it open
+# and says which it is. The machine, as root, checks that process is the user's and in namespaces of its own, not the
+# machine's, then gives the namespace a veth pair to the machine (eth0 in the node, tundra0 on the machine), its
+# address, and a route to the node's pods. The node waits for its address before it starts. Inside, the node manages
+# its pods' network itself. The machine is also 10.0.2.2 on that link, the address every Tundra image calls the host
+# (where slirp4netns put it on a development host), and answers DNS there, on the port the images ask (5300).
 { config, lib, pkgs, ... }:
 let
   cfg = config.tundra.node;
@@ -29,25 +35,108 @@ let
     audit = "/var/log/kubernetes/audit";
   };
 
+  # The node's addresses, from its index among the cluster's machines: the link's two ends (a /30), and its pods' range.
+  i = toString cfg.index;
+  hostIp = "10.77.${i}.1";
+  nodeIp = "10.77.${i}.2";
+  podCidr = "10.244.${i}.0/24";
+  # Every Tundra image's name for the host (its CoreDNS forwards to 10.0.2.2:5300).
+  theHost = "10.0.2.2";
+  # Where the node's user says which process holds its network namespace.
+  netnsPid = "/run/user/${toString uid}/tundra/netns.pid";
+
+  # The user's side: a network namespace in podman's user namespace, held open by this process, which names itself.
+  hold = pkgs.writeShellScript "tundra-node-netns-hold" ''
+    echo $$ > ${netnsPid}
+    exec ${pkgs.util-linux}/bin/unshare --net ${pkgs.coreutils}/bin/sleep infinity
+  '';
+  netns = pkgs.writeShellApplication {
+    name = "tundra-node-netns";
+    runtimeInputs = [ podman pkgs.coreutils ];
+    text = ''
+      mkdir -p "$(dirname ${netnsPid})"
+      exec podman unshare ${hold}
+    '';
+  };
+
+  # The machine's side, as root: the node's link, once the holding process is shown to be the user's, and again
+  # whenever the namespace it holds changes. Its traffic out is the machine's (masqueraded), except to Azure's
+  # metadata service and platform endpoint, which no pod reaches.
+  netRules = pkgs.writeText "tundra-node.nft" ''
+    table ip tundra-node
+    delete table ip tundra-node
+    table ip tundra-node {
+      chain forward {
+        type filter hook forward priority filter; policy accept;
+        iifname "tundra0" ip daddr { 169.254.169.254, 168.63.129.16 } drop
+      }
+      chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr { 10.77.0.0/16, 10.244.0.0/16 } oifname != "tundra0" masquerade
+      }
+    }
+  '';
+  plumb = pkgs.writeShellApplication {
+    name = "tundra-node-network";
+    runtimeInputs = [ pkgs.iproute2 pkgs.util-linux pkgs.nftables pkgs.coreutils pkgs.gnugrep ];
+    text = ''
+      # The process named is the node's user's, in a network and a user namespace that are not the machine's: what the
+      # machine plumbs is then the user's own, and gives it nothing it could not have made itself.
+      theirs() {
+        local pid=$1 r e s f
+        [[ $pid =~ ^[0-9]+$ ]] || return 1
+        read -r _ r e s f < <(grep '^Uid:' "/proc/$pid/status" 2>/dev/null) || return 1
+        [ "$r $e $s $f" = "${toString uid} ${toString uid} ${toString uid} ${toString uid}" ] || return 1
+        [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || return 1
+        [ "$(readlink "/proc/$pid/ns/user")" != "$(readlink /proc/1/ns/user)" ]
+      }
+      plumb() {
+        local pid=$1
+        in_node() { nsenter --target "$pid" --net "$@"; }
+        ip link del tundra0 2>/dev/null || true
+        ip link add tundra0 type veth peer name eth0 netns "$pid"
+        ip addr add ${hostIp}/30 dev tundra0
+        ip addr add ${theHost}/32 dev tundra0
+        ip link set tundra0 up
+        in_node ip link set lo up
+        in_node ip addr add ${nodeIp}/30 dev eth0
+        in_node ip link set eth0 up
+        in_node ip route add default via ${hostIp}
+        ip route replace ${podCidr} via ${nodeIp} dev tundra0
+        echo "tundra-node-network: the node's link is up (process $pid; node ${nodeIp}, pods ${podCidr})"
+      }
+
+      nft -f ${netRules}
+      last=""
+      while true; do
+        pid=$(cat ${netnsPid} 2>/dev/null || true)
+        if [ -n "$pid" ] && theirs "$pid"; then
+          ns=$(readlink "/proc/$pid/ns/net")
+          if [ "$ns" != "$last" ] && plumb "$pid"; then last=$ns; fi
+        fi
+        sleep 2
+      done
+    '';
+  };
+
   # The node's container, as `just up` runs it, in the foreground under its service: systemd supervises conmon, and
-  # hears from it once the container runs. Its network is pasta's, laid out as slirp4netns lays out `just up`'s, which
-  # the single node's image expects (its address on tap0, 10.0.2.100; the host at 10.0.2.2, where pasta maps the
-  # host's loopback): this host's podman has dropped slirp4netns.
+  # hears from it once the container runs. It joins the namespace its user holds, once the machine has given that its
+  # address, and is told its address and pods' range, as cluster.sh tells a cluster's node.
   run = pkgs.writeShellApplication {
     name = "tundra-node-run";
-    runtimeInputs = [ podman pkgs.jq ];
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.util-linux ];
     text = ''
       podman image exists ${cfg.imageName} || podman load --input ${cfg.image}
-      # Without the service's notify socket: this container's readiness is not the node's (systemd took its exit for
-      # the service's failure).
-      api=$(env -u NOTIFY_SOCKET podman run --rm --entrypoint cat ${cfg.imageName} /etc/tundra/ports.json \
-        | jq -r '."kube-apiserver".api.port')
+      pid=$(cat ${netnsPid})
+      until podman unshare nsenter --target "$pid" --net ip -4 -o addr show dev eth0 2>/dev/null | grep -q ' ${nodeIp}/'; do
+        sleep 2
+      done
       exec podman run \
         --name ${container} --replace --rm \
         --sdnotify=conmon --cgroups=split \
         --hostname ${config.networking.hostName} \
-        --network pasta:-I,tap0,-a,10.0.2.100,-n,24,-g,10.0.2.2 \
-        --dns 10.0.2.2 --dns-search=. \
+        --network "ns:/proc/$pid/ns/net" \
+        --dns ${theHost} --dns-search=. \
         --privileged \
         --pids-limit -1 \
         --cgroupns=private \
@@ -55,10 +144,11 @@ let
         --security-opt seccomp=unconfined \
         --security-opt apparmor=unconfined \
         --tmpfs /run --tmpfs /run/lock --tmpfs /tmp \
-        --publish "127.0.0.1:${toString cfg.apiPort}:$api" \
         --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro \
         ${lib.concatStringsSep " " (lib.mapAttrsToList (v: path: "--volume tundra-${v}:${path}") volumes)} \
         --env NODE_NAME=${config.networking.hostName} \
+        --env NODE_IP=${nodeIp} \
+        --env POD_CIDR=${podCidr} \
         ${cfg.imageName}
     '';
   };
@@ -69,8 +159,7 @@ let
     name = "tundra-node-init";
     runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep ];
     text = ''
-      ip=$(podman exec ${container} tundra-node-ip)
-      podman exec ${container} tundra-pki init --role single --node ${config.networking.hostName} --ip "$ip"
+      podman exec ${container} tundra-pki init --role single --node ${config.networking.hostName} --ip ${nodeIp}
       k() { podman exec ${container} kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
       until k get nodes 2>/dev/null | grep -q ' Ready'; do sleep 3; done
       k taint nodes --all node-role.kubernetes.io/control-plane- 2>/dev/null || true
@@ -91,12 +180,12 @@ in
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;
-      description = "The disk the node's state is kept on, given a filesystem the first time it is used.";
+      description = "The disk the node's state is kept on, by a name of its own (never the kernel's), given a filesystem the first time it is used.";
     };
-    apiPort = lib.mkOption {
-      type = lib.types.port;
-      default = 6443;
-      description = "Where the machine itself reaches the node's API server, on its loopback only.";
+    index = lib.mkOption {
+      type = lib.types.ints.between 1 200;
+      default = 1;
+      description = "The machine's place among the cluster's: its node is 10.77.<index>.2, its pods 10.244.<index>.0/24.";
     };
   };
 
@@ -156,15 +245,55 @@ in
       "nf_tables" "nft_chain_nat" "nft_compat" "nft_ct" "nft_fib" "nft_fib_ipv4" "nft_limit" "nft_log" "nft_masq"
       "nft_nat" "nft_numgen" "nft_reject" "nft_reject_ipv4" "nf_reject_ipv4" "nf_log_syslog"
     ];
-    # Every container on a rootless node is the host user, drawing on one key quota (the README's Requirements).
     boot.kernel.sysctl = {
+      # Every container on a rootless node is the host user, drawing on one key quota (the README's Requirements).
       "kernel.keys.maxkeys" = 20000;
       "kernel.keys.maxbytes" = 2000000;
+      # The machine routes its node's traffic: the node's link to the machine's network (a divergence from a STIG rule
+      # that a machine which is not a router does not forward, to write down with the NixOS STIG's).
+      "net.ipv4.ip_forward" = 1;
     };
 
+    # The machine's resolver, which the node's CoreDNS forwards to, on the address and port every image asks; only that
+    # port is open to the node's link.
+    services.resolved = {
+      enable = true;
+      settings.Resolve.DNSStubListenerExtra = "${theHost}:5300";
+    };
+    networking.firewall.interfaces.tundra0 = {
+      allowedUDPPorts = [ 5300 ];
+      allowedTCPPorts = [ 5300 ];
+    };
+
+    systemd.services.tundra-node-network = {
+      description = "The Tundra node's network, plumbed by the machine";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ];
+      serviceConfig = {
+        ExecStart = lib.getExe plumb;
+        StandardOutput = "journal+console";
+        Restart = "always";
+        RestartSec = 5;
+      };
+    };
+
+    systemd.user.services.tundra-node-netns = {
+      description = "The Tundra node's network namespace, in its user's own";
+      wantedBy = [ "default.target" ];
+      unitConfig.ConditionUser = "tundra";
+      path = [ "/run/wrappers" ];
+      serviceConfig = {
+        ExecStart = lib.getExe netns;
+        Restart = "always";
+        RestartSec = 5;
+      };
+    };
     systemd.user.services.tundra-node = {
       description = "The Tundra node";
       wantedBy = [ "default.target" ];
+      # A new namespace means a new node: the old one's network went with the old namespace.
+      bindsTo = [ "tundra-node-netns.service" ];
+      after = [ "tundra-node-netns.service" ];
       unitConfig = {
         ConditionUser = "tundra";
         RequiresMountsFor = "/var/lib/tundra";
