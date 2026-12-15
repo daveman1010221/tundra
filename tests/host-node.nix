@@ -10,7 +10,7 @@ let host = import ./host-machine.nix; in
 {
   name = "host-node";
   nodes.machine = { ... }: {
-    imports = [ host.machine ../host/node.nix (host.topology { name = "machine"; role = "single"; index = 1; }) ];
+    imports = [ host.machine ../host/node.nix (host.topology { name = "single-1"; role = "single"; index = 1; }) ];
     # Named by its serial, as every disk is named: the kernel's names follow the order disks are found in.
     tundra.node = { inherit builds; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     virtualisation = {

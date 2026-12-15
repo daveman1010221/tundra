@@ -1526,6 +1526,7 @@
         '';
         checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { builds = nodeBuilds; });
         checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
+        checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPki;
 
         packages = {

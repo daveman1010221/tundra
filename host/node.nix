@@ -158,7 +158,9 @@ let
   # hears from it once the container runs. It joins the namespace its user holds, once the machine has given that its
   # address, and is told its address and pods' range, as cluster.sh tells a cluster's node. Its root and its settings
   # (command, user, working directory, environment) are what its image would carry. One for each role the image
-  # carries; the topology's role chooses.
+  # carries; the topology's role chooses. Its own name resolves (--add-host), as tundra-prepare makes sure of: on a
+  # development host by appending it to /etc/hosts, which a read-only root cannot (found on Azure, 2026-12-15, where
+  # no hosts file lists the node's name, as a test's does).
   runFor = role: node: let runsPods = role != "control-plane"; in pkgs.writeShellApplication {
     name = "tundra-node-run-${role}";
     runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.iproute2 pkgs.util-linux pkgs.jq ];
@@ -177,6 +179,7 @@ let
         --name ${container} --replace --rm \
         --sdnotify=conmon --cgroups=split \
         --hostname "$name" \
+        --add-host "$name:127.0.0.1" \
         --network "ns:/proc/$pid/ns/net" \
         --dns ${theHost} --dns-search=. \
         ${lib.optionalString runsPods "--privileged --pids-limit -1 --cgroupns=private --ipc=host --security-opt seccomp=unconfined --security-opt apparmor=unconfined --volume /run/booted-system/kernel-modules/lib/modules:/lib/modules:ro"} \
@@ -267,14 +270,15 @@ in
     };
 
     # The node's state, on its own disk, which is the user's home; the first boot gives it a filesystem. A machine
-    # without the disk still boots (`nofail`), and the node does not start.
+    # without the disk still boots (`nofail`), and its node waits for the disk.
     fileSystems."/var/lib/tundra" = {
       device = cfg.stateDevice;
       fsType = "ext4";
       autoFormat = true;
-      # Long enough for a disk attached just after the machine is made (OpenTofu attaches it as a separate step); the
-      # boot does not wait on a `nofail` disk, only the node does.
-      options = [ "nofail" "x-systemd.device-timeout=5min" ];
+      # Waited for however long it takes: Azure attaches a machine's data disk only once the machine has reported ready,
+      # minutes into its first boot (seen on Azure, 2026-12-15: at 226 s). The boot does not wait on a `nofail` disk;
+      # only the node does, and holds until the disk is there.
+      options = [ "nofail" "x-systemd.device-timeout=infinity" ];
     };
     # In order, since the boot does not wait for a `nofail` disk: the disk mounted, its root made the user's, and only
     # then the user's manager, so the node starts in a home of its own. (A rule run at boot instead found the directory
