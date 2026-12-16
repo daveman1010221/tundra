@@ -3,6 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # The Azure host image's own (host/azure.nix), newer than the nodes': at the nodes' pin (3ec63636) a dm-verity store
+    # never comes up in the initrd (nixpkgs' own appliance-repart-image-verity-store test times out there, on this host
+    # as well as ours), and at a349d4b3 it passes. It rejoins `nixpkgs` at the next update of the nodes' pin.
+    nixpkgs-host.url = "github:NixOS/nixpkgs/a349d4b3ce421fa2a68b233bf13609665ebf0884";
     flake-utils.url = "github:numtide/flake-utils";
     # vigild is the node's PID 1 and supervises its services; vigil is its CLI (`vigil services list`, `vigil logs`).
     vigil-rs.url = "github:daveman1010221/vigil-rs-nix";
@@ -19,7 +23,7 @@
     kube-nftpolicy.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { self, nixpkgs, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
+  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
     # x86_64 Linux, and aarch64 Linux: an Apple-silicon Mac's podman machine, or an arm64 server.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -73,6 +77,20 @@
           }.${system};
           finalImageName = "registry.k8s.io/coredns/coredns";
           finalImageTag  = "v${coreDNSVersion}";
+        };
+
+        # ── the pause image ───────────────────────────────────────────────────
+        # Every pod's sandbox (containerd's pinned `sandbox` image), fetched by Nix and preloaded like CoreDNS's, so a
+        # node pulls nothing to run its first pod: a machine that boots with no registry in reach still runs pods.
+        pauseImage = pkgs.dockerTools.pullImage {
+          imageName      = "registry.k8s.io/pause";
+          imageDigest    = "sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4";
+          sha256         = {
+            x86_64-linux  = "sha256-cUFZbZrduX9FQBtrZnceMqXtK0qgRwFqySZT2YlPOJs=";
+            aarch64-linux = "sha256-M8EdukbZ0cHiswRfkKo1umwnq0eCcvCbWHvMCISpFac=";
+          }.${system};
+          finalImageName = "registry.k8s.io/pause";
+          finalImageTag  = "3.10.2";
         };
 
         # ── packages from nixpkgs ─────────────────────────────────────────────
@@ -560,7 +578,7 @@
                   # user, so they share its keyrings regardless, and one each draws the user's kernel key quota down,
                   # every cluster's containers together (README, Requirements; found 2026-12-10).
                   NoNewKeyring = true
-          # The pause image, which _prepull-images in the Justfile loads.
+          # The pause image, preloaded (pauseImage).
           [plugins."io.containerd.cri.v1.images".pinned_images]
             sandbox = "registry.k8s.io/pause:3.10.2"
           [plugins."io.containerd.cri.v1.images".registry]
@@ -1033,7 +1051,6 @@
           set -eu
           name=''${NODE_NAME:-u7s-node}
           grep -qw "$name" /etc/hosts || echo "127.0.0.1 $name" >> /etc/hosts
-          grep -q '^gpu:' /etc/group || echo "gpu:x:${gpuGid}:" >> /etc/group
           ${nodeIp}
           if [ -e /etc/tundra/10-tundra.conflist.in ]; then
             sed "s|@POD_CIDR@|''${POD_CIDR:-10.244.0.0/24}|" /etc/tundra/10-tundra.conflist.in > /etc/cni/net.d/10-tundra.conflist
@@ -1114,7 +1131,36 @@
               "control-plane" = "Rootless Kubernetes for developer workstations: a cluster's control plane";
               worker          = "Rootless Kubernetes for developer workstations: a cluster's worker node";
             }.${role};
-          in nix-container-lib.lib.${system}.mkContainer {
+
+            # The node's state, each a volume. Not /sys/fs/cgroup, /lib/modules or /run, which `just up` mounts (the
+            # cgroup filesystem, the host's modules, a tmpfs): as image volumes each was also an anonymous volume, a new
+            # one at every `podman run` and left behind by `podman rm`.
+            volumes = [ "/etc/kubernetes" ]
+              ++ pkgs.lib.optionals runsPods [ "/var/lib/kubelet" "/var/lib/containerd" "/opt/local-path-provisioner" ]
+              # The API server's audit log: 11 files of 100 MB at most (V-242462, V-242463).
+              ++ pkgs.lib.optionals runsControlPlane [ "/var/lib/etcd" "/var/log/kubernetes/audit" ];
+            # Where a node whose root is read-only (a machine's, host/node.nix) keeps what else it writes. Its pods'
+            # logs grow (23 to 188 MB on u7c's workers in a day), so they are a volume; the rest is runtime state, small
+            # (`podman diff` and `du` on u7c's nodes, 2026-12-15: at most 2 MB each), each a tmpfs of at most the size
+            # given, since a tmpfs's pages are the node's memory. Only the containerd registry directory
+            # tundra-prepare writes into, not the one beside it the image ships.
+            writtenVolumes = pkgs.lib.optionals runsPods [ "/var/log/pods" ];
+            scratch = {
+              "/run" = "64m";
+              "/run/lock" = "1m";
+              "/tmp" = "64m";
+              "/usr/libexec/kubernetes" = "1m";
+            } // pkgs.lib.optionalAttrs runsPods {
+              "/var/run" = "16m";
+              "/var/log/containers" = "4m";
+              "/var/lib/cni" = "16m";
+              "/etc/cni/net.d" = "1m";
+              "/etc/containerd/certs.d/localhost:30500" = "1m";
+              "/opt/containerd" = "16m";
+            } // pkgs.lib.optionalAttrs runsControlPlane {
+              "/root" = "32m";
+            };
+          in (nix-container-lib.lib.${system}.mkContainer {
           inherit system pkgs;
           config = base // { services = base.services ++ extraServices; };
           inputs        = { inherit vigil-rs; };
@@ -1145,6 +1191,10 @@
           extraCommands = ''
             # tools that look in /sbin find them in /bin (every package here has its sbin tools in bin too)
             [ -e sbin ] || ln -s bin sbin
+
+            # The gpu group, at its fixed ID, in the image's own /etc/group: written here once, not at every start (a
+            # node whose root is read-only cannot write it then)
+            grep -q '^gpu:' etc/group || echo "gpu:x:${gpuGid}:" >> etc/group
 
             # /etc/kubernetes is populated at runtime by just init
             mkdir -p etc/kubernetes/pki
@@ -1186,9 +1236,11 @@
             cp ${kubeletConfig} etc/kubelet/kubelet-config.yaml
 
             # The CoreDNS image, imported by the image-preload service, for the Deployment cluster-bootstrap applies:
-            # on the single node itself, or on whichever of a cluster's workers it is scheduled
+            # on the single node itself, or on whichever of a cluster's workers it is scheduled; and the pause image,
+            # every pod's sandbox
             mkdir -p var/lib/preload-images
             cp ${coreDNSImage} var/lib/preload-images/coredns.tar
+            cp ${pauseImage} var/lib/preload-images/pause.tar
 
             mkdir -p var/lib/kubelet run/containerd run/kubernetes lib/modules
           '' + pkgs.lib.optionalString runsControlPlane ''
@@ -1216,35 +1268,31 @@
             cp ${hostDnsRules} etc/tundra/host-dns.nft
           '' + ''
 
-            touch etc/resolv.conf
+            touch etc/resolv.conf etc/hosts
             echo "u7s-node" > etc/hostname
+
+            # Every mount point, made here: a read-only root cannot make one (the store, the volumes, the tmpfs)
+            mkdir -p nix/store ${pkgs.lib.concatMapStringsSep " " (d: pkgs.lib.removePrefix "/" d)
+              (volumes ++ writtenVolumes ++ builtins.attrNames scratch)}
           '';
 
           extraConfig = {
-            # The node's state. Not /sys/fs/cgroup, /lib/modules or /run, which `just up` mounts (the cgroup filesystem,
-            # the host's modules, a tmpfs): as image volumes each was also an anonymous volume, a new one at every
-            # `podman run` and left behind by `podman rm`.
-            Volumes = {
-              "/etc/kubernetes"       = {};
-            } // pkgs.lib.optionalAttrs runsPods {
-              "/var/lib/kubelet"      = {};
-              "/var/lib/containerd"   = {};
-              "/opt/local-path-provisioner" = {};
-            } // pkgs.lib.optionalAttrs runsControlPlane {
-              "/var/lib/etcd"         = {};
-              # The API server's audit log: 11 files of 100 MB at most (V-242462, V-242463).
-              "/var/log/kubernetes/audit" = {};
-            };
+            Volumes = pkgs.lib.genAttrs volumes (_: {});
             Labels = {
               "org.opencontainers.image.description" = description;
               "org.opencontainers.image.version"     = k8sVersion;
             };
           };
-        };
+        }) // { inherit volumes writtenVolumes scratch; };
 
-        nodeImage         = (mkNode { configNixPath = ./node.nix;          role = "single";        }).image;
-        controlPlaneImage = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; }).image;
-        workerImage       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        }).image;
+        nodeSingle        = mkNode { configNixPath = ./node.nix; role = "single"; };
+        nodeImage         = nodeSingle.image;
+        nodeControlPlane  = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; };
+        nodeWorker        = mkNode { configNixPath = ./worker.nix; role = "worker"; };
+        # Every role's node, as a machine's image carries them: its topology chooses which runs (host/node.nix).
+        nodeBuilds = { single = nodeSingle; control-plane = nodeControlPlane; worker = nodeWorker; };
+        controlPlaneImage = nodeControlPlane.image;
+        workerImage       = nodeWorker.image;
 
         debugScript = pkgs.writeTextFile {
           name = "tundra-debug";
@@ -1401,10 +1449,61 @@
           meta.mainProgram = "tundra-pki";
         };
 
+        # The machine a node runs on in Azure (host/azure.nix), carrying the single node (host/node.nix): the image, and
+        # the same as a fixed VHD, which is what Azure takes (its size a whole number of MiB, as Azure requires). The
+        # node's state is on the machine's data disk at LUN 0, by the name udev gives it. Every Azure NVMe disk reports the
+        # same serial (SN: 00000) and a random EUI, so the namespace is what tells them apart: namespace 1 is the OS
+        # disk and a data disk's is its LUN plus 2 (seen on a D2as_v6, 2026-12-15; Microsoft's azure-vm-utils rules
+        # map them so). The name without the namespace is any one of them.
+        # A machine for Azure carrying the given nodes (`builds`, by role) and whatever else `modules` add: the machine,
+        # its image and the same as a fixed VHD. Tundra's own carries Tundra's nodes; a composer (Polar) gives its own
+        # nodes and modules (lib.host).
+        mkHost = { builds, modules ? [ ] }: let
+          machine = nixpkgs-host.lib.nixosSystem {
+            modules = [
+              { nixpkgs.hostPlatform = system; }
+              ./host/azure.nix
+              ./host/node.nix
+              {
+                tundra.node = {
+                  inherit builds;
+                  stateDevice = "/dev/disk/by-id/nvme-MSFT_NVMe_Accelerator_v1.0_SN:_00000_2";
+                };
+              }
+            ] ++ modules;
+          };
+          image = machine.config.system.build.image;
+        in {
+          inherit machine image;
+          vhd = pkgs.runCommand "tundra-host-azure.vhd" { nativeBuildInputs = [ pkgs.qemu-utils ]; } ''
+            raw=${image}/${machine.config.image.filePath}
+            cp "$raw" disk.raw && chmod u+w disk.raw
+            mib=$(( ( $(stat -c %s disk.raw) + 1048575 ) / 1048576 ))
+            truncate -s "''${mib}M" disk.raw
+            qemu-img convert -f raw -O vpc -o subformat=fixed,force_size disk.raw "$out"
+          '';
+        };
+        tundraHost = mkHost { builds = nodeBuilds; };
+        hostAzure = tundraHost.machine;
+        hostPkgs = nixpkgs-host.legacyPackages.${system};
+        hostImage = tundraHost.image;
+        hostImageAzure = tundraHost.vhd;
+
       in {
         # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
         # Polar's, with its end effector.
         # Tagged by the caller (`tag`, "1.37.1-polar" say), so they never take the name of Tundra's own.
+        # Every role's node with what another flake adds to every node, as a machine carries them (lib.host's `builds`).
+        lib.nodeBuilds = { extraServices ? [], extraDerivations ? [], tag }: {
+          single          = mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; };
+          control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; };
+          worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; };
+        };
+        # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost).
+        lib.host = mkHost;
+        # The machine's modules and the tests' helpers, for a composer's own tests of its machine.
+        lib.hostTests = ./tests/host-machine.nix;
+
         lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
           node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
           controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; }).image;
@@ -1412,6 +1511,44 @@
         };
 
         checks.tundra-check = tundraCheck;
+        checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
+        # The topology's check (host/topology.jq), which decides whether a machine's node may start: what it accepts, and
+        # each malformed topology it refuses, for its own reason.
+        checks.host-topology = let
+          good = [
+            { name = "u7a-single"; role = "single"; index = 1; }
+            { name = "cp"; role = "control-plane"; index = 1; peers = [ { index = 2; address = "10.0.0.5"; } ]; }
+            { name = "w12"; role = "worker"; index = 12; peers = [ { index = 1; address = "192.168.1.1"; } { index = 200; address = "255.255.255.0"; } ]; }
+          ];
+          bad = {
+            no-name = { role = "single"; index = 1; };
+            upper-case-name = { name = "Node"; role = "single"; index = 1; };
+            name-ends-in-dash = { name = "node-"; role = "single"; index = 1; };
+            unknown-role = { name = "n"; role = "master"; index = 1; };
+            index-zero = { name = "n"; role = "single"; index = 0; };
+            index-too-large = { name = "n"; role = "single"; index = 201; };
+            index-not-whole = { name = "n"; role = "single"; index = 1.5; };
+            index-a-string = { name = "n"; role = "single"; index = "1"; };
+            peers-not-a-list = { name = "n"; role = "worker"; index = 1; peers = { index = 2; address = "10.0.0.2"; }; };
+            peer-address-out-of-range = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "300.0.0.1"; } ]; };
+            peer-address-a-name = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "cp.local"; } ]; };
+            peer-address-v6 = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "fd00::1"; } ]; };
+            peer-is-itself = { name = "n"; role = "worker"; index = 1; peers = [ { index = 1; address = "10.0.0.1"; } ]; };
+            peer-twice = { name = "n"; role = "worker"; index = 1; peers = [ { index = 2; address = "10.0.0.2"; } { index = 2; address = "10.0.0.3"; } ]; };
+          };
+          json = t: pkgs.writeText "topology.json" (builtins.toJSON t);
+        in pkgs.runCommand "tundra-host-topology" { nativeBuildInputs = [ pkgs.jq ]; } ''
+          ${pkgs.lib.concatMapStrings (t: ''
+            jq -e -f ${./host/topology.jq} ${json t} >/dev/null || { echo "refused a good topology: ${t.name}"; exit 1; }
+          '') good}
+          ${pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (why: t: ''
+            if jq -e -f ${./host/topology.jq} ${json t} >/dev/null 2>&1; then echo "accepted a malformed topology: ${why}"; exit 1; fi
+          '') bad)}
+          echo "${toString (builtins.length good)} accepted, ${toString (builtins.length (builtins.attrNames bad))} refused" > $out
+        '';
+        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { builds = nodeBuilds; });
+        checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
+        checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPki;
 
         packages = {
@@ -1423,6 +1560,8 @@
           control-plane-image = controlPlaneImage;
           worker-image        = workerImage;
           debug-image  = debugImage;
+          host-image   = hostImage;
+          host-image-azure = hostImageAzure;
           test-image   = testImage;
           default     = nodeImage;
         };

@@ -396,7 +396,6 @@ cmd_init() {
     # kubeconfig is written.
     for n in "${WORKERS[@]}"; do node_credentials "$n"; done
     for n in "${WORKERS[@]}"; do refresh_worker "$n"; done
-    for n in "${WORKERS[@]}"; do just _prepull-images "$(ctr "$n")"; done
     wait_for_nodes
     apply_topology
     # Applied by the control plane's cluster-bootstrap, once the apiserver answers

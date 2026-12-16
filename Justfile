@@ -111,7 +111,7 @@ status:
 
 # Generate PKI, configs, and static pod manifests. Safe to re-run.
 # CoreDNS starts automatically via static pod — no manual DNS setup needed.
-init: _gen-pki _untaint _prepull-images
+init: _gen-pki _untaint
     @echo ""
     @echo "✓ Cluster initialised. Run 'just kubeconfig' then:"
     @echo "  export KUBECONFIG=$(pwd)/kubeconfig"
@@ -191,7 +191,6 @@ check keep="" image="":
     echo "Findings: check-results/$stamp.txt and .json"
     # The node must still work, not only be configured (tests/works.sh): its pods run, from the test image loaded here.
     echo "Checking that the node works..."
-    just _prepull-images $name >/dev/null
     podman exec -i $name ctr -n k8s.io images import - < result-test-image >/dev/null
     k() { podman exec $name kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
     k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
@@ -266,7 +265,6 @@ check-cluster keep="":
     echo "Findings: check-results/$stamp-{cp,w1,w2}.txt and .json"
     echo "Checking that the cluster works..."
     for w in w1 w2; do
-        just _prepull-images $name-$w >/dev/null
         podman exec -i $name-$w ctr -n k8s.io images import - < result-test-image >/dev/null
     done
     k() { podman exec $name-cp kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
@@ -448,25 +446,6 @@ _untaint: _check-running
         kubectl --kubeconfig /etc/kubernetes/admin.conf \
         taint nodes --all node-role.kubernetes.io/master- 2>/dev/null || true
     echo "Node untainted — workloads will schedule."
-
-# Pre-pull images into the cluster containerd. Uses local podman cache if available.
-# CoreDNS is bundled in the node image itself and does not need to be listed here.
-_prepull-images container=CONTAINER: (_check-running container)
-    #!/usr/bin/env bash
-    set -euo pipefail
-    for img in \
-        registry.k8s.io/pause:3.10.2; do
-        if podman exec {{container}} ctr -n k8s.io images check "$img" &>/dev/null; then
-            echo "Image $img already in cluster, skipping."
-            continue
-        fi
-        if ! podman image exists "$img" 2>/dev/null; then
-            echo "Pulling $img into local cache..."
-            podman pull "$img"
-        fi
-        echo "Loading $img into cluster..."
-        podman save "$img" | podman exec -i {{container}} ctr -n k8s.io images import -
-    done
 
 # ── pod debugging tools ───────────────────────────────────────────────────────
 

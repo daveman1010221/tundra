@@ -12,7 +12,7 @@
 --                files the image carries (containerd's, the kubelet's and CNI's configuration, CoreDNS)
 
 let Lib =
-      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/bdfdd33bec00a622c4e4ecd1d5ee661271802746/dhall/prelude.dhall
+      https://raw.githubusercontent.com/daveman1010221/nix-container-lib/293eceb4f6252d7311118d475c9f7941aedfd854/dhall/prelude.dhall
         sha256:7dda914e46ba46b2949b50a69383b8cef7fa3bcf0ed2e1cfb0c7ed25bbf5f40f
 
 -- A service that fails is restarted, at vigild's backoff limit (30s) once its delay reaches it, for as long as it

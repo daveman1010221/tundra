@@ -55,11 +55,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797219430,
-        "narHash": "sha256-xwflZEGeOvvCerOxqhnbxEzKvG2g1ZesF43VpMBgue4=",
+        "lastModified": 1797351763,
+        "narHash": "sha256-7SxoVfySApE/++RxVfuT4KSMv3dW8/6YE2U86DhMl0A=",
         "owner": "daveman1010221",
         "repo": "nix-container-lib",
-        "rev": "bdfdd33bec00a622c4e4ecd1d5ee661271802746",
+        "rev": "293eceb4f6252d7311118d475c9f7941aedfd854",
         "type": "github"
       },
       "original": {
@@ -84,12 +84,29 @@
         "type": "github"
       }
     },
+    "nixpkgs-host": {
+      "locked": {
+        "lastModified": 1796840808,
+        "narHash": "sha256-CiN1yJeCXmymj87irCF6TEvUCqZU7dRwN0C91bQ5t/Y=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "a349d4b3ce421fa2a68b233bf13609665ebf0884",
+        "type": "github"
+      }
+    },
     "root": {
       "inputs": {
         "flake-utils": "flake-utils",
         "kube-nftpolicy": "kube-nftpolicy",
         "nix-container-lib": "nix-container-lib",
         "nixpkgs": "nixpkgs",
+        "nixpkgs-host": "nixpkgs-host",
         "vigil-rs": "vigil-rs"
       }
     },
