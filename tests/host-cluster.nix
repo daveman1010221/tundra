@@ -38,10 +38,10 @@ let
 in
 {
   name = "host-cluster";
-  nodes.cp = machine { name = "cp"; role = "control-plane"; index = 1; peer = "w1"; peerIndex = 2; };
-  nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "cp"; peerIndex = 1; };
+  nodes.control = machine { name = "control"; role = "control-plane"; index = 1; peer = "w1"; peerIndex = 2; };
+  nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "control"; peerIndex = 1; };
 
-  testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) cp w1; } + ''
+  testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) control w1; } + ''
     import base64, json, shlex
 
     def as_tundra(m, command, stdin=None):
@@ -53,21 +53,21 @@ in
     def in_node(m, command):
       return as_tundra(m, "podman exec tundra-node " + command)
 
-    for m in (cp, w1):
+    for m in (control, w1):
       m.wait_for_unit("multi-user.target")
 
     with subtest("the control plane comes up on its machine, with no kubelet"):
-      cp.wait_until_succeeds("journalctl _SYSTEMD_USER_UNIT=tundra-node-init.service | grep -q 'the control plane, answers'",
+      control.wait_until_succeeds("journalctl _SYSTEMD_USER_UNIT=tundra-node-init.service | grep -q 'the control plane, answers'",
         timeout=900)
-      in_node(cp, "true")
-      cp.fail("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node pgrep -x kubelet")
+      in_node(control, "true")
+      control.fail("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node pgrep -x kubelet")
 
     with subtest("the worker's credentials, carried from the control plane, as cluster.sh carries them"):
-      in_node(cp, "tundra-pki node --node w1 --ip 10.77.2.2")
-      api = json.loads(in_node(cp, "cat /etc/tundra/ports.json"))["kube-apiserver"]["api"]["port"]
+      in_node(control, "tundra-pki node --node w1 --ip 10.77.2.2")
+      api = json.loads(in_node(control, "cat /etc/tundra/ports.json"))["kube-apiserver"]["api"]["port"]
       server = f"https://10.77.1.2:{api}"
       def pki(path):
-        return in_node(cp, f"base64 -w0 /etc/kubernetes/pki/{path}").strip()
+        return in_node(control, f"base64 -w0 /etc/kubernetes/pki/{path}").strip()
       def write(dest, mode, content_b64):
         as_tundra(w1, f"podman exec -i tundra-node sh -c 'umask 077; cat > {dest}.partial && chmod {mode} {dest}.partial && mv {dest}.partial {dest}'",
           stdin=content_b64)
@@ -106,19 +106,19 @@ in
       write("/etc/kubernetes/kubelet.conf", "600", kubeconfig("system:node:w1", "kubelet-client"))
 
     def k(command):
-      return in_node(cp, "kubectl --kubeconfig /etc/kubernetes/admin.conf " + command)
+      return in_node(control, "kubectl --kubeconfig /etc/kubernetes/admin.conf " + command)
 
     with subtest("the worker joins, Ready, at its node's own address"):
       w1.wait_until_succeeds("journalctl _SYSTEMD_USER_UNIT=tundra-node-init.service | grep -q 'tundra-node: w1, joined'",
         timeout=900)
-      cp.wait_until_succeeds(
+      control.wait_until_succeeds(
         "runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node "
         + "kubectl --kubeconfig /etc/kubernetes/admin.conf get node w1 | grep -q ' Ready'", timeout=600)
       addresses = k("get node w1 -o jsonpath='{.status.addresses[?(@.type==\"InternalIP\")].address}'").strip()
       assert addresses == "10.77.2.2", f"w1's address is {addresses!r}"
 
     with subtest("CoreDNS runs on the worker, at a pod address of its range"):
-      cp.wait_until_succeeds(
+      control.wait_until_succeeds(
         "runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node "
         + "kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=kube-dns -o wide "
         + "| grep Running | grep -q ' 10.244.2.'", timeout=600)

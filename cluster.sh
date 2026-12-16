@@ -23,11 +23,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 TOPOLOGY=${TOPOLOGY:-cluster.dhall}
-CP_IMAGE=${CP_IMAGE:-localhost/tundra-control-plane:1.37.1}
+CONTROL_PLANE_IMAGE=${CONTROL_PLANE_IMAGE:-localhost/tundra-control-plane:1.37.1}
 
 # The control plane's API port, from its image's own register of ports (/etc/tundra/ports.json), read once when asked.
 api_port() {
-    [ -n "${_API_PORT:-}" ] || _API_PORT=$(podman run --rm --entrypoint cat "$CP_IMAGE" /etc/tundra/ports.json \
+    [ -n "${_API_PORT:-}" ] || _API_PORT=$(podman run --rm --entrypoint cat "$CONTROL_PLANE_IMAGE" /etc/tundra/ports.json \
         | jq -r '."kube-apiserver".api.port')
     echo "$_API_PORT"
 }
@@ -41,15 +41,15 @@ TOPO=$(dhall-to-json --file "$TOPOLOGY")
 CLUSTER=$(jq -r .name <<<"$TOPO")
 PORT=$(jq -r .apiserverPort <<<"$TOPO")
 mapfile -t NODES < <(jq -r '.nodes[].name' <<<"$TOPO")
-mapfile -t CPS < <(jq -r '.nodes[] | select(.role == "ControlPlane") | .name' <<<"$TOPO")
+mapfile -t CONTROL_PLANES < <(jq -r '.nodes[] | select(.role == "ControlPlane") | .name' <<<"$TOPO")
 mapfile -t WORKERS < <(jq -r '.nodes[] | select(.role == "Worker") | .name' <<<"$TOPO")
 
-[ "${#CPS[@]}" -eq 1 ] || { echo "$TOPOLOGY: a cluster has exactly one ControlPlane node (it has ${#CPS[@]})" >&2; exit 1; }
+[ "${#CONTROL_PLANES[@]}" -eq 1 ] || { echo "$TOPOLOGY: a cluster has exactly one ControlPlane node (it has ${#CONTROL_PLANES[@]})" >&2; exit 1; }
 [ "$(printf '%s\n' "${NODES[@]}" | sort -u | wc -l)" -eq "${#NODES[@]}" ] || { echo "$TOPOLOGY: node names repeat" >&2; exit 1; }
 [ "${#NODES[@]}" -le 200 ] || { echo "$TOPOLOGY: at most 200 nodes" >&2; exit 1; }
-CP=${CPS[0]}
-[ "$(jq --arg n "$CP" '.nodes[] | select(.name == $n) | (.labels | length) + (.taints | length)' <<<"$TOPO")" -eq 0 ] \
-    || { echo "$TOPOLOGY: the ControlPlane node ($CP) runs no kubelet, so it is no node to label or taint" >&2; exit 1; }
+CONTROL_PLANE=${CONTROL_PLANES[0]}
+[ "$(jq --arg n "$CONTROL_PLANE" '.nodes[] | select(.name == $n) | (.labels | length) + (.taints | length)' <<<"$TOPO")" -eq 0 ] \
+    || { echo "$TOPOLOGY: the ControlPlane node ($CONTROL_PLANE) runs no kubelet, so it is no node to label or taint" >&2; exit 1; }
 [ "$(jq '[.nodes[] | select(.role == "Worker" and (.taints | length) == 0)] | length' <<<"$TOPO")" -gt 0 ] \
     || echo "$TOPOLOGY: every worker is tainted, so CoreDNS, and every pod that tolerates no taint, has nowhere to run" >&2
 
@@ -64,7 +64,7 @@ ctr()      { echo "$CLUSTER-$1"; }
 role()     { jq -r --arg n "$1" '.nodes[] | select(.name == $n) | .role' <<<"$TOPO"; }
 volumes()  { local v=(pki etcd audit); [ "$(role "$1")" = Worker ] && v=(pki kubelet containerd local-path); printf "$CLUSTER-$1-%s\n" "${v[@]}"; }
 state()    { podman container inspect --format '{{.State.Status}}' "$1" 2>/dev/null || echo absent; }
-cp_kubectl() { podman exec "$(ctr "$CP")" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
+control_plane_kubectl() { podman exec "$(ctr "$CONTROL_PLANE")" kubectl --kubeconfig /etc/kubernetes/admin.conf "$@"; }
 
 # ── up ───────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -81,7 +81,7 @@ start_hub() {
         --network slirp4netns:allow_host_loopback=true,port_handler=slirp4netns \
         --publish "127.0.0.1:$PORT:$(api_port)" \
         --stop-signal KILL \
-        --entrypoint /bin/sleep "$CP_IMAGE" infinity >/dev/null
+        --entrypoint /bin/sleep "$CONTROL_PLANE_IMAGE" infinity >/dev/null
 }
 
 # The bridge, every node's network namespace and veth pair, their routes, and the hub's NAT, as they should be; what is
@@ -93,9 +93,9 @@ wire() {
         i=$(index_of "$n")
         spec+="$n $i $(node_ip "$n") $(pod_cidr "$n")"$'\n'
     done
-    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CP")" "$HOST_DNS" "$spec" "$(api_port)" <<'EOF'
+    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CONTROL_PLANE")" "$HOST_DNS" "$spec" "$(api_port)" <<'EOF'
 set -euo pipefail
-hub_pid=$1 netns_dir=$2 net=$3 cp_ip=$4 host_dns=$5 spec=$6 api=$7
+hub_pid=$1 netns_dir=$2 net=$3 control_plane_ip=$4 host_dns=$5 spec=$6 api=$7
 in_hub() { nsenter --net=/proc/$hub_pid/ns/net "$@"; }
 
 if ! in_hub ip link show br0 >/dev/null 2>&1; then
@@ -135,7 +135,7 @@ in_hub nft -f - <<NFT
 table ip tundra-hub {
     chain prerouting {
         type nat hook prerouting priority dstnat; policy accept;
-        iifname "tap0" tcp dport $api dnat to $cp_ip:$api
+        iifname "tap0" tcp dport $api dnat to $control_plane_ip:$api
         ip daddr $net.1 udp dport 53 dnat to $host_dns
         ip daddr $net.1 tcp dport 53 dnat to $host_dns
     }
@@ -163,7 +163,7 @@ start_node() {
         *)       echo "Starting the stopped node $c."; podman start "$c" >/dev/null; return ;;
     esac
     image=$WORKER_IMAGE
-    [ "$(role "$n")" = ControlPlane ] && image=$CP_IMAGE
+    [ "$(role "$n")" = ControlPlane ] && image=$CONTROL_PLANE_IMAGE
     for v in $(volumes "$n"); do
         case "$v" in
             *-pki)        vols+=(--volume "$v:/etc/kubernetes") ;;
@@ -214,7 +214,7 @@ cmd_up() {
     for n in "${NODES[@]}"; do start_node "$n"; done
     schedule_renewal
     echo "Cluster '$CLUSTER' is up; its certificates are renewed hourly ($RENEW_UNIT.timer)."
-    if ! podman exec "$(ctr "$CP")" test -f /etc/kubernetes/admin.conf 2>/dev/null; then
+    if ! podman exec "$(ctr "$CONTROL_PLANE")" test -f /etc/kubernetes/admin.conf 2>/dev/null; then
         echo "Next, once: just cluster-init"
         return
     fi
@@ -231,9 +231,9 @@ cmd_up() {
 # A kubeconfig for a client certificate the control plane's CA signed, written into a node.
 write_kubeconfig() {
     local node_ctr=$1 dest=$2 user=$3 dir=$4 name=$5 server=$6 ca cert key
-    ca=$(podman exec "$(ctr "$CP")" base64 -w0 /etc/kubernetes/pki/ca.crt)
-    cert=$(podman exec "$(ctr "$CP")" base64 -w0 "$dir/$name.crt")
-    key=$(podman exec "$(ctr "$CP")" base64 -w0 "$dir/$name.key")
+    ca=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 /etc/kubernetes/pki/ca.crt)
+    cert=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 "$dir/$name.crt")
+    key=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 "$dir/$name.key")
     podman exec -i "$node_ctr" sh -c "cat > $dest" <<YAML
 apiVersion: v1
 kind: Config
@@ -259,7 +259,7 @@ YAML
 # carry <worker> <file in the control plane's PKI> <file in the worker's> <mode>: the file replaced whole, never seen
 # half written.
 carry() {
-    podman exec "$(ctr "$CP")" cat "/etc/kubernetes/pki/$2" | podman exec -i "$(ctr "$1")" sh -c \
+    podman exec "$(ctr "$CONTROL_PLANE")" cat "/etc/kubernetes/pki/$2" | podman exec -i "$(ctr "$1")" sh -c \
         "umask 077; cat > /etc/kubernetes/pki/$3.partial && chmod $4 /etc/kubernetes/pki/$3.partial && mv /etc/kubernetes/pki/$3.partial /etc/kubernetes/pki/$3"
 }
 
@@ -270,14 +270,14 @@ carry() {
 # NetworkPolicies). The CAs a worker trusts are carried at every init; its certificates by refresh_worker.
 node_credentials() {
     local w=$1
-    podman exec "$(ctr "$CP")" tundra-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
+    podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
 }
 
 # What a worker holds of its certificates and the CAs it trusts, as the control plane has them: a fingerprint of them,
 # which the worker keeps (pki/carried.sha256) once they are carried to it. A CA's rotation changes the bundles, so it is
 # carried as a renewal is.
 fingerprint() {
-    podman exec "$(ctr "$CP")" sh -c \
+    podman exec "$(ctr "$CONTROL_PLANE")" sh -c \
         "cd /etc/kubernetes/pki && cat ca.crt kubelet-client-ca.crt nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
 }
 
@@ -289,7 +289,7 @@ fingerprint() {
 refresh_worker() {
     local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no
     c=$(ctr "$w")
-    server="https://$(node_ip "$CP"):$(api_port)"
+    server="https://$(node_ip "$CONTROL_PLANE"):$(api_port)"
     want=$(fingerprint "$w")
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     [ "$want" = "$held" ] && return
@@ -339,12 +339,12 @@ schedule_renewal() {
 cmd_renew() {
     local n force=()
     [ "${1:-}" = --force ] && { force=(--force); shift; }
-    [ "$(state "$(ctr "$CP")")" = running ] || { echo "The control plane is not running." >&2; return 1; }
-    podman exec "$(ctr "$CP")" test -f /etc/kubernetes/pki/issued.json 2>/dev/null || { echo "No PKI yet: nothing to renew."; return 0; }
+    [ "$(state "$(ctr "$CONTROL_PLANE")")" = running ] || { echo "The control plane is not running." >&2; return 1; }
+    podman exec "$(ctr "$CONTROL_PLANE")" test -f /etc/kubernetes/pki/issued.json 2>/dev/null || { echo "No PKI yet: nothing to renew."; return 0; }
     if [ ${#force[@]} -gt 0 ] || [ "${1:-}" = --rotate-now ]; then
-        podman exec "$(ctr "$CP")" tundra-pki renew "${force[@]}" "$@" --restart | sed "s/^/  cp: /"
+        podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki renew "${force[@]}" "$@" --restart | sed "s/^/  control plane: /"
     fi
-    podman exec "$(ctr "$CP")" tundra-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
+    podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki renew --scope nodes "${force[@]}" | sed "s/^/  /"
     # Joined workers only: joining one, with its labels and taints, is init's.
     for n in "${WORKERS[@]}"; do
         if [ "$(state "$(ctr "$n")")" != running ]; then
@@ -363,12 +363,12 @@ cmd_renew() {
 apply_topology() {
     local n k v t
     for n in "${WORKERS[@]}"; do
-        cp_kubectl label node "$n" --overwrite "node-role.kubernetes.io/worker=" >/dev/null
+        control_plane_kubectl label node "$n" --overwrite "node-role.kubernetes.io/worker=" >/dev/null
         while IFS=$'\t' read -r k v; do
-            [ -n "$k" ] && cp_kubectl label node "$n" --overwrite "$k=$v" >/dev/null
+            [ -n "$k" ] && control_plane_kubectl label node "$n" --overwrite "$k=$v" >/dev/null
         done < <(jq -r --arg n "$n" '.nodes[] | select(.name == $n) | .labels | to_entries[] | [.key, .value] | @tsv' <<<"$TOPO")
         while read -r t; do
-            [ -n "$t" ] && cp_kubectl taint node "$n" --overwrite "$t" >/dev/null
+            [ -n "$t" ] && control_plane_kubectl taint node "$n" --overwrite "$t" >/dev/null
         done < <(jq -r --arg n "$n" '.nodes[] | select(.name == $n) | .taints[] | "\(.key)=\(.value):\(.effect)"' <<<"$TOPO")
     done
     echo "Labels and taints applied."
@@ -378,7 +378,7 @@ wait_for_nodes() {
     local n i
     for n in "${WORKERS[@]}"; do
         for i in $(seq 1 60); do
-            cp_kubectl get node "$n" >/dev/null 2>&1 && break
+            control_plane_kubectl get node "$n" >/dev/null 2>&1 && break
             [ "$i" -eq 60 ] && { echo "Node $n did not register. Check: just cluster-status, podman exec $(ctr "$n") vigil logs kubelet" >&2; exit 1; }
             sleep 3
         done
@@ -391,7 +391,7 @@ cmd_init() {
     for n in "${NODES[@]}"; do
         [ "$(state "$(ctr "$n")")" = running ] || { echo "Node $(ctr "$n") is not running. Run 'just cluster-up' first." >&2; exit 1; }
     done
-    just _gen-pki "$(ctr "$CP")" "$CP" control-plane
+    just _gen-pki "$(ctr "$CONTROL_PLANE")" "$CONTROL_PLANE" control-plane
     # Each worker's CAs and certificates first, then what joins it: a joining worker's kubelet starts as soon as its
     # kubeconfig is written.
     for n in "${WORKERS[@]}"; do node_credentials "$n"; done
@@ -399,8 +399,8 @@ cmd_init() {
     wait_for_nodes
     apply_topology
     # Applied by the control plane's cluster-bootstrap, once the apiserver answers
-    until cp_kubectl -n kube-system get deployment coredns >/dev/null 2>&1; do sleep 2; done
-    cp_kubectl -n kube-system rollout status deployment coredns --timeout=180s \
+    until control_plane_kubectl -n kube-system get deployment coredns >/dev/null 2>&1; do sleep 2; done
+    control_plane_kubectl -n kube-system rollout status deployment coredns --timeout=180s \
         || { echo "CoreDNS did not start. Check: kubectl -n kube-system describe pods -l k8s-app=kube-dns" >&2; exit 1; }
     echo ""
     echo "✓ Cluster '$CLUSTER' initialised. Run 'just cluster-kubeconfig', then:"
@@ -417,21 +417,21 @@ cmd_init() {
 # rotation. A cluster whose PKI is Tundra's already (issued.json) has nothing moved: upgrade is init and the rewrite.
 # Rehearsed on a copy of u7c, its own images and Tundra 92a1c00's cluster.sh, state kept (2026-12-14).
 cmd_upgrade() {
-    local cp recut=no; cp=$(ctr "$CP")
-    [ "$(state "$cp")" = running ] || { echo "The control plane $cp is not running. Run '$0 up' on the new images first." >&2; exit 1; }
-    if podman exec "$cp" test -f /etc/kubernetes/pki/issued.json; then
+    local control_plane recut=no; control_plane=$(ctr "$CONTROL_PLANE")
+    [ "$(state "$control_plane")" = running ] || { echo "The control plane $control_plane is not running. Run '$0 up' on the new images first." >&2; exit 1; }
+    if podman exec "$control_plane" test -f /etc/kubernetes/pki/issued.json; then
         echo "The control plane's PKI is Tundra's already: nothing moved."
     else
         echo "The control plane's PKI predates Tundra's: moving it to /etc/kubernetes/pre-tundra and making it anew."
-        podman exec "$cp" sh -c 'cd /etc/kubernetes && mkdir -p pre-tundra && for f in *; do [ "$f" = pre-tundra ] || mv "$f" pre-tundra/; done'
-        just _gen-pki "$cp" "$CP" control-plane
+        podman exec "$control_plane" sh -c 'cd /etc/kubernetes && mkdir -p pre-tundra && for f in *; do [ "$f" = pre-tundra ] || mv "$f" pre-tundra/; done'
+        just _gen-pki "$control_plane" "$CONTROL_PLANE" control-plane
         echo "Starting the control plane again on its new PKI."
-        podman restart --time 30 "$cp" >/dev/null
+        podman restart --time 30 "$control_plane" >/dev/null
         recut=yes
     fi
     cmd_init
     echo "Rewriting every Secret once, so each is encrypted at rest..."
-    podman exec "$cp" sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces -o json \
+    podman exec "$control_plane" sh -c 'kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces -o json \
         | kubectl --kubeconfig /etc/kubernetes/admin.conf replace -f - >/dev/null'
     # A legacy service-account token (a Secret of type kubernetes.io/service-account-token) was signed once, under the
     # old key, and stored: every pod that mounts it is refused, a new pod too (u7c, 2026-12-14: attestation, the
@@ -439,11 +439,11 @@ cmd_upgrade() {
     # the kubelet carries the new token into the pods that mount it.
     if [ "$recut" = yes ]; then
         echo "Signing each legacy service-account token again under the new key..."
-        podman exec "$cp" sh -c "kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces \
+        podman exec "$control_plane" sh -c "kubectl --kubeconfig /etc/kubernetes/admin.conf get secrets --all-namespaces \
             --field-selector type=kubernetes.io/service-account-token -o json \
             | jq -r '.items[] | [.metadata.namespace, .metadata.name] | @tsv'" \
         | while IFS=$'\t' read -r ns name; do
-            podman exec "$cp" kubectl --kubeconfig /etc/kubernetes/admin.conf -n "$ns" patch secret "$name" \
+            podman exec "$control_plane" kubectl --kubeconfig /etc/kubernetes/admin.conf -n "$ns" patch secret "$name" \
                 --type json -p '[{"op":"remove","path":"/data/token"}]' >/dev/null && echo "  $ns/$name"
         done
     fi
@@ -455,7 +455,7 @@ cmd_upgrade() {
 
 cmd_kubeconfig() {
     # The administrator's, self-contained (the control plane's names its files by path, inside the node).
-    podman exec "$(ctr "$CP")" tundra-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
+    podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
     chmod 600 "$KUBECONFIG_OUT"
     echo "export KUBECONFIG=$(pwd)/$KUBECONFIG_OUT"
 }
@@ -487,7 +487,7 @@ cmd_reset() {
 cmd_status() {
     podman ps -a --filter "name=^$CLUSTER-" --format 'table {{.Names}}\t{{.Status}}'
     echo ""
-    cp_kubectl get nodes -o wide 2>/dev/null || echo "(the control plane's apiserver does not answer)"
+    control_plane_kubectl get nodes -o wide 2>/dev/null || echo "(the control plane's apiserver does not answer)"
 }
 
 case "${1:-}" in

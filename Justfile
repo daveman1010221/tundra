@@ -222,14 +222,14 @@ check-cluster keep="":
     # of the name before anything runs.
     name=$(dhall-to-json --file $topology | jq -r .name)
     [ "$name" = u7t ] || { echo "tests/cluster.dhall names '$name', not u7t: refusing"; exit 1; }
-    cp_image=localhost/tundra-control-plane:check worker_image=localhost/tundra-worker:check
-    c() { TOPOLOGY=$topology CP_IMAGE=$cp_image WORKER_IMAGE=$worker_image ./cluster.sh "$@"; }
+    control_plane_image=localhost/tundra-control-plane:check worker_image=localhost/tundra-worker:check
+    c() { TOPOLOGY=$topology CONTROL_PLANE_IMAGE=$control_plane_image WORKER_IMAGE=$worker_image ./cluster.sh "$@"; }
     nix build .#control-plane-image -o result-control-plane-image-check
     nix build .#worker-image -o result-worker-image-check
     nix build .#tundra-check -o result-tundra-check
     nix build .#test-image -o result-test-image
     store=$(podman info --format '{{{{.Store.GraphDriverName}}@{{{{.Store.GraphRoot}}+{{{{.Store.RunRoot}}')
-    skopeo copy --quiet docker-archive:result-control-plane-image-check "containers-storage:[$store]$cp_image"
+    skopeo copy --quiet docker-archive:result-control-plane-image-check "containers-storage:[$store]$control_plane_image"
     skopeo copy --quiet docker-archive:result-worker-image-check "containers-storage:[$store]$worker_image"
     c reset >/dev/null 2>&1 || true
     if [ -z "{{keep}}" ]; then trap "TOPOLOGY=$topology ./cluster.sh reset >/dev/null 2>&1" EXIT; fi
