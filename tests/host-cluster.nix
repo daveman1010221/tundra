@@ -10,8 +10,11 @@
 #
 # A composer runs it over its own machine (lib.hostClusterTest): `topology` gives each machine its topology in place of
 # the test's own (Polar's, signed), `extra` adds the composer's modules to both machines (Polar's overlay, carrying the
-# peers in place of the plain routes), and `script` follows the test's own.
-{ builds, topology ? null, extra ? [ ], script ? "" }:
+# peers in place of the plain routes), `join` brings the worker its credentials in place of this test's carrying (Polar's:
+# keys made and held by a custodian in the worker's node), and `script` follows the test's own. A `join` has the test's
+# helpers (as_tundra, in_node, and pki, a file of the control plane's PKI in base64) and writes the worker's kubeconfigs,
+# the kubelet's last.
+{ builds, topology ? null, extra ? [ ], join ? null, script ? "" }:
 { lib, ... }:
 let
   host = import ./host-machine.nix;
@@ -62,12 +65,14 @@ in
       in_node(control, "true")
       control.fail("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node pgrep -x kubelet")
 
+    def pki(path):
+      return in_node(control, f"base64 -w0 /etc/kubernetes/pki/{path}").strip()
+
+    ${if join == null then ''
     with subtest("the worker's credentials, carried from the control plane, as cluster.sh carries them"):
       in_node(control, "tundra-pki node --node w1 --ip 10.77.2.2")
       api = json.loads(in_node(control, "cat /etc/tundra/ports.json"))["kube-apiserver"]["api"]["port"]
       server = f"https://10.77.1.2:{api}"
-      def pki(path):
-        return in_node(control, f"base64 -w0 /etc/kubernetes/pki/{path}").strip()
       def write(dest, mode, content_b64):
         as_tundra(w1, f"podman exec -i tundra-node sh -c 'umask 077; cat > {dest}.partial && chmod {mode} {dest}.partial && mv {dest}.partial {dest}'",
           stdin=content_b64)
@@ -105,6 +110,7 @@ in
       # The kubelet's last: a joining worker's kubelet starts as soon as its kubeconfig is there.
       write("/etc/kubernetes/kubelet.conf", "600", kubeconfig("system:node:w1", "kubelet-client"))
 
+    '' else join}
     def k(command):
       return in_node(control, "kubectl --kubeconfig /etc/kubernetes/admin.conf " + command)
 
