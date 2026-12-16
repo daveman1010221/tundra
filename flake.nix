@@ -345,7 +345,7 @@
         # by hand) starts as it did. It reaches an aggregated API's or a webhook's Service at the address of a pod behind
         # it, not at its cluster IP (--enable-aggregator-routing): a cluster's control plane runs no kube-proxy, so no
         # cluster IP answers there, while every pod's address does (cluster.sh routes the pod ranges).
-        apiserverRun = pkgs.writeShellScriptBin "tundra-kube-apiserver" ''
+        apiserverRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-kube-apiserver" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/pki/apiserver.crt"}
           ${waitFor "/etc/kubernetes/pki/encryption.yaml"}
@@ -395,7 +395,7 @@
             --tls-private-key-file=/etc/kubernetes/pki/apiserver.key
         '';
 
-        controllerManagerRun = pkgs.writeShellScriptBin "tundra-kube-controller-manager" ''
+        controllerManagerRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-kube-controller-manager" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/controller-manager.conf"}
           # Each node's pod range is given to it (POD_CIDR, read by tundra-prepare into CNI's host-local IPAM), so none is
@@ -417,7 +417,7 @@
             --use-service-account-credentials=true
         '';
 
-        schedulerRun = pkgs.writeShellScriptBin "tundra-kube-scheduler" ''
+        schedulerRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-kube-scheduler" ''
           export PATH=${servicePath}
           ${waitFor "/etc/kubernetes/scheduler.conf"}
           exec ${kubernetes.scheduler}/bin/kube-scheduler \
@@ -433,7 +433,7 @@
         # The kubelet waits for image-preload to have imported CoreDNS into containerd, before it reads the static pod
         # manifest directory. A cluster's worker registers with its labels and taints (NODE_LABELS, NODE_TAINTS, from
         # cluster.dhall), so it is never Ready without them, and nothing is scheduled there that they would keep out.
-        kubeletRun = pkgs.writeShellScriptBin "tundra-kubelet" ''
+        kubeletRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-kubelet" ''
           export PATH=${servicePath}:${kubernetes.kubelet}/bin:${containerd}/bin:${runc}/bin:${cri-tools}/bin
           ${waitFor "/etc/kubernetes/kubelet.conf"}
           ${waitFor "/run/tundra/images-preloaded"}
@@ -451,7 +451,7 @@
 
         # A worker has its own kubeconfig (kube-proxy.conf, written by `just cluster-init`); the control plane uses the
         # admin's, as the single node always has.
-        kubeProxyRun = pkgs.writeShellScriptBin "tundra-kube-proxy" ''
+        kubeProxyRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-kube-proxy" ''
           export PATH=${servicePath}:${kubernetes.proxy}/bin:${pkgs.nftables}/bin
           until [ -e /etc/kubernetes/kube-proxy.conf ] || [ -e /etc/kubernetes/admin.conf ]; do sleep 2; done
           config=/etc/kubernetes/admin.conf
@@ -1015,7 +1015,7 @@
             - { apiGroup: rbac.authorization.k8s.io, kind: Group, name: "tundra:auditors" }
         '';
 
-        clusterBootstrapRun = pkgs.writeShellScriptBin "tundra-cluster-bootstrap" ''
+        clusterBootstrapRunFor = kubernetes: pkgs.writeShellScriptBin "tundra-cluster-bootstrap" ''
           export PATH=${servicePath}:${kubernetes}/bin:${tundraPki}/bin
           ${waitFor "/etc/kubernetes/admin.conf"}
           super=/run/tundra/super-admin.conf
@@ -1108,9 +1108,12 @@
           done
         '';
 
+        # Each role's scripts, for the Kubernetes build its node runs (mkNode's kubernetesAttrs).
         commonScripts       = [ nodeIpRun nodePrepare ];
-        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
-        controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun tundraPki pkiRenewRun ];
+        podScripts          = kubernetes: [ containerdRun imagePreloadRun (kubeletRunFor kubernetes) (kubeProxyRunFor kubernetes)
+                                            kubeNftpolicyRun devicePluginsRun ];
+        controlPlaneScripts = kubernetes: [ etcdRun (apiserverRunFor kubernetes) (controllerManagerRunFor kubernetes)
+                                            (schedulerRunFor kubernetes) (clusterBootstrapRunFor kubernetes) tundraPki pkiRenewRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────
         # nix-container-lib System containers, one per role, from node.dhall, control-plane.dhall and worker.dhall
@@ -1121,9 +1124,12 @@
         #   worker        — a cluster's: containerd, the kubelet and kube-proxy, and the CoreDNS image
         # `extraServices` and `extraDerivations`: what another flake adds to the node, a service of the node's own
         # supervisor and what it runs (Polar's end effector, docs in Polar's node-base plan); Tundra knows nothing of them.
-        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [], tag ? k8sVersion }:
+        # kubernetesAttrs: what a composer changes in the Kubernetes build its nodes run, as overrideAttrs takes it (Polar's:
+        # the kubelet and kube-proxy sign through its node custodian, holding no key file); none, Tundra's own build.
+        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [], tag ? k8sVersion, kubernetesAttrs ? null }:
           let
             base = import configNixPath;
+            nodeKubernetes = if kubernetesAttrs == null then kubernetes else kubernetes.overrideAttrs kubernetesAttrs;
             runsPods         = role != "control-plane";
             runsControlPlane = role != "worker";
             description = {
@@ -1170,8 +1176,8 @@
             [ (pkgs.symlinkJoin {
                 name  = "tundra-${role}-scripts";
                 paths = commonScripts
-                  ++ pkgs.lib.optionals runsPods podScripts
-                  ++ pkgs.lib.optionals runsControlPlane controlPlaneScripts;
+                  ++ pkgs.lib.optionals runsPods (podScripts nodeKubernetes)
+                  ++ pkgs.lib.optionals runsControlPlane (controlPlaneScripts nodeKubernetes);
               })
               # `vigil services list`, `vigil logs` (just status, just logs)
               vigil-rs.packages.${system}.vigil
@@ -1180,9 +1186,9 @@
               (pkgs.lib.hiPrio coreutils)
             ]
             # The role's own binaries, on PATH as well as in its scripts
-            ++ pkgs.lib.optionals runsPods [ kubernetes.kubelet kubernetes.proxy ]
+            ++ pkgs.lib.optionals runsPods [ nodeKubernetes.kubelet nodeKubernetes.proxy ]
             ++ pkgs.lib.optionals runsControlPlane [
-              kubernetes.out kubernetes.apiserver kubernetes.controllerManager kubernetes.scheduler
+              nodeKubernetes.out nodeKubernetes.apiserver nodeKubernetes.controllerManager nodeKubernetes.scheduler
             ]
             ++ extraDerivations;
 
@@ -1494,10 +1500,10 @@
         # Polar's, with its end effector.
         # Tagged by the caller (`tag`, "1.37.1-polar" say), so they never take the name of Tundra's own.
         # Every role's node with what another flake adds to every node, as a machine carries them (lib.host's `builds`).
-        lib.nodeBuilds = { extraServices ? [], extraDerivations ? [], tag }: {
-          single          = mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; };
-          control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; };
-          worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; };
+        lib.nodeBuilds = { extraServices ? [], extraDerivations ? [], tag, kubernetesAttrs ? null }: {
+          single          = mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag kubernetesAttrs; };
+          control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag kubernetesAttrs; };
+          worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag kubernetesAttrs; };
         };
         # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost).
         lib.host = mkHost;
@@ -1509,10 +1515,10 @@
         # The two-machine cluster's test, for a composer to run over its own machine ({ builds, topology, extra, script }).
         lib.hostClusterTest = ./tests/host-cluster.nix;
 
-        lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
-          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
-          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; }).image;
-          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; }).image;
+        lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag, kubernetesAttrs ? null }: {
+          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag kubernetesAttrs; }).image;
+          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag kubernetesAttrs; }).image;
+          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag kubernetesAttrs; }).image;
         };
 
         checks.tundra-check = tundraCheck;
