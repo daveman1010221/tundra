@@ -132,12 +132,13 @@ let
         in_node ip link set eth0 up
         in_node ip route add default via "$host_ip"
         ip route replace "$pod_cidr" via "$node_ip" dev tundra0
-        # The other machines' nodes and pods, through each machine's own address (until the overlay carries them,
-        # part 3.3).
+        ${lib.optionalString config.tundra.node.peerRoutes ''
+        # The other machines' nodes and pods, through each machine's own address.
         jq -r '.peers[] | "\(.index) \(.address)"' ${topology} | while read -r peer address; do
           ip route replace "10.77.$peer.0/30" via "$address"
           ip route replace "10.244.$peer.0/24" via "$address"
         done
+        ''}
         echo "tundra-node-network: the node's link is up (process $pid; node $node_ip, pods $pod_cidr)"
       }
 
@@ -247,6 +248,11 @@ in
     builds = lib.mkOption {
       type = lib.types.attrsOf lib.types.attrs;
       description = "The nodes the image carries, by role (single, control-plane, worker), each as the flake's mkNode builds it: its rootfs and rootfsConfig, its volumes and writtenVolumes, and its scratch tmpfs with their sizes. The topology's role chooses which runs.";
+    };
+    peerRoutes = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = "Whether the machine routes the other machines' nodes and pods through each one's own address, in clear on the machines' network. Off where something else carries them: Polar's overlay, encrypted (Polar's docs/plans/node-base/overlay.md).";
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;
