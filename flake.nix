@@ -1506,6 +1506,8 @@
         lib.hostModules = { azure = ./host/azure.nix; node = ./host/node.nix; };
         lib.hostTests = ./tests/host-machine.nix;
         lib.hostTest = hostPkgs.testers.runNixOSTest;
+        # The two-machine cluster's test, for a composer to run over its own machine ({ builds, topology, extra, script }).
+        lib.hostClusterTest = ./tests/host-cluster.nix;
 
         lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
           node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
