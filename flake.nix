@@ -1501,8 +1501,11 @@
         };
         # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost).
         lib.host = mkHost;
-        # The machine's modules and the tests' helpers, for a composer's own tests of its machine.
+        # The machine's modules, its tests' helpers, and the runner they are tested by (with the machine's own nixpkgs),
+        # for a composer's own tests of its machine.
+        lib.hostModules = { azure = ./host/azure.nix; node = ./host/node.nix; };
         lib.hostTests = ./tests/host-machine.nix;
+        lib.hostTest = hostPkgs.testers.runNixOSTest;
 
         lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
           node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
