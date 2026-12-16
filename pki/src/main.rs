@@ -2,6 +2,7 @@
 //!
 //!   tundra-pki init --role single|control-plane --node <name> --ip <address>   CAs, certificates and kubeconfigs
 //!   tundra-pki node --node <name> --ip <address>                               a worker's certificates, in pki/nodes/<name>/
+//!   tundra-pki sign --node <name> --ip <address> --leaf <which> < request      a joining worker's request, signed
 //!   tundra-pki super-admin --server <url> --out <file>                         a one-hour system:masters kubeconfig
 //!   tundra-pki kubeconfig --server <url>                                       the administrator's, self-contained
 //!   tundra-pki renew [--force] [--rotate-now] [--restart] [--scope own|nodes]  CAs rotated, what is past half its life
@@ -15,8 +16,8 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use time::OffsetDateTime;
 use tundra_pki::{
-    ADMIN_GROUP, CLUSTER, LEAF_DAYS, Pki, Step, control_plane, kubeconfig, kubeconfig_embedded,
-    node, services_for, write,
+    ADMIN_GROUP, CLUSTER, LEAF_DAYS, NodeLeaf, Pki, Step, control_plane, kubeconfig,
+    kubeconfig_embedded, node, node_leaf, services_for, write,
 };
 
 /// The API server waited for until it is ready, two minutes at most: vigil answers a restart once the process has
@@ -183,6 +184,15 @@ fn restart_cluster_workloads(dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// A worker's certificate, as `sign` is asked for it.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Which {
+    KubeletClient,
+    KubeletServing,
+    KubeProxy,
+    KubeNftpolicy,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Role {
     /// The single node (u7s): the control plane, and a kubelet.
@@ -230,6 +240,17 @@ enum Command {
         ip: String,
         #[arg(long)]
         reissue: bool,
+    },
+    /// A joining worker's certificate request, read from standard input, signed as its certificate `leaf` for the worker
+    /// `node` at `ip` (its subject, use and names this PKI's, never the request's), to standard output. The worker's
+    /// node made the key and keeps it (Polar's docs/plans/node-base/joining.md).
+    Sign {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        ip: String,
+        #[arg(long, value_enum)]
+        leaf: Which,
     },
     /// A kubeconfig in system:masters for one hour, written to --out (not beside the PKI): for binding the
     /// administrators' group to cluster-admin, the one act that needs it.
@@ -414,6 +435,24 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Command::Sign { node, ip, leaf } => {
+            let which = match leaf {
+                Which::KubeletClient => NodeLeaf::KubeletClient,
+                Which::KubeletServing => NodeLeaf::KubeletServing,
+                Which::KubeProxy => NodeLeaf::KubeProxy,
+                Which::KubeNftpolicy => NodeLeaf::KubeNftPolicy,
+            };
+            let mut request = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut request)?;
+            let _held = pki.lock()?;
+            let certificate = pki.sign_request(
+                &node_leaf(&node, &ip, which),
+                &request,
+                now,
+                time::Duration::days(LEAF_DAYS),
+            )?;
+            print!("{certificate}");
         }
         Command::SuperAdmin { server, out, hours } => {
             let (cert, key) = pki.super_admin(now, hours)?;

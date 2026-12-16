@@ -355,6 +355,43 @@ pub fn node(name: &str, ip: &str, dir: &str) -> Vec<Leaf> {
     ]
 }
 
+/// One of a worker's four certificates, as `node` defines them: what a joining worker asks the control plane to sign.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeLeaf {
+    KubeletClient,
+    KubeletServing,
+    KubeProxy,
+    KubeNftPolicy,
+}
+
+impl NodeLeaf {
+    pub const ALL: [NodeLeaf; 4] = [
+        NodeLeaf::KubeletClient,
+        NodeLeaf::KubeletServing,
+        NodeLeaf::KubeProxy,
+        NodeLeaf::KubeNftPolicy,
+    ];
+
+    fn file(self) -> &'static str {
+        match self {
+            NodeLeaf::KubeletClient => "kubelet-client",
+            NodeLeaf::KubeletServing => "kubelet-serving",
+            NodeLeaf::KubeProxy => "kube-proxy",
+            NodeLeaf::KubeNftPolicy => "kube-nftpolicy",
+        }
+    }
+}
+
+/// The worker `name` at `ip`'s certificate `which`, exactly as `node` defines it for a cluster's worker.
+pub fn node_leaf(name: &str, ip: &str, which: NodeLeaf) -> Leaf {
+    let dir = format!("nodes/{name}/");
+    let file = format!("{dir}{}", which.file());
+    node(name, ip, &dir)
+        .into_iter()
+        .find(|leaf| leaf.file == file)
+        .unwrap_or_else(|| unreachable!("node() defines every NodeLeaf"))
+}
+
 /// A PKI directory (`/etc/kubernetes/pki`).
 pub struct Pki {
     root: PathBuf,
@@ -755,45 +792,78 @@ impl Pki {
     }
 
     fn sign(&self, leaf: &Leaf, now: OffsetDateTime, life: Duration) -> Result<(String, String)> {
-        // The signer is the bundle's first; during a rotation the bundle holds the other CA too.
+        let issuer = self.issuer(leaf.ca)?;
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
+        let cert = leaf_params(leaf, now, life)?.signed_by(&key, &issuer)?;
+        Ok((cert.pem(), key.serialize_pem()))
+    }
+
+    /// `leaf`, issued by its CA for `life`, for the key of `request_pem` (a certificate request, signed by that key,
+    /// which never comes here): the leaf's subject, use and names, never anything the request asks for. A joining
+    /// worker's node makes its keys and requests, and the control plane signs them (Polar's
+    /// docs/plans/node-base/joining.md). Only a P-384 key is signed, as every key of this PKI is. Not recorded for
+    /// `renew`, which cannot make a key it does not hold: a worker's are renewed by its asking again.
+    pub fn sign_request(
+        &self,
+        leaf: &Leaf,
+        request_pem: &str,
+        now: OffsetDateTime,
+        life: Duration,
+    ) -> Result<String> {
+        // rcgen checks that the request is signed by the key it names.
+        let request = rcgen::CertificateSigningRequestParams::from_pem(request_pem)
+            .context("the request does not read, or is not signed by its own key")?;
+        if request.public_key.algorithm() != &PKCS_ECDSA_P384_SHA384 {
+            return Err(anyhow!("the request's key is not ECDSA P-384"));
+        }
+        let issuer = self.issuer(leaf.ca)?;
+        let cert = leaf_params(leaf, now, life)?.signed_by(&request.public_key, &issuer)?;
+        Ok(cert.pem())
+    }
+
+    /// `ca`'s signer: the bundle's first certificate, with its key; during a rotation the bundle holds the other CA too.
+    fn issuer(&self, ca: Ca) -> Result<Issuer<'static, KeyPair>> {
         let ca_cert = pem_blocks(
-            &fs::read_to_string(self.path(leaf.ca.file, "crt"))
-                .with_context(|| format!("no CA {}: make the CAs first", leaf.ca.file))?,
+            &fs::read_to_string(self.path(ca.file, "crt"))
+                .with_context(|| format!("no CA {}: make the CAs first", ca.file))?,
         )
         .into_iter()
         .next()
-        .ok_or_else(|| anyhow!("{}: no certificate", leaf.ca.file))?;
-        let ca_key = KeyPair::from_pem(&fs::read_to_string(self.path(leaf.ca.file, "key"))?)?;
-        let issuer = Issuer::from_ca_cert_pem(&ca_cert, ca_key)?;
-        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)?;
-        let mut params = CertificateParams::new(leaf.names.clone())?;
-        params
-            .distinguished_name
-            .push(DnType::CommonName, leaf.common_name.as_str());
-        for group in &leaf.groups {
-            params
-                .distinguished_name
-                .push(DnType::OrganizationName, group.as_str());
-        }
-        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = match leaf.usage {
-            Usage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
-            Usage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
-            Usage::ServerAndClient => vec![
-                ExtendedKeyUsagePurpose::ServerAuth,
-                ExtendedKeyUsagePurpose::ClientAuth,
-            ],
-        };
-        params.not_before = now - Duration::minutes(5);
-        params.not_after = now + life;
-        let cert = params.signed_by(&key, &issuer)?;
-        Ok((cert.pem(), key.serialize_pem()))
+        .ok_or_else(|| anyhow!("{}: no certificate", ca.file))?;
+        let ca_key = KeyPair::from_pem(&fs::read_to_string(self.path(ca.file, "key"))?)?;
+        Ok(Issuer::from_ca_cert_pem(&ca_cert, ca_key)?)
     }
 
     fn write_pair(&self, file: &str, cert: &str, key: &str) -> Result<()> {
         write_owned(&self.path(file, "key"), key, 0o600, self.owner_of(file))?;
         write(&self.path(file, "crt"), cert, 0o644)
     }
+}
+
+/// What `leaf`'s certificate says, valid from five minutes before `now` for `life`: its subject (its common name, and
+/// its groups as organizations), its use, its names.
+fn leaf_params(leaf: &Leaf, now: OffsetDateTime, life: Duration) -> Result<CertificateParams> {
+    let mut params = CertificateParams::new(leaf.names.clone())?;
+    params
+        .distinguished_name
+        .push(DnType::CommonName, leaf.common_name.as_str());
+    for group in &leaf.groups {
+        params
+            .distinguished_name
+            .push(DnType::OrganizationName, group.as_str());
+    }
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = match leaf.usage {
+        Usage::Server => vec![ExtendedKeyUsagePurpose::ServerAuth],
+        Usage::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        Usage::ServerAndClient => vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ],
+    };
+    params.not_before = now - Duration::minutes(5);
+    params.not_after = now + life;
+    Ok(params)
 }
 
 /// A new CA's certificate and key, as PEM: P-384, issuing leaves only, for [`CA_DAYS`] from `now`.
