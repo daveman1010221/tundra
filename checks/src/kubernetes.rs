@@ -109,6 +109,18 @@ fn setting_text(value: Option<&Value>) -> String {
 }
 
 /// The kubelet, and its configuration file; not applicable when the node runs no kubelet.
+/// The kernel's tunables the kubelet protects with `protectKernelDefaults`, by their `/proc/sys` names, and the values it
+/// requires: Kubernetes 1.37.1's `setupKernelTunables` (pkg/kubelet/cm/container_manager_linux.go), its names and values
+/// from staging/src/k8s.io/component-helpers/node/util/sysctl/sysctl.go.
+pub const KUBELET_PROTECTED: &[(&str, i64)] = &[
+    ("vm/overcommit_memory", 1),
+    ("vm/panic_on_oom", 0),
+    ("kernel/panic", 10),
+    ("kernel/panic_on_oops", 1),
+    ("kernel/keys/root_maxkeys", 1_000_000),
+    ("kernel/keys/root_maxbytes", 25_000_000),
+];
+
 fn kubelet(snapshot: &Snapshot) -> Result<crate::flags::Flags, Judgement> {
     match snapshot.component(KUBELET) {
         Some(p) => Ok(p.flags()),
@@ -2326,6 +2338,61 @@ static CHECKS: &[Check] = &[
     },
     Check {
         rule: Rule {
+            vuln: "V-242434",
+            rule: "SV-242434r961131_rule",
+            stig_id: "CNTR-K8-001620",
+            severity: Severity::CatI,
+            title: "Kubernetes Kubelet must enable kernel protection.",
+            ccis: &["CCI-001084"],
+        },
+        judge: |s| {
+            let flags = match kubelet(s) {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            if let Some(found) = forbidden_kubelet_flag(&flags, "protect-kernel-defaults") {
+                return found;
+            }
+            if s.kubelet_setting(&["protectKernelDefaults"])
+                .and_then(|v| v.as_bool())
+                == Some(true)
+            {
+                return met("protectKernelDefaults: true".to_string());
+            }
+            // Off: a divergence only where the kernel holds other values than the kubelet's, which the host owns.
+            let others: Vec<String> = KUBELET_PROTECTED
+                .iter()
+                .filter_map(|(name, wanted)| {
+                    let held = s.kernel_tunables.iter().find(|(n, _)| n == name)?.1?;
+                    (held != *wanted).then(|| format!("{name} {held} (the kubelet's {wanted})"))
+                })
+                .collect();
+            if others.is_empty() {
+                return not_met(
+                    format!(
+                        "protectKernelDefaults: {}, and the kernel shows no reason for it: {}",
+                        setting_text(s.kubelet_setting(&["protectKernelDefaults"])),
+                        if s.kernel_tunables.iter().all(|(_, v)| v.is_none()) {
+                            "its tunables could not be read"
+                        } else {
+                            "it holds the kubelet's values"
+                        }
+                    ),
+                    [kubelet_setting(s, &["protectKernelDefaults"])],
+                );
+            }
+            diverges(
+                format!(
+                    "protectKernelDefaults off, by decision: the kernel is the host's and holds other values than the \
+                     kubelet's ({}), which a rootless node cannot set",
+                    others.join(", ")
+                ),
+                "kernel-tunables-the-hosts",
+            )
+        },
+    },
+    Check {
+        rule: Rule {
             vuln: "V-242433",
             rule: "SV-242433r1043178_rule",
             stig_id: "CNTR-K8-001550",
@@ -4172,6 +4239,71 @@ mod tests {
         check.run(snapshot).status
     }
 
+    /// The kubelet's kernel protection (V-242434): on, met; off where the kernel holds other values than the kubelet's
+    /// (a host's own, as on a development machine, which a rootless node cannot set), a divergence naming its decision;
+    /// off where the kernel holds the kubelet's values already, as Polar's base image sets them, not met, and where they
+    /// cannot be read, not met either, since nothing shows the host owns them; the flag, a finding however it is set.
+    #[test]
+    fn kernel_protection_is_met_on_and_diverges_only_where_the_host_holds_other_tunables() {
+        let kubelets_own = || -> Vec<(String, Option<i64>)> {
+            KUBELET_PROTECTED
+                .iter()
+                .map(|(n, v)| (n.to_string(), Some(*v)))
+                .collect()
+        };
+        let mut s = as_built();
+        s.kernel_tunables = kubelets_own();
+        assert_eq!(
+            status(&s, "V-242434"),
+            Status::NotMet,
+            "off, where nothing stops it being on"
+        );
+
+        let mut on = s.clone();
+        let mut config = on.kubelet_config.take().unwrap();
+        config["protectKernelDefaults"] = serde_yaml::Value::Bool(true);
+        on.kubelet_config = Some(config);
+        assert_eq!(status(&on, "V-242434"), Status::Met);
+
+        let mut host = as_built();
+        host.kernel_tunables = kubelets_own();
+        host.kernel_tunables[0].1 = Some(0); // vm/overcommit_memory, as whitey has it
+        let found = judged(&host, "V-242434");
+        assert_eq!(found.status, Status::Divergence);
+        assert_eq!(found.decided, Some("kernel-tunables-the-hosts"));
+        assert!(
+            found.evidence.contains("vm/overcommit_memory"),
+            "{}",
+            found.evidence
+        );
+
+        let mut unread = as_built();
+        unread.kernel_tunables = KUBELET_PROTECTED
+            .iter()
+            .map(|(n, _)| (n.to_string(), None))
+            .collect();
+        assert_eq!(
+            status(&unread, "V-242434"),
+            Status::NotMet,
+            "unread is no evidence the host owns them"
+        );
+
+        let mut flagged = on.clone();
+        flagged.processes[2] = process(
+            14,
+            "kubelet",
+            &[
+                "--config=/etc/kubelet/kubelet-config.yaml",
+                "--protect-kernel-defaults=true",
+            ],
+        );
+        assert_eq!(
+            status(&flagged, "V-242434"),
+            Status::NotMet,
+            "the flag is a finding, however it is set"
+        );
+    }
+
     /// tundra's single node as it is configured today (flake.nix's scripts and kubelet-config.yaml).
     fn as_built() -> Snapshot {
         Snapshot {
@@ -4304,6 +4436,17 @@ mod tests {
             files: hardened_files(),
             root_on_host: Some(1000),
             ssh_servers: vec![],
+            // A development host's own kernel (whitey's, 2026-12-14): three of the kubelet's values it does not hold.
+            kernel_tunables: KUBELET_PROTECTED
+                .iter()
+                .map(|(name, wanted)| {
+                    let held = match *name {
+                        "vm/overcommit_memory" | "kernel/panic" | "kernel/panic_on_oops" => 0,
+                        _ => *wanted,
+                    };
+                    (name.to_string(), Some(held))
+                })
+                .collect(),
             users: vec![
                 ("root".into(), 0, 0),
                 ("etcd".into(), ETCD_USER.0, ETCD_USER.1),
@@ -4380,6 +4523,8 @@ mod tests {
         for finding in run_all(&snapshot) {
             let expected = if [
                 "V-242392", "V-242403", "V-242451", "V-242410", "V-242411", "V-242412", "V-242413",
+                // A development host's kernel, which the node cannot set (kernel-tunables-the-hosts).
+                "V-242434",
             ]
             .contains(&finding.rule.vuln)
             {

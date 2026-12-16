@@ -209,6 +209,16 @@ fn snapshot_of(proc_root: &Proc, pid: u32) -> Result<Snapshot> {
         .find(|(inside, _, _)| *inside == 0)
         .map(|(_, outside, _)| *outside);
     let ssh_servers = ssh_servers(proc_root, pid);
+    // Global to the kernel, so the same read from inside the node or outside it.
+    let kernel_tunables = crate::kubernetes::KUBELET_PROTECTED
+        .iter()
+        .map(|(name, _)| {
+            let held = fs::read_to_string(proc_root.join("sys").join(name))
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            (name.to_string(), held)
+        })
+        .collect();
     let users = fs::read_to_string(in_root(proc_root, pid, "/etc/passwd"))
         .unwrap_or_default()
         .lines()
@@ -241,6 +251,7 @@ fn snapshot_of(proc_root: &Proc, pid: u32) -> Result<Snapshot> {
         files,
         root_on_host,
         ssh_servers,
+        kernel_tunables,
         users,
         unreadable,
         listeners,

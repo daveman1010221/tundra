@@ -66,6 +66,10 @@ pub struct Snapshot {
     pub root_on_host: Option<u32>,
     /// The SSH servers the node has (sshd, dropbear), by path: none, on a Tundra node.
     pub ssh_servers: Vec<String>,
+    /// The kernel's tunables the kubelet protects with `protectKernelDefaults` (`kubernetes::KUBELET_PROTECTED`), each by
+    /// its `/proc/sys` name, as the kernel holds it; `None` where it cannot be read. A rootless node cannot set them: they
+    /// are the host's, whoever owns the kernel.
+    pub kernel_tunables: Vec<(String, Option<i64>)>,
     /// The node's users, from its `/etc/passwd`: (name, uid, gid).
     pub users: Vec<(String, u32, u32)>,
     /// The directories the checker could not read (permission denied): its files there are unseen, not missing.
