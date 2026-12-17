@@ -1,0 +1,99 @@
+--- a/staging/src/k8s.io/client-go/transport/transport.go
++++ b/staging/src/k8s.io/client-go/transport/transport.go
+@@ -27,6 +27,7 @@
+ 	"sync"
+ 	"time"
+ 
++	custodian "github.com/daveman1010221/custodian/go"
+ 	utilnet "k8s.io/apimachinery/pkg/util/net"
+ 	clientgofeaturegate "k8s.io/client-go/features"
+ 	"k8s.io/client-go/tools/metrics"
+@@ -88,6 +89,14 @@
+ 		return nil, err
+ 	}
+ 
++	// Tundra: a key that names a slot of the node's custodian (`custodian:<slot>`) is no key. The custodian holds it,
++	// gives the slot's certificate, and signs each handshake; nothing here reads or keeps the key.
++	custodied, isCustodied := custodian.SlotOf(c.TLS.KeyData)
++	var keyHolder *custodian.Client
++	if isCustodied {
++		keyHolder = custodian.NewClient()
++	}
++
+ 	tlsConfig := &tls.Config{
+ 		// Can't use SSLv3 because of POODLE and BEAST
+ 		// Can't use TLSv1.0 because of POODLE and BEAST using CBC cipher
+@@ -134,7 +143,7 @@
+ 
+ 	var staticCert *tls.Certificate
+ 	// Treat cert as static if either key or cert was data, not a file
+-	if c.HasCertAuth() && !c.TLS.ReloadTLSFiles {
++	if c.HasCertAuth() && !c.TLS.ReloadTLSFiles && !isCustodied {
+ 		// If key/cert were provided, verify them before setting up
+ 		// tlsConfig.GetClientCertificate.
+ 		cert, err := tls.X509KeyPair(c.TLS.CertData, c.TLS.KeyData)
+@@ -145,7 +154,10 @@
+ 	}
+ 
+ 	var dynamicCertLoader func() (*tls.Certificate, error)
+-	if c.TLS.ReloadTLSFiles {
++	if isCustodied {
++		// The slot's certificate as the custodian holds it now: one renewed is the next handshake's.
++		dynamicCertLoader = func() (*tls.Certificate, error) { return keyHolder.TLSCertificate(custodied) }
++	} else if c.TLS.ReloadTLSFiles {
+ 		dynamicCertLoader = cachingCertificateLoader(c.TLS.CertFile, c.TLS.KeyFile)
+ 	}
+ 
+--- /dev/null
++++ b/staging/src/k8s.io/client-go/transport/transport_custodian_test.go
+@@ -0,0 +1,50 @@
++/*
++Copyright The Tundra Authors.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++package transport
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++)
++
++// A key that names a slot of the node's custodian is not parsed as a key: the configuration is made, and its client
++// certificate is asked of the custodian at the handshake, here one that is not there.
++func TestACustodiedKeyIsAskedOfTheCustodianAtTheHandshake(t *testing.T) {
++	t.Setenv("CUSTODIAN_SOCKET", filepath.Join(t.TempDir(), "absent.sock"))
++	key := filepath.Join(t.TempDir(), "kube-proxy.key")
++	if err := os.WriteFile(key, []byte("custodian:kube-proxy\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	for _, c := range []*Config{
++		{TLS: TLSConfig{CertData: []byte("custodian:kube-proxy"), KeyData: []byte("custodian:kube-proxy\n")}},
++		{TLS: TLSConfig{CertFile: key, KeyFile: key}},
++	} {
++		tlsConfig, err := TLSConfigFor(c)
++		if err != nil {
++			t.Fatalf("a custodied key refused: %v", err)
++		}
++		if _, err := tlsConfig.GetClientCertificate(nil); err == nil || !strings.Contains(err.Error(), "absent.sock") {
++			t.Errorf("the certificate was not asked of the custodian: %v", err)
++		}
++	}
++	notASlot := TLSConfig{CertData: []byte("custodian:kube-proxy"), KeyData: []byte("custodian:No-Such")}
++	if _, err := TLSConfigFor(&Config{TLS: notASlot}); err == nil {
++		t.Error("a key that is neither a key nor a slot was taken")
++	}
++}

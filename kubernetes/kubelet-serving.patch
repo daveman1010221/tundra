@@ -1,0 +1,29 @@
+--- a/pkg/kubelet/kubelet.go
++++ b/pkg/kubelet/kubelet.go
+@@ -33,6 +33,7 @@
+ 	"sync/atomic"
+ 	"time"
+ 
++	custodian "github.com/daveman1010221/custodian/go"
+ 	cadvisorapi "github.com/google/cadvisor/lib/model"
+ 	inuserns "github.com/moby/sys/userns"
+ 	"github.com/opencontainers/selinux/go-selinux"
+@@ -939,6 +940,18 @@
+ 			}
+ 			getServingCertificate = klet.serverCertificateManager.Current
+ 
++		} else if slot, ok := custodian.SlotOfFile(kubeDeps.TLSOptions.KeyFile); ok {
++			// Tundra: the serving key is held by the node's custodian, which signs each handshake; the certificate is
++			// the one it holds now, so one renewed is served from the next handshake on.
++			keyHolder := custodian.NewClient()
++			getServingCertificate = func() *tls.Certificate {
++				cert, err := keyHolder.TLSCertificate(slot)
++				if err != nil {
++					klog.FromContext(ctx).Error(err, "The node's custodian gave no serving certificate", "slot", slot)
++					return nil
++				}
++				return cert
++			}
+ 		} else if kubeDeps.TLSOptions.CertFile != "" && kubeDeps.TLSOptions.KeyFile != "" {
+ 
+ 			if utilfeature.DefaultFeatureGate.Enabled(features.ReloadKubeletServerCertificateFile) {

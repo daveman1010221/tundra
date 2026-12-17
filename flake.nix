@@ -21,9 +21,14 @@
     kube-nftpolicy.url = "github:daveman1010221/kube-nftpolicy";
     kube-nftpolicy.inputs.nixpkgs.follows = "nixpkgs";
     kube-nftpolicy.inputs.flake-utils.follows = "flake-utils";
+    # The node's keys, held in locked memory and never in a file: the kubelet, kube-proxy and kube-nftpolicy sign
+    # through it.
+    custodian.url = "github:daveman1010221/custodian";
+    custodian.inputs.nixpkgs.follows = "nixpkgs";
+    custodian.inputs.flake-utils.follows = "flake-utils";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy }:
+  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy, custodian }:
     # x86_64 Linux, and aarch64 Linux: an Apple-silicon Mac's podman machine, or an arm64 server.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -136,6 +141,17 @@
           outputs = [ "out" "kubelet" "proxy" "apiserver" "controllerManager" "scheduler" ];
 
           src = kubernetesSrc;
+
+          # The kubelet and kube-proxy sign through the node's custodian: a key that names a custodian slot
+          # (`custodian:<slot>`, in a kubeconfig's client key or the kubelet's tlsPrivateKeyFile) gets the slot's
+          # certificate with a signer that asks the custodian; a real key is taken as before. client-go's TLS set-up
+          # serves the kubelet's and kube-proxy's API clients, the kubelet's serving certificate its server. The
+          # custodian's Go client goes in as a vendored module; its one dependency, protobuf, Kubernetes vendors already.
+          # Cut against v1.37.1: a new Kubernetes is a new cut.
+          patches = [ ./kubernetes/client-go-transport.patch ./kubernetes/kubelet-serving.patch ];
+          postPatch = ''
+            bash ${./kubernetes/vendor-custodian.sh} ${custodian} v${custodian.packages.${system}.default.version}
+          '';
 
           nativeBuildInputs = [
             go
@@ -478,6 +494,29 @@
           [ -e /etc/kubernetes/kube-nftpolicy.conf ] && config=/etc/kubernetes/kube-nftpolicy.conf
           exec ${kubeNftpolicy}/bin/kube-nftpolicy --kubeconfig="$config" --node-name="''${NODE_NAME:-$(cat /etc/hostname)}" \
             --pod-cidr="''${POD_CIDR:-10.244.0.0/24}"
+        '';
+
+        # ── The node's custodian ───────────────────────────────────────────────
+        # The node's keys, held in the custodian's locked memory and never in a file: the kubelet's client and serving
+        # keys, kube-proxy's and kube-nftpolicy's, each P-384, signing only TLS 1.3 handshakes. They run as the node's
+        # root, which signs; the join runs as its own UID (joinUid), which alone makes the keys and installs their
+        # certificates, so nothing the kubelet runs can put a certificate in a slot. The socket is root's and the
+        # join's group's.
+        joinUid = 971;
+        custodianConfig = pkgs.writeText "custodian.toml" (''
+          socket = "/run/custodian/custodian.sock"
+          socket-group = ${toString joinUid}
+          installers = [${toString joinUid}]
+        '' + pkgs.lib.concatMapStrings (slot: ''
+
+          [[slot]]
+          name = "${slot}"
+          algorithm = "p384"
+          signers = [0]
+          installers = [${toString joinUid}]
+        '') [ "kubelet-client" "kubelet-serving" "kube-proxy" "kube-nftpolicy" ]);
+        custodianRun = pkgs.writeShellScriptBin "tundra-custodian" ''
+          exec ${custodian.packages.${system}.default}/bin/custodian serve --config /etc/custodian/custodian.toml
         '';
 
         # ── kubelet configuration ─────────────────────────────────────────────
@@ -1109,7 +1148,7 @@
         '';
 
         commonScripts       = [ nodeIpRun nodePrepare ];
-        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun ];
+        podScripts          = [ containerdRun imagePreloadRun kubeletRun kubeProxyRun kubeNftpolicyRun devicePluginsRun custodianRun ];
         controlPlaneScripts = [ etcdRun apiserverRun controllerManagerRun schedulerRun clusterBootstrapRun tundraPki pkiRenewRun ];
 
         # ── OCI images ────────────────────────────────────────────────────────
@@ -1195,6 +1234,8 @@
             # The gpu group, at its fixed ID, in the image's own /etc/group: written here once, not at every start (a
             # node whose root is read-only cannot write it then)
             grep -q '^gpu:' etc/group || echo "gpu:x:${gpuGid}:" >> etc/group
+            # The join's group, which reaches the custodian's socket beside root
+            grep -q '^custodian-join:' etc/group || echo "custodian-join:x:${toString joinUid}:" >> etc/group
 
             # /etc/kubernetes is populated at runtime by just init
             mkdir -p etc/kubernetes/pki
@@ -1234,6 +1275,10 @@
             # volume mount doesn't shadow it
             mkdir -p etc/kubelet
             cp ${kubeletConfig} etc/kubelet/kubelet-config.yaml
+
+            # The custodian's slots, outside /etc/kubernetes as the kubelet's configuration is
+            mkdir -p etc/custodian
+            cp ${custodianConfig} etc/custodian/custodian.toml
 
             # The CoreDNS image, imported by the image-preload service, for the Deployment cluster-bootstrap applies:
             # on the single node itself, or on whichever of a cluster's workers it is scheduled; and the pause image,

@@ -1,5 +1,28 @@
 {
   "nodes": {
+    "custodian": {
+      "inputs": {
+        "flake-utils": [
+          "flake-utils"
+        ],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1797481690,
+        "narHash": "sha256-oT7TdSB3PABphKshMOlzfs355HJIUJksmd/3a5Jil88=",
+        "owner": "daveman1010221",
+        "repo": "custodian",
+        "rev": "467f5483c63a19055a8525530de3f23401c50de9",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daveman1010221",
+        "repo": "custodian",
+        "type": "github"
+      }
+    },
     "flake-utils": {
       "inputs": {
         "systems": "systems"
@@ -102,6 +125,7 @@
     },
     "root": {
       "inputs": {
+        "custodian": "custodian",
         "flake-utils": "flake-utils",
         "kube-nftpolicy": "kube-nftpolicy",
         "nix-container-lib": "nix-container-lib",

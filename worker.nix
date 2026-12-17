@@ -179,6 +179,30 @@
     }
     {
       after = [];
+      command = "/bin/tundra-custodian";
+      enabled = true;
+      environment = [];
+      killDelay = null;
+      logs = u:
+        u.Disabled;
+      name = "custodian";
+      onBackoffLimit = u:
+        u.Restart;
+      onFailure = u:
+        u.Restart;
+      onSuccess = u:
+        u.Restart;
+      passEnv = false;
+      passEnvGlob = [];
+      passEnvRegex = [];
+      runTimeout = null;
+      summary = "the node's keys, in locked memory; the kubelet, kube-proxy and kube-nftpolicy sign through it";
+      type = u:
+        u.Simple;
+      user = null;
+    }
+    {
+      after = [];
       command = "/bin/tundra-kube-nftpolicy";
       enabled = true;
       environment = [];
