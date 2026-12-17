@@ -326,6 +326,9 @@ in
 
     # What a kubelet in a user namespace needs of the cgroup tree, as a development host delegates it.
     systemd.services."user@".serviceConfig.Delegate = "cpu cpuset io memory pids";
+    # Memory the node's processes may lock: the custodian locks all of its own, up to 8 MiB, and will not hold keys
+    # without; twice that, on the user's manager (whose limit its services inherit) and on the node's service.
+    systemd.services."user@".serviceConfig.LimitMEMLOCK = "16M";
 
     # The modules the node's networking uses (kube-proxy and kube-nftpolicy in nftables mode, the pods' bridge and
     # veth pairs, the container's overlay filesystem), as a development host has them loaded.
@@ -341,6 +344,10 @@ in
       # The machine routes its node's traffic: the node's link to the machine's network (a divergence from a STIG rule
       # that a machine which is not a router does not forward, to write down with the NixOS STIG's).
       "net.ipv4.ip_forward" = 1;
+      # No process may ptrace another, root's included, so that root in the node cannot read the custodian's keys
+      # through it (the custodian refuses its own callers' memory and is undumpable; this holds off the rest). A value
+      # the running kernel will not lower: undoing it needs a reboot.
+      "kernel.yama.ptrace_scope" = 3;
     };
 
     # The machine's resolver, which the node's CoreDNS forwards to, on the address and port every image asks; only that
@@ -399,6 +406,7 @@ in
         Restart = "always";
         RestartSec = 10;
         TimeoutStartSec = 300;
+        LimitMEMLOCK = "16M";
       };
     };
     # The node's progress on the machine's console, the only place a machine with no login is read from: what its

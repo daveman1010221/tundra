@@ -10,11 +10,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797506309,
-        "narHash": "sha256-x2VAo+8xC4/7LAZiFofA4g6IWUVyRsY4jx8WsrmHqpM=",
+        "lastModified": 1797508888,
+        "narHash": "sha256-BCj4vm5U6KnW+bUFIR/7URNqvDqOn7Nv8gj0o8FCh5E=",
         "owner": "daveman1010221",
         "repo": "custodian",
-        "rev": "62f1d1945a911511a0d0368b08e9da5024373d4f",
+        "rev": "70ecc66600712e68a8b9e08d90439212029b923a",
         "type": "github"
       },
       "original": {

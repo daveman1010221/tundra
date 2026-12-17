@@ -1226,7 +1226,8 @@
               (pkgs.lib.hiPrio coreutils)
             ]
             # The role's own binaries, on PATH as well as in its scripts
-            ++ pkgs.lib.optionals runsPods [ kubernetes.kubelet kubernetes.proxy ]
+            # The custodian's command too, for the join to fill it (`podman exec --user 971`)
+            ++ pkgs.lib.optionals runsPods [ kubernetes.kubelet kubernetes.proxy custodian.packages.${system}.default ]
             ++ pkgs.lib.optionals runsControlPlane [
               kubernetes.out kubernetes.apiserver kubernetes.controllerManager kubernetes.scheduler
             ]

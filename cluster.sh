@@ -228,13 +228,13 @@ cmd_up() {
 
 # ── init ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
-# A kubeconfig for a client certificate the control plane's CA signed, written into a node.
+# A worker's kubeconfig at <dest> for <user>: the cluster's CA, the API server, the client certificate <cert> (PEM), and
+# for its key the custodian's slot <slot>, never a key: the kubelet, kube-proxy and kube-nftpolicy sign through the
+# worker's custodian.
 write_kubeconfig() {
-    local node_ctr=$1 dest=$2 user=$3 dir=$4 name=$5 server=$6 ca cert key
+    local node_ctr=$1 dest=$2 user=$3 cert=$4 slot=$5 server=$6 ca
     ca=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 /etc/kubernetes/pki/ca.crt)
-    cert=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 "$dir/$name.crt")
-    key=$(podman exec "$(ctr "$CONTROL_PLANE")" base64 -w0 "$dir/$name.key")
-    podman exec -i "$node_ctr" sh -c "cat > $dest" <<YAML
+    podman exec -i "$node_ctr" sh -c "umask 077; cat > $dest.partial && mv $dest.partial $dest" <<YAML
 apiVersion: v1
 kind: Config
 clusters:
@@ -251,8 +251,8 @@ current-context: $user@kubernetes
 users:
 - name: $user
   user:
-    client-certificate-data: $cert
-    client-key-data: $key
+    client-certificate-data: $(printf '%s' "$cert" | base64 -w0)
+    client-key-data: $(printf 'custodian:%s\n' "$slot" | base64 -w0)
 YAML
 }
 
@@ -263,50 +263,85 @@ carry() {
         "umask 077; cat > /etc/kubernetes/pki/$3.partial && chmod $4 /etc/kubernetes/pki/$3.partial && mv /etc/kubernetes/pki/$3.partial /etc/kubernetes/pki/$3"
 }
 
-# A worker's certificates, made on the control plane by tundra-pki and kept on its volume (pki/nodes/<name>/): its
-# kubelet's, as the node it is (system:node:<name> in system:nodes, which the Node authorizer and NodeRestriction hold
-# to that node) and as the server the API server verifies (from the kubelet-serving CA); kube-proxy's
-# (system:kube-proxy); and kube-nftpolicy's (system:kube-nftpolicy, which its rbac.yaml lets read pods, namespaces and
-# NetworkPolicies). The CAs a worker trusts are carried at every init; its certificates by refresh_worker.
-node_credentials() {
-    local w=$1
-    podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki node --node "$w" --ip "$(node_ip "$w")" | sed "s/^/  $w: /"
+# The worker's custodian, as the join: its own UID (971), the custodian's installer, which the node's root is not.
+JOIN_UID=971
+custodian_of() {
+    local c=$1
+    shift
+    podman exec -i --user "$JOIN_UID:$JOIN_UID" "$c" custodian --socket /run/custodian/custodian.sock "$@"
 }
 
-# What a worker holds of its certificates and the CAs it trusts, as the control plane has them: a fingerprint of them,
-# which the worker keeps (pki/carried.sha256) once they are carried to it. A CA's rotation changes the bundles, so it is
-# carried as a renewal is.
+# The CAs a worker trusts, as the control plane has them: a fingerprint, which the worker keeps (pki/carried.sha256)
+# once they are pinned in its custodian. A CA's rotation changes it, and the worker joins again.
 fingerprint() {
     podman exec "$(ctr "$CONTROL_PLANE")" sh -c \
-        "cd /etc/kubernetes/pki && cat ca.crt kubelet-client-ca.crt nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
+        "cd /etc/kubernetes/pki && cat ca.crt kubelet-client-ca.crt kubelet-serving-ca.crt | sha256sum | cut -d' ' -f1"
 }
 
-# A worker given its certificates as the control plane now has them, if it holds others or none: its serving
-# certificate and key, and its kubeconfigs written again with its client certificates in them (the kubelet's last: a
-# joining worker's kubelet waits for it, and its being there is what makes the worker joined). A worker that was already
-# joined has its services restarted to take them. Whether the certificates were renewed while it was down or are its
-# first, this is the one way they reach it.
+# Whether the worker's custodian holds the kubelet's client certificate with more than half its life left. It holds none
+# after it starts again (its keys are in its memory alone), so a worker whose node restarted joins again.
+holds_fresh() {
+    custodian_of "$1" certificate --slot kubelet-client 2>/dev/null | podman exec -i "$1" sh -c '
+        cert=$(cat); [ -n "$cert" ] || exit 1
+        start=$(printf "%s\n" "$cert" | openssl x509 -noout -startdate | cut -d= -f2)
+        end=$(printf "%s\n" "$cert" | openssl x509 -noout -enddate | cut -d= -f2)
+        s=$(date -d "$start" +%s); e=$(date -d "$end" +%s); now=$(date +%s)
+        [ $((now - s)) -lt $(((e - s) / 2)) ]'
+}
+
+# One slot of the worker's custodian filled: a new key and its request, made there; signed by the control plane's
+# tundra-pki, for the worker's name and address and the slot's leaf (the subject, use and names are its own, never the
+# request's); installed. The certificate, to stdout.
+fill_slot() {
+    local w=$1 c=$2 slot=$3 common_name=$4 organization=${5:-} args
+    args=(request --slot "$slot" --common-name "$common_name")
+    [ -n "$organization" ] && args+=(--organization "$organization")
+    custodian_of "$c" "${args[@]}" </dev/null \
+        | podman exec -i "$(ctr "$CONTROL_PLANE")" tundra-pki sign --node "$w" --ip "$(node_ip "$w")" --leaf "$slot" \
+        | custodian_of "$c" install --slot "$slot"
+    custodian_of "$c" certificate --slot "$slot" </dev/null
+}
+
+# A worker joined, or joined again: its custodian given the cluster's CAs and a new key in each slot, each certificated
+# by the control plane; its serving certificate, and in place of its key the custodian's slot; and its kubeconfigs,
+# naming the custodian's slots for their keys (the kubelet's last: a joining worker's kubelet waits for it, and its
+# being there is what makes the worker joined). It joins again when its custodian holds no certificate (its node
+# restarted), when that is past half its life, or when the CAs changed, in which case its custodian starts again, to pin
+# the new ones. A worker that was joined has its services restarted to take the new certificates.
 refresh_worker() {
-    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no
+    local w=$1 c server want held joined=no client serving proxy nftpolicy
     c=$(ctr "$w")
     server="https://$(node_ip "$CONTROL_PLANE"):$(api_port)"
-    want=$(fingerprint "$w")
+    want=$(fingerprint)
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
-    [ "$want" = "$held" ] && return
+    if [ "$want" = "$held" ] && holds_fresh "$c"; then return; fi
     podman exec "$c" test -f /etc/kubernetes/kubelet.conf 2>/dev/null && joined=yes
+    if [ -n "$held" ] && [ "$want" != "$held" ]; then
+        # The custodian pins the CAs once: new ones need a custodian started again.
+        podman exec "$c" vigil services restart custodian >/dev/null
+    fi
+    until podman exec "$c" test -S /run/custodian/custodian.sock 2>/dev/null; do sleep 1; done
+    podman exec "$(ctr "$CONTROL_PLANE")" sh -c "cat /etc/kubernetes/pki/ca.crt /etc/kubernetes/pki/kubelet-serving-ca.crt" \
+        | custodian_of "$c" anchors 2>/dev/null || true
+    client=$(fill_slot "$w" "$c" kubelet-client "system:node:$w" system:nodes)
+    serving=$(fill_slot "$w" "$c" kubelet-serving "system:node:$w")
+    proxy=$(fill_slot "$w" "$c" kube-proxy system:kube-proxy)
+    nftpolicy=$(fill_slot "$w" "$c" kube-nftpolicy system:kube-nftpolicy)
     carry "$w" ca.crt ca.crt 644
     carry "$w" kubelet-client-ca.crt kubelet-client-ca.crt 644
-    carry "$w" "nodes/$w/kubelet-serving.crt" kubelet-serving.crt 644
-    carry "$w" "nodes/$w/kubelet-serving.key" kubelet-serving.key 600
-    write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$dir" kube-nftpolicy "$server"
-    write_kubeconfig "$c" /etc/kubernetes/kube-proxy.conf system:kube-proxy "$dir" kube-proxy "$server"
-    write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$dir" kubelet-client "$server"
+    printf '%s\n' "$serving" | podman exec -i "$c" sh -c \
+        "cat > /etc/kubernetes/pki/kubelet-serving.crt.partial && mv /etc/kubernetes/pki/kubelet-serving.crt.partial /etc/kubernetes/pki/kubelet-serving.crt"
+    printf 'custodian:kubelet-serving\n' | podman exec -i "$c" sh -c \
+        "umask 077; cat > /etc/kubernetes/pki/kubelet-serving.key.partial && mv /etc/kubernetes/pki/kubelet-serving.key.partial /etc/kubernetes/pki/kubelet-serving.key"
+    write_kubeconfig "$c" /etc/kubernetes/kube-nftpolicy.conf system:kube-nftpolicy "$nftpolicy" kube-nftpolicy "$server"
+    write_kubeconfig "$c" /etc/kubernetes/kube-proxy.conf system:kube-proxy "$proxy" kube-proxy "$server"
+    write_kubeconfig "$c" /etc/kubernetes/kubelet.conf "system:node:$w" "$client" kubelet-client "$server"
     podman exec "$c" sh -c "echo $want > /etc/kubernetes/pki/carried.sha256"
     if [ $joined = yes ]; then
         podman exec "$c" vigil services restart kubelet kube-proxy kube-nftpolicy >/dev/null
-        echo "$w: its renewed certificates carried, its kubelet, kube-proxy and kube-nftpolicy restarted."
+        echo "$w: joined again, new keys in its custodian; its kubelet, kube-proxy and kube-nftpolicy restarted."
     else
-        echo "$w: joined."
+        echo "$w: joined, its keys in its custodian."
     fi
 }
 
@@ -332,10 +367,11 @@ schedule_renewal() {
         "$(command -v nix)" develop "$here" --command "$here/cluster.sh" renew
 }
 
-# The workers' certificates renewed on the control plane (each once half its life has gone; every one, and the control
-# plane's own too, with --force) and carried to every running worker that holds others. The control plane renews its own
-# by itself (its pki-renew service). Run at every `up`, so that a cluster left off past its certificates' life comes
-# back with new ones, and on a schedule (`just cluster-renew`).
+# The control plane's certificates renewed by itself (its pki-renew service; every one with --force), and every running
+# worker joined again where its custodian holds no certificate or one past half its life, or the CAs changed: new keys
+# in its custodian, certificated anew. Run at every `up`, so that a cluster left off past its certificates' life comes
+# back with new ones, and on a schedule (`just cluster-renew`). Workers that joined before their keys were custodied
+# have certificates in pki/nodes/, renewed as before until they join again.
 cmd_renew() {
     local n force=()
     [ "${1:-}" = --force ] && { force=(--force); shift; }
@@ -394,7 +430,6 @@ cmd_init() {
     just _gen-pki "$(ctr "$CONTROL_PLANE")" "$CONTROL_PLANE" control-plane
     # Each worker's CAs and certificates first, then what joins it: a joining worker's kubelet starts as soon as its
     # kubeconfig is written.
-    for n in "${WORKERS[@]}"; do node_credentials "$n"; done
     for n in "${WORKERS[@]}"; do refresh_worker "$n"; done
     wait_for_nodes
     apply_topology

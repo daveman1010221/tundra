@@ -72,6 +72,9 @@ pub const LEAF_DAYS: i64 = 7;
 /// The record of what has been issued, beside the PKI: each certificate's specification as it was issued, which
 /// [`Pki::renew`] issues again from.
 pub const ISSUED: &str = "issued.json";
+/// The record of every certificate signed for another's request (`sign_request`), a line of JSON each, appended before
+/// the certificate is handed out: what was signed, for which key, and until when.
+pub const SIGNED: &str = "signed.jsonl";
 
 /// A certificate authority: its files under the PKI directory (`<file>.crt`, `<file>.key`) and its common name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -818,7 +821,34 @@ impl Pki {
         }
         let issuer = self.issuer(leaf.ca)?;
         let cert = leaf_params(leaf, now, life)?.signed_by(&request.public_key, &issuer)?;
+        self.record_signed(&leaf.file, cert.der(), now)?;
         Ok(cert.pem())
+    }
+
+    /// A line in [`SIGNED`] for the certificate `der`, signed for `file` at `now`, written and synced before it is handed
+    /// out: its serial, its validity, and the public key it certifies (hex), which is the requester's.
+    fn record_signed(&self, file: &str, der: &[u8], now: OffsetDateTime) -> Result<()> {
+        use std::io::Write as _;
+        use x509_parser::prelude::FromDer as _;
+        let (_, cert) = x509_parser::certificate::X509Certificate::from_der(der)
+            .map_err(|e| anyhow!("the certificate just signed does not read: {e}"))?;
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let line = serde_json::json!({
+            "file": file,
+            "signed_at": now.unix_timestamp(),
+            "serial": hex(cert.raw_serial()),
+            "not_before": cert.validity().not_before.timestamp(),
+            "not_after": cert.validity().not_after.timestamp(),
+            "public_key": hex(cert.public_key().raw),
+        });
+        let mut out = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.root.join(SIGNED))
+            .context("the record of what was signed")?;
+        writeln!(out, "{line}")?;
+        out.sync_all()?;
+        Ok(())
     }
 
     /// `ca`'s signer: the bundle's first certificate, with its key; during a rotation the bundle holds the other CA too.

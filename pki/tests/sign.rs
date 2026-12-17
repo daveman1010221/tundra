@@ -143,3 +143,51 @@ fn base64(bytes: &[u8]) -> String {
     }
     out
 }
+
+/// Each certificate signed for a request is recorded before it is handed out: its leaf, serial and validity, and the
+/// key it certifies; and a refused request records nothing.
+#[test]
+fn every_signed_request_is_recorded_and_a_refused_one_is_not() {
+    let (dir, pki) = pki();
+    let wrong = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+    let leaf = node_leaf("w-1", "10.77.2.2", NodeLeaf::KubeletClient);
+    let now = OffsetDateTime::now_utc();
+    assert!(
+        pki.sign_request(
+            &leaf,
+            &request(&wrong, "x", &[], &[]),
+            now,
+            Duration::days(1)
+        )
+        .is_err()
+    );
+    assert!(
+        !dir.path().join(tundra_pki::SIGNED).exists(),
+        "a refusal recorded"
+    );
+    let mut keys = Vec::new();
+    let mut serials = Vec::new();
+    for _ in 0..2 {
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let pem = pki
+            .sign_request(&leaf, &request(&key, "x", &[], &[]), now, Duration::days(1))
+            .unwrap();
+        let (_, block) = parse_x509_pem(pem.as_bytes()).unwrap();
+        let (_, cert) = X509Certificate::from_der(&block.contents).unwrap();
+        let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        serials.push(hex(cert.raw_serial()));
+        keys.push(hex(&rcgen::PublicKeyData::subject_public_key_info(&key)));
+    }
+    let text = std::fs::read_to_string(dir.path().join(tundra_pki::SIGNED)).unwrap();
+    let lines: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    for (line, (serial, key)) in lines.iter().zip(serials.iter().zip(&keys)) {
+        assert_eq!(line["file"], "nodes/w-1/kubelet-client");
+        assert_eq!(&line["serial"], serial.as_str());
+        assert_eq!(&line["public_key"], key.as_str());
+        assert!(line["not_after"].as_i64().unwrap() > line["not_before"].as_i64().unwrap());
+    }
+}
