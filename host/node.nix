@@ -242,6 +242,134 @@ let
     }.${role};
   };
   init = byRole { name = "init"; for = initFor; };
+
+  # The join of a worker on another machine, machine by machine (Polar's docs/plans/node-base/joining.md): one JSON
+  # request on standard input, one JSON reply on standard output, for whatever carries the join between the machines
+  # (Polar's overlay), which is the gate: it asks a control plane to sign only for a worker it admitted, by the name and
+  # address that worker's signed topology gives. By the machine's role:
+  #   worker:        {"op":"need"}      -> {"requests": {slot: CSR}} for a join, or {"requests": null} if none is due
+  #                  {"op":"install", "cas", "certificates", "server"} -> {"done": true}, or {"again": true} where the
+  #                                       cluster's CAs changed and the custodian started again: join again at once
+  #   control plane: {"op":"sign", "node", "ip", "requests"} -> {"certificates": {slot: PEM}, "cas", "server"}
+  # A join is due where the custodian holds no certificate (its node started again: its keys are in its memory alone) or
+  # one past half its life. The keys are made in the worker's custodian and never leave it; the control plane's
+  # tundra-pki signs each request for the leaf the slot names, its subject, use and names tundra-pki's own.
+  joinUid = 971;
+  joinScript = pkgs.writeShellApplication {
+    name = "tundra-join";
+    runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.jq pkgs.openssl ];
+    text = addresses + ''
+      request=$(head -c 1048576)
+      op=$(jq -r '.op // empty' <<<"$request")
+      role=$(jq -r .role ${topology})
+      in_node() { podman exec -i ${container} "$@"; }
+      custodian() {
+        podman exec -i --user ${toString joinUid}:${toString joinUid} ${container} \
+          custodian --socket /run/custodian/custodian.sock "$@"
+      }
+      refuse() { jq -cn --arg why "$1" '{refused: $why}'; exit 0; }
+      slots=(kubelet-client kubelet-serving kube-proxy kube-nftpolicy)
+
+      # Whether the custodian holds the kubelet's client certificate with more than half its life left.
+      fresh() {
+        local cert start end s e now
+        cert=$(custodian certificate --slot kubelet-client </dev/null 2>/dev/null) || return 1
+        start=$(openssl x509 -noout -startdate <<<"$cert" | cut -d= -f2)
+        end=$(openssl x509 -noout -enddate <<<"$cert" | cut -d= -f2)
+        s=$(date -d "$start" +%s); e=$(date -d "$end" +%s); now=$(date +%s)
+        [ $((now - s)) -lt $(((e - s) / 2)) ]
+      }
+
+      # A file of the node's, replaced whole, never seen half written.
+      put() {
+        in_node sh -c "umask 077; cat > $1.partial && chmod $2 $1.partial && mv $1.partial $1"
+      }
+
+      # A kubeconfig for a user whose client key is the custodian's slot, never a key.
+      kubeconfig() {
+        local user=$1 slot=$2 ca server cert key
+        ca=$(jq -r '.cas.ca' <<<"$request" | base64 -w0)
+        server=$(jq -r .server <<<"$request")
+        cert=$(jq -r --arg s "$slot" '.certificates[$s]' <<<"$request" | base64 -w0)
+        key=$(printf 'custodian:%s\n' "$slot" | base64 -w0)
+        printf 'apiVersion: v1\nkind: Config\nclusters:\n- cluster:\n    certificate-authority-data: %s\n    server: %s\n  name: kubernetes\ncontexts:\n- context:\n    cluster: kubernetes\n    user: %s\n  name: %s@kubernetes\ncurrent-context: %s@kubernetes\nusers:\n- name: %s\n  user:\n    client-certificate-data: %s\n    client-key-data: %s\n' \
+          "$ca" "$server" "$user" "$user" "$user" "$user" "$cert" "$key"
+      }
+
+      case "$role:$op" in
+        worker:need)
+          if fresh; then jq -cn '{requests: null}'; exit 0; fi
+          requests='{}'
+          for spec in "kubelet-client|system:node:$name|system:nodes" "kubelet-serving|system:node:$name|" \
+                      "kube-proxy|system:kube-proxy|" "kube-nftpolicy|system:kube-nftpolicy|"; do
+            IFS='|' read -r slot common_name organization <<<"$spec"
+            args=(request --slot "$slot" --common-name "$common_name")
+            [ -n "$organization" ] && args+=(--organization "$organization")
+            csr=$(custodian "''${args[@]}" </dev/null)
+            requests=$(jq -c --arg s "$slot" --arg c "$csr" '. + {($s): $c}' <<<"$requests")
+          done
+          jq -cn --argjson r "$requests" '{requests: $r}'
+          ;;
+        worker:install)
+          # One PEM bundle: each certificate on lines of its own, whether or not it came with a newline at its end.
+          anchors=$(jq -r '[.cas.ca, .cas.kubelet_serving_ca] | map(rtrimstr("\n")) | join("\n")' <<<"$request")
+          want=$(sha256sum <<<"$anchors" | cut -d' ' -f1)
+          pinned=$(custodian anchors <<<"$anchors" 2>&1) || true
+          if grep -q AnchorsPinned <<<"$pinned"; then
+            held=$(in_node cat /etc/kubernetes/pki/anchors.sha256 </dev/null 2>/dev/null || true)
+            if [ "$want" != "$held" ]; then
+              # The custodian pins the CAs once: new ones need it started again, and with it new keys.
+              in_node vigil services restart custodian </dev/null >/dev/null
+              jq -cn '{again: true}'; exit 0
+            fi
+          elif [ -n "$pinned" ]; then
+            refuse "the custodian did not pin the cluster's CAs: $pinned"
+          fi
+          for slot in "''${slots[@]}"; do
+            jq -r --arg s "$slot" '.certificates[$s]' <<<"$request" | custodian install --slot "$slot" \
+              || refuse "the custodian did not take $slot's certificate"
+          done
+          joined=no
+          in_node test -f /etc/kubernetes/kubelet.conf </dev/null && joined=yes
+          jq -r .cas.ca <<<"$request" | put /etc/kubernetes/pki/ca.crt 644
+          jq -r .cas.kubelet_client_ca <<<"$request" | put /etc/kubernetes/pki/kubelet-client-ca.crt 644
+          jq -r '.certificates["kubelet-serving"]' <<<"$request" | put /etc/kubernetes/pki/kubelet-serving.crt 644
+          printf 'custodian:kubelet-serving\n' | put /etc/kubernetes/pki/kubelet-serving.key 600
+          printf '%s\n' "$want" | put /etc/kubernetes/pki/anchors.sha256 644
+          kubeconfig system:kube-nftpolicy kube-nftpolicy | put /etc/kubernetes/kube-nftpolicy.conf 600
+          kubeconfig system:kube-proxy kube-proxy | put /etc/kubernetes/kube-proxy.conf 600
+          # The kubelet's last: a joining worker's kubelet starts as soon as its kubeconfig is there.
+          kubeconfig "system:node:$name" kubelet-client | put /etc/kubernetes/kubelet.conf 600
+          if [ $joined = yes ]; then
+            in_node vigil services restart kubelet kube-proxy kube-nftpolicy </dev/null >/dev/null
+          fi
+          echo "tundra-join: $name joined, its keys in its custodian" >&2
+          jq -cn '{done: true}'
+          ;;
+        control-plane:sign)
+          node=$(jq -r .node <<<"$request")
+          ip=$(jq -r .ip <<<"$request")
+          [[ $node =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]] || refuse "no node name: $node"
+          [[ $ip =~ ^10\.77\.([0-9]{1,3})\.2$ ]] || refuse "no node address: $ip"
+          certificates='{}'
+          for slot in "''${slots[@]}"; do
+            cert=$(jq -r --arg s "$slot" '.requests[$s] // empty' <<<"$request" \
+              | in_node tundra-pki sign --node "$node" --ip "$ip" --leaf "$slot") \
+              || refuse "tundra-pki did not sign $slot for $node"
+            certificates=$(jq -c --arg s "$slot" --arg c "$cert" '. + {($s): $c}' <<<"$certificates")
+          done
+          api=$(in_node cat /etc/tundra/ports.json </dev/null | jq -r '.["kube-apiserver"].api.port')
+          jq -cn --argjson c "$certificates" --arg server "https://$node_ip:$api" \
+            --arg ca "$(in_node cat /etc/kubernetes/pki/ca.crt </dev/null)" \
+            --arg client "$(in_node cat /etc/kubernetes/pki/kubelet-client-ca.crt </dev/null)" \
+            --arg serving "$(in_node cat /etc/kubernetes/pki/kubelet-serving-ca.crt </dev/null)" \
+            '{certificates: $c, server: $server, cas: {ca: $ca, kubelet_client_ca: $client, kubelet_serving_ca: $serving}}'
+          echo "tundra-join: signed $node at $ip" >&2
+          ;;
+        *) refuse "a $role machine does not answer \"$op\"" ;;
+      esac
+    '';
+  };
 in
 {
   options.tundra.node = {
@@ -253,6 +381,11 @@ in
       type = lib.types.bool;
       default = true;
       description = "Whether the machine routes the other machines' nodes and pods through each one's own address, in clear on the machines' network. Off where something else carries them: Polar's overlay, encrypted (Polar's docs/plans/node-base/overlay.md).";
+    };
+    joinGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "root";
+      description = "The group that reaches the machine's join socket (/run/tundra/join.sock), beside root: what carries a worker's join between the machines (Polar's overlay), which asks a control plane to sign only for a worker it admitted. It signs certificates for any node name it is given, so nothing else may reach it.";
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;
@@ -323,6 +456,34 @@ in
     };
 
     virtualisation.podman.enable = true;
+
+    # The join, a request at a time on its socket (tundra-join, above), as the node's user.
+    systemd.sockets.tundra-join = {
+      description = "The machine's join of a worker";
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenStream = "/run/tundra/join.sock";
+        Accept = true;
+        SocketMode = "0660";
+        SocketGroup = cfg.joinGroup;
+        RemoveOnStop = true;
+      };
+    };
+    systemd.services."tundra-join@" = {
+      description = "The machine's join of a worker, one request";
+      path = [ "/run/wrappers" ];
+      unitConfig.RequiresMountsFor = "/var/lib/tundra";
+      environment = { XDG_RUNTIME_DIR = "/run/user/${toString uid}"; HOME = "/var/lib/tundra"; };
+      serviceConfig = {
+        User = "tundra";
+        Group = "tundra";
+        StandardInput = "socket";
+        StandardOutput = "socket";
+        StandardError = "journal";
+        ExecStart = lib.getExe joinScript;
+        TimeoutSec = 120;
+      };
+    };
 
     # What a kubelet in a user namespace needs of the cgroup tree, as a development host delegates it.
     systemd.services."user@".serviceConfig.Delegate = "cpu cpuset io memory pids";
