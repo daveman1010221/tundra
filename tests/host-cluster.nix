@@ -48,7 +48,7 @@ in
   nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "control"; peerIndex = 1; };
 
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) control w1; } + ''
-    import base64, json, shlex
+    import base64, shlex
 
     def as_tundra(m, command, stdin=None):
       line = "runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra sh -c " + shlex.quote(command)
@@ -75,6 +75,7 @@ in
     with subtest("the worker joins through the machines' join service: its keys made and kept in its custodian"):
       # The test carries the join between the machines, as Polar's overlay does: one request to a machine's join
       # socket, one reply.
+      import json
       def ask(m, request):
         reply = m.succeed("echo " + shlex.quote(json.dumps(request))
           + " | socat -t 120 - UNIX-CONNECT:/run/tundra/join.sock")
