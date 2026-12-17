@@ -233,8 +233,14 @@ let
       '';
       # A worker carries no kubectl: its kubelet's own health, on the port its image registers, says it runs; the
       # control plane says it is Ready.
+      # Joined once its custodian holds the kubelet's certificate: a kubeconfig kept on the state disk from before the
+      # node started again names a slot its custodian, started empty, has no key in, until the join fills it again.
       worker = ''
-        until podman exec ${container} test -s /etc/kubernetes/kubelet.conf 2>/dev/null; do sleep 3; done
+        until podman exec ${container} test -s /etc/kubernetes/kubelet.conf 2>/dev/null \
+          && podman exec --user ${toString joinUid}:${toString joinUid} ${container} \
+               custodian --socket /run/custodian/custodian.sock certificate --slot kubelet-client >/dev/null 2>&1; do
+          sleep 3
+        done
         healthz=$(jq -r '.kubelet.healthz | "http://\(.bind):\(.port)/healthz"' ${node.rootfs}/etc/tundra/ports.json)
         until podman exec ${container} curl -fsS "$healthz" >/dev/null 2>&1; do sleep 3; done
         echo "tundra-node: $name, joined, runs its kubelet"

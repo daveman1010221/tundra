@@ -91,6 +91,21 @@ in
       assert installed == {"done": True}, installed
       # Joined: nothing more is due until its certificates pass half their life.
       assert ask(w1, {"op": "need"}) == {"requests": None}
+      # Renewed past half its certificates' life (seven days): with the worker's clock moved four days on, a join is
+      # due, and its custodian makes new keys; joined again with the clock put back, the kubelet's key is new.
+      def kubelet_key():
+        return w1.succeed("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra sh -c "
+          + "'podman exec --user 971:971 tundra-node custodian --socket /run/custodian/custodian.sock "
+          + "certificate --slot kubelet-client | podman exec -i tundra-node openssl x509 -noout -pubkey'")
+      before = kubelet_key()
+      w1.succeed("date -s '+4 days'")
+      renewal = ask(w1, {"op": "need"})
+      w1.succeed("date -s '-4 days'")
+      assert renewal["requests"] is not None, renewal
+      signed = ask(control, {"op": "sign", "node": "w1", "ip": "10.77.2.2", "requests": renewal["requests"]})
+      assert ask(w1, {"op": "install", **signed}) == {"done": True}
+      assert kubelet_key() != before, "the kubelet's key was not made anew"
+      assert ask(w1, {"op": "need"}) == {"requests": None}
       # A control plane signs, a worker asks: neither answers the other's question.
       assert "refused" in ask(w1, {"op": "sign", "node": "w1", "ip": "10.77.2.2", "requests": {}})
       assert "refused" in ask(control, {"op": "need"})
