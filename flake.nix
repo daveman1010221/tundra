@@ -498,8 +498,8 @@
 
         # ── The node's custodian ───────────────────────────────────────────────
         # The node's keys, held in the custodian's locked memory and never in a file: the kubelet's client and serving
-        # keys, kube-proxy's and kube-nftpolicy's, each P-384, signing only TLS 1.3 handshakes. They run as the node's
-        # root, which signs; the join runs as its own UID (joinUid), which alone makes the keys and installs their
+        # keys, kube-proxy's and kube-nftpolicy's, each P-384, signing only TLS 1.3 handshakes, each for its own program
+        # as the node's root runs it; the join runs as its own UID (joinUid), which alone makes the keys and installs their
         # certificates, so nothing the kubelet runs can put a certificate in a slot. The socket is root's and the
         # join's group's.
         joinUid = 971;
@@ -507,14 +507,21 @@
           socket = "/run/custodian/custodian.sock"
           socket-group = ${toString joinUid}
           installers = [${toString joinUid}]
-        '' + pkgs.lib.concatMapStrings (slot: ''
+        '' + pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (slot: program: ''
 
           [[slot]]
           name = "${slot}"
           algorithm = "p384"
-          signers = [0]
+          signers = [{ uid = 0, program = "${program}" }]
           installers = [${toString joinUid}]
-        '') [ "kubelet-client" "kubelet-serving" "kube-proxy" "kube-nftpolicy" ]);
+        '') {
+          # Each slot signs for its own program alone, the exact build the node runs: not for any other root process.
+          kubelet-client = "${kubernetes.kubelet}/bin/kubelet";
+          kubelet-serving = "${kubernetes.kubelet}/bin/kubelet";
+          kube-proxy = "${kubernetes.proxy}/bin/kube-proxy";
+          # Its wrapper puts nft on its PATH, then runs the program itself.
+          kube-nftpolicy = "${kubeNftpolicy}/bin/.kube-nftpolicy-wrapped";
+        }));
         custodianRun = pkgs.writeShellScriptBin "tundra-custodian" ''
           exec ${custodian.packages.${system}.default}/bin/custodian serve --config /etc/custodian/custodian.toml
         '';

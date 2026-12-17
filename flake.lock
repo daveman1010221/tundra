@@ -10,11 +10,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797481690,
-        "narHash": "sha256-oT7TdSB3PABphKshMOlzfs355HJIUJksmd/3a5Jil88=",
+        "lastModified": 1797506309,
+        "narHash": "sha256-x2VAo+8xC4/7LAZiFofA4g6IWUVyRsY4jx8WsrmHqpM=",
         "owner": "daveman1010221",
         "repo": "custodian",
-        "rev": "467f5483c63a19055a8525530de3f23401c50de9",
+        "rev": "62f1d1945a911511a0d0368b08e9da5024373d4f",
         "type": "github"
       },
       "original": {
@@ -51,11 +51,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1797114876,
-        "narHash": "sha256-bSLjolaaP15dPQ7CHx7508zWjrsK1w5kbX4CwvV39U0=",
+        "lastModified": 1797482924,
+        "narHash": "sha256-vWz/RWA0Sf/J09iQQSUnJEL4CYSSFMdOVLNklpc+Q8w=",
         "owner": "daveman1010221",
         "repo": "kube-nftpolicy",
-        "rev": "b694504cb3784565e7ebddd15a8a2f7bf0a5188f",
+        "rev": "bb087dae43d772b3a7478bec159421b174539219",
         "type": "github"
       },
       "original": {
