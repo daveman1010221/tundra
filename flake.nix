@@ -813,6 +813,11 @@
         # inside the node (no reply to a query sent from the node container,
         # while the host's resolvers answered), so nothing resolved names
         # outside the cluster.
+        #
+        # Over UDP, whatever a query came in on (prefer_udp), and over TCP only for an answer too long for UDP. By
+        # default CoreDNS asks upstream as it was asked, and Polar's resolver asks it over TCP; resolved's extra stub
+        # listener stopped accepting TCP after whitey's reboot on 2026-12-17 (its accept queue full, hundreds of
+        # connections left in CLOSE-WAIT) while still answering UDP, and every lookup leaving the cluster timed out.
         coreDNSCorefileText = kubernetesAccess: ''
           .:53 {
               errors
@@ -826,7 +831,9 @@
                   ttl 30
                   ${kubernetesAccess}
               }
-              forward . 10.0.2.2:5300
+              forward . 10.0.2.2:5300 {
+                  prefer_udp
+              }
               cache 30
               loop
               reload
