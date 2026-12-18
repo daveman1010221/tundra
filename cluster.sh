@@ -25,10 +25,24 @@ cd "$(dirname "$0")"
 TOPOLOGY=${TOPOLOGY:-cluster.dhall}
 CONTROL_PLANE_IMAGE=${CONTROL_PLANE_IMAGE:-localhost/tundra-control-plane:1.37.1}
 
-# The control plane's API port, from its image's own register of ports (/etc/tundra/ports.json), read once when asked.
+# The control plane's API port, from its own register of ports (/etc/tundra/ports.json): the running control plane's,
+# and its image's only before it runs, as a renewal run by its timer knows the cluster but not the images it was brought
+# up with. Read once when asked, and never empty: a caller takes it with `port=$(api_port) || return 1`, never into a
+# string, so that it stops wherever it is called, `set -e` or not (2026-12-18, tests/api-port.sh).
 api_port() {
-    [ -n "${_API_PORT:-}" ] || _API_PORT=$(podman run --rm --entrypoint cat "$CONTROL_PLANE_IMAGE" /etc/tundra/ports.json \
-        | jq -r '."kube-apiserver".api.port')
+    local ports=""
+    if [ -z "${_API_PORT:-}" ]; then
+        if [ "$(state "$(ctr "$CONTROL_PLANE")")" = running ]; then
+            ports=$(podman exec "$(ctr "$CONTROL_PLANE")" cat /etc/tundra/ports.json 2>/dev/null) || ports=""
+        else
+            ports=$(podman run --rm --entrypoint cat "$CONTROL_PLANE_IMAGE" /etc/tundra/ports.json 2>/dev/null) || ports=""
+        fi
+        _API_PORT=$(jq -r '."kube-apiserver".api.port // empty' <<<"$ports" 2>/dev/null) || _API_PORT=""
+    fi
+    [[ "$_API_PORT" =~ ^[0-9]+$ ]] || {
+        echo "the control plane's API port could not be read: from $(ctr "$CONTROL_PLANE"), or from $CONTROL_PLANE_IMAGE before it runs" >&2
+        return 1
+    }
     echo "$_API_PORT"
 }
 WORKER_IMAGE=${WORKER_IMAGE:-localhost/tundra-worker:1.37.1}
@@ -74,12 +88,14 @@ start_hub() {
         absent)  ;;
         *)       podman rm -f "$HUB" >/dev/null ;;
     esac
+    local port
+    port=$(api_port) || return 1
     echo "Starting the hub ($HUB)."
     # port_handler=slirp4netns: with podman's default handler, a published port bypasses the hub's DNAT. The hub keeps
     # nothing, and its sleep, as PID 1, ignores SIGTERM: it is stopped with SIGKILL.
     podman run -d --rm --name "$HUB" \
         --network slirp4netns:allow_host_loopback=true,port_handler=slirp4netns \
-        --publish "127.0.0.1:$PORT:$(api_port)" \
+        --publish "127.0.0.1:$PORT:$port" \
         --stop-signal KILL \
         --entrypoint /bin/sleep "$CONTROL_PLANE_IMAGE" infinity >/dev/null
 }
@@ -87,13 +103,14 @@ start_hub() {
 # The bridge, every node's network namespace and veth pair, their routes, and the hub's NAT, as they should be; what is
 # there already is left alone.
 wire() {
-    local hub_pid spec="" n i
+    local hub_pid spec="" n i port
+    port=$(api_port) || return 1
     hub_pid=$(podman inspect -f '{{.State.Pid}}' "$HUB")
     for n in "${NODES[@]}"; do
         i=$(index_of "$n")
         spec+="$n $i $(node_ip "$n") $(pod_cidr "$n")"$'\n'
     done
-    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CONTROL_PLANE")" "$HOST_DNS" "$spec" "$(api_port)" <<'EOF'
+    podman unshare bash -s "$hub_pid" "$NETNS_DIR" "$BRIDGE_NET" "$(node_ip "$CONTROL_PLANE")" "$HOST_DNS" "$spec" "$port" <<'EOF'
 set -euo pipefail
 hub_pid=$1 netns_dir=$2 net=$3 control_plane_ip=$4 host_dns=$5 spec=$6 api=$7
 in_hub() { nsenter --net=/proc/$hub_pid/ns/net "$@"; }
@@ -284,9 +301,10 @@ fingerprint_carried() {
 # joined has its services restarted to take them. Whether the certificates were renewed while it was down or are its
 # first, this is the one way they reach it.
 refresh_worker_carried() {
-    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no
+    local w=$1 c dir=/etc/kubernetes/pki/nodes/$1 server want held joined=no port
     c=$(ctr "$w")
-    server="https://$(node_ip "$CONTROL_PLANE"):$(api_port)"
+    port=$(api_port) || return 1
+    server="https://$(node_ip "$CONTROL_PLANE"):$port"
     want=$(fingerprint_carried "$w")
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     [ "$want" = "$held" ] && return
@@ -394,10 +412,11 @@ has_custodian() {
 }
 
 refresh_worker() {
-    local w=$1 c server want held joined=no client serving proxy nftpolicy
+    local w=$1 c server want held joined=no client serving proxy nftpolicy port
     has_custodian "$w" || { refresh_worker_carried "$w"; return; }
     c=$(ctr "$w")
-    server="https://$(node_ip "$CONTROL_PLANE"):$(api_port)"
+    port=$(api_port) || return 1
+    server="https://$(node_ip "$CONTROL_PLANE"):$port"
     want=$(fingerprint)
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     if [ "$want" = "$held" ] && holds_fresh "$c"; then return; fi
@@ -612,14 +631,17 @@ cmd_status() {
     control_plane_kubectl get nodes -o wide 2>/dev/null || echo "(the control plane's apiserver does not answer)"
 }
 
-case "${1:-}" in
-    up)         cmd_up ;;
-    init)       cmd_init ;;
-    upgrade)    cmd_upgrade ;;
-    down)       cmd_down ;;
-    reset)      cmd_reset ;;
-    kubeconfig) cmd_kubeconfig ;;
-    renew)      shift; cmd_renew "$@" ;;
-    status)     cmd_status ;;
-    *)          echo "usage: $0 up|init|upgrade|down|reset|kubeconfig|renew [--force] [--rotate-now]|status" >&2; exit 2 ;;
-esac
+# Its commands, when run; sourced (tests/api-port.sh), it only defines its functions.
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    case "${1:-}" in
+        up)         cmd_up ;;
+        init)       cmd_init ;;
+        upgrade)    cmd_upgrade ;;
+        down)       cmd_down ;;
+        reset)      cmd_reset ;;
+        kubeconfig) cmd_kubeconfig ;;
+        renew)      shift; cmd_renew "$@" ;;
+        status)     cmd_status ;;
+        *)          echo "usage: $0 up|init|upgrade|down|reset|kubeconfig|renew [--force] [--rotate-now]|status" >&2; exit 2 ;;
+    esac
+fi

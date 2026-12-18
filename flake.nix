@@ -1615,6 +1615,11 @@
         checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
         checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPki;
+        # cluster.sh's API port, read as a renewal run by its timer reads it (tests/api-port.sh).
+        checks.cluster-api-port = pkgs.runCommand "tundra-cluster-api-port"
+          { nativeBuildInputs = [ pkgs.bash pkgs.jq pkgs.dhall-json pkgs.coreutils ]; } ''
+            bash ${./tests/api-port.sh} ${./cluster.sh} ${./tests/cluster.dhall} > $out 2>&1 || { cat $out; exit 1; }
+          '';
 
         packages = {
           kubernetes  = kubernetes;
