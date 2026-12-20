@@ -1518,11 +1518,14 @@
         # A machine for Azure carrying the given nodes (`builds`, by role) and whatever else `modules` add: the machine,
         # its image and the same as a fixed VHD. Tundra's own carries Tundra's nodes; a composer (Polar) gives its own
         # nodes and modules (lib.host).
-        mkHost = { builds, modules ? [ ] }: let
+        # Without `builds`, a machine with no node: the Azure base and the composer's modules alone (Polar's edge, its door
+        # into the enclave).
+        mkHost = { builds ? null, modules ? [ ] }: let
           machine = nixpkgs-host.lib.nixosSystem {
             modules = [
               { nixpkgs.hostPlatform = system; }
               ./host/azure.nix
+            ] ++ nixpkgs-host.lib.optionals (builds != null) [
               ./host/node.nix
               {
                 tundra.node = {
@@ -1559,7 +1562,8 @@
           control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; };
           worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; };
         };
-        # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost).
+        # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost); without
+        # `builds`, no node.
         lib.host = mkHost;
         # The machine's modules, its tests' helpers, and the runner they are tested by (with the machine's own nixpkgs),
         # for a composer's own tests of its machine.
