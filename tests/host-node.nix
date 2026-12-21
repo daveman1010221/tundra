@@ -58,6 +58,14 @@ let host = import ./host-machine.nix; in
         "su -s /bin/sh tundra -c 'cd; XDG_RUNTIME_DIR=/run/user/$(id -u) podman exec tundra-node "
         + "kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=kube-dns -o wide' "
         + "| grep Running | grep -q ' 10.244.1.'", timeout=600)
+    with subtest("the node's first process is published for the machine, at /run/tundra/node/pid"):
+      machine.wait_until_succeeds("test -s /run/tundra/node/pid", timeout=60)
+      pid = machine.succeed("cat /run/tundra/node/pid").strip()
+      assert machine.succeed(f"cat /proc/{pid}/comm").strip() == "vigild", "the node's first process is its supervisor"
+      assert machine.succeed("stat -c '%U %a' /run/tundra/node").strip() == "tundra 755"
+      # Anyone on the machine reads it, and through it the node's own files.
+      machine.succeed("su -s /bin/sh nobody -c 'cat /run/tundra/node/pid'")
+      machine.succeed(f"test -s /proc/{pid}/root/etc/kubernetes/admin.conf")  # the node's root, read through it
     with subtest("the machine plumbs only a namespace of the node's user's own"):
       plumbed = "journalctl -u tundra-node-network | grep -c 'link is up'"
       before = machine.succeed(plumbed).strip()

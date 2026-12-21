@@ -178,6 +178,7 @@ let
       done
       exec podman run \
         --name ${container} --replace --rm \
+        --pidfile /run/tundra/node/pid \
         --sdnotify=conmon --cgroups=split \
         --hostname "$name" \
         --add-host "$name:127.0.0.1" \
@@ -541,6 +542,9 @@ in
       };
     };
 
+    # The node's first process, published for what runs on the machine beside it and reads the node through it
+    # (/proc/<pid>/root): a directory of the node's user's, which anyone on the machine may read.
+    systemd.tmpfiles.rules = [ "d /run/tundra/node 0755 tundra tundra -" ];
     systemd.user.services.tundra-node-netns = {
       description = "The Tundra node's network namespace, in its user's own";
       wantedBy = [ "default.target" ];
@@ -570,6 +574,8 @@ in
         KillMode = "mixed";
         ExecStart = lib.getExe run;
         ExecStop = "${lib.getExe podman} stop --time 30 ${container}";
+        # podman writes the node's PID file for its user alone; the machine's readers are given it once it is there.
+        ExecStartPost = "${pkgs.coreutils}/bin/chmod 0644 /run/tundra/node/pid";
         Restart = "always";
         RestartSec = 10;
         TimeoutStartSec = 300;
