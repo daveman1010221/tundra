@@ -14,6 +14,10 @@
 #     the nodes again.
 #   - every node has a route to each other node's pod range through that node, so pods reach each other directly.
 #
+# Each node's first process is published at $XDG_RUNTIME_DIR/tundra/<cluster>/pid/<node> (podman's --pidfile, written
+# again whenever the node starts), as a Polar machine publishes its node's at /run/tundra/node/pid: so a reader of the
+# node on this host, as its user (Polar's end effector, tundra-check), finds the node's root at /proc/<pid>/root.
+#
 # The roles. The control plane (control-plane.dhall) runs etcd and the control plane, and no kubelet: it is no
 # Kubernetes node, and no pod runs on it. The workers (worker.dhall) run the pods, CoreDNS among them, on a worker with
 # no taint.
@@ -69,6 +73,7 @@ CONTROL_PLANE=${CONTROL_PLANES[0]}
 
 HUB=$CLUSTER-hub
 NETNS_DIR=$XDG_RUNTIME_DIR/tundra/$CLUSTER/netns
+PID_DIR=$XDG_RUNTIME_DIR/tundra/$CLUSTER/pid
 KUBECONFIG_OUT=kubeconfig-$CLUSTER
 
 index_of() { local i; for i in "${!NODES[@]}"; do [ "${NODES[$i]}" = "$1" ] && { echo "$i"; return; }; done; return 1; }
@@ -205,8 +210,10 @@ start_node() {
         --security-opt apparmor=unconfined
         "${MODULES[@]}"
     )
+    mkdir -p "$PID_DIR"
     podman run -d \
         --name "$c" \
+        --pidfile "$PID_DIR/$n" \
         --hostname "$n" \
         --network "ns:$NETNS_DIR/$n" \
         --dns "$BRIDGE_NET.1" \
@@ -611,6 +618,7 @@ cmd_down() {
     done
     podman stop --time 2 "$HUB" >/dev/null 2>&1 || true
     podman unshare sh -c 'for f in "$1"/*; do [ -e "$f" ] || continue; umount "$f" 2>/dev/null || true; rm -f "$f"; done' _ "$NETNS_DIR"
+    rm -rf "$PID_DIR"
     echo "Cluster '$CLUSTER' is down. Its state stays on its volumes."
 }
 

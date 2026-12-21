@@ -240,9 +240,25 @@ check-cluster keep="":
     mkdir -p check-results
     stamp=$(date -u +%Y%m%dT%H%M%SZ)
     status=0
-    # Each node against the STIG, once what it runs is running: the control plane's apiserver, a worker's kubelet.
+    # Each node's first process, published where a reader of the node on this host finds it (cluster.sh's PID_DIR,
+    # as a Polar machine's /run/tundra/node/pid): the running container's, and again once a node is restarted.
+    pidfiles() {
+        local n want got
+        for n in cp w1 w2; do
+            want=$(podman inspect -f '{{{{.State.Pid}}' $name-$n)
+            got=$(cat "$XDG_RUNTIME_DIR/tundra/$name/pid/$n" 2>/dev/null || echo none)
+            if [ "$got" = "$want" ]; then
+                echo "  PASS  $name-$n's first process is published ($1)"
+            else
+                echo "  FAIL  $name-$n's published pid is '$got', its first process $want ($1)"; status=1
+            fi
+        done
+    }
+    pidfiles "the cluster up"
+    # Each node against the STIG, once what it runs is running: the control plane's apiserver, a worker's kubelet. The
+    # node is found as a reader on this host finds it, by its published pid.
     for n in cp w1 w2; do
-        pid=$(podman inspect -f '{{{{.State.Pid}}' $name-$n)
+        pid=$(cat "$XDG_RUNTIME_DIR/tundra/$name/pid/$n" 2>/dev/null || podman inspect -f '{{{{.State.Pid}}' $name-$n)
         rule=V-242391; [ $n = cp ] && rule=V-242390
         for i in $(seq 1 90); do
             if { podman unshare result-tundra-check/bin/tundra-check --pid "$pid" --format json || true; } \
@@ -271,6 +287,7 @@ check-cluster keep="":
     for i in $(seq 1 60); do k -n kube-system get deploy coredns >/dev/null 2>&1 && break; sleep 2; done
     k -n kube-system rollout status deploy/coredns --timeout=180s >/dev/null || echo "  CoreDNS is not ready"
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
+    pidfiles "w1 restarted by the works-tests"
     # Renewal must leave the cluster working: every certificate renewed (the control plane's by itself, the workers'
     # carried to them), their services restarted, and the tests again.
     echo "Renewing every certificate, then checking that the cluster works again..."
