@@ -503,6 +503,9 @@ cmd_renew() {
             refresh_worker "$n"
         fi
     done
+    # The administrator's kubeconfig on this host, where one was written: its certificate is the control plane's, renewed
+    # there, and a copy left behind expires within a week (u7c's, 2026-12-21).
+    if [ -e "$KUBECONFIG_OUT" ]; then cmd_kubeconfig >/dev/null && echo "  $KUBECONFIG_OUT written again"; fi
 }
 
 # The node-role label kubectl shows, and cluster.dhall's labels and taints, on every worker (the control plane is no
@@ -603,8 +606,9 @@ cmd_upgrade() {
 
 cmd_kubeconfig() {
     # The administrator's, self-contained (the control plane's names its files by path, inside the node).
-    podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT"
-    chmod 600 "$KUBECONFIG_OUT"
+    # Written whole or not at all: a failed write leaves the one there.
+    (umask 077; podman exec "$(ctr "$CONTROL_PLANE")" tundra-pki kubeconfig --server "https://127.0.0.1:$PORT" > "$KUBECONFIG_OUT.partial")
+    mv "$KUBECONFIG_OUT.partial" "$KUBECONFIG_OUT"
     echo "export KUBECONFIG=$(pwd)/$KUBECONFIG_OUT"
 }
 

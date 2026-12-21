@@ -291,7 +291,16 @@ check-cluster keep="":
     # Renewal must leave the cluster working: every certificate renewed (the control plane's by itself, the workers'
     # carried to them), their services restarted, and the tests again.
     echo "Renewing every certificate, then checking that the cluster works again..."
+    c kubeconfig >/dev/null
     c renew --force | sed 's/^/  /'
+    # The administrator's kubeconfig on this host follows the control plane's renewed certificate: a copy left behind
+    # expires within a week (u7c's, 2026-12-21).
+    held=$(grep client-certificate-data kubeconfig-$name | awk '{print $2}' | base64 -d)
+    if [ "$held" = "$(podman exec $name-cp cat /etc/kubernetes/pki/admin.crt)" ]; then
+        echo "  PASS  the renewal writes this host's kubeconfig again, with the control plane's new certificate"
+    else
+        echo "  FAIL  kubeconfig-$name still holds the certificate it had before the renewal"; status=1
+    fi
     just _settle $name-cp $name-w1 $name-w2
     SERVER_HOST=w1 CLIENT_HOST=w2 tests/works.sh $name-cp $name-w1 || status=1
     # And a rotation of every CA (trust, sign, drop, each step at once, carried to the workers after each), and the
