@@ -62,7 +62,7 @@ let
   };
 in
 {
-  imports = [ "${modulesPath}/image/repart.nix" ];
+  imports = [ "${modulesPath}/image/repart.nix" ./audit.nix ];
 
   system.stateVersion = "26.05";
   system.image.id = "tundra-host";
@@ -108,6 +108,23 @@ in
   systemd.network.networks."10-uplink" = {
     matchConfig.Name = "eth* en*";
     networkConfig.DHCP = "ipv4";
+  };
+
+  # Time from the platform's own clock: Hyper-V's PTP device, which Azure keeps to its hosts' time and recommends for its
+  # Linux machines, read by chrony with no network time server (a divergence from the NixOS STIG's V-268149 to V-268151,
+  # which name network servers and timesyncd; decided by the maintainer, 2026-12-21, for 800-171 3.3.7's authoritative
+  # source). It steps the clock whenever it is more than a second out, as V-268150 asks.
+  services.udev.extraRules = ''
+    SUBSYSTEM=="ptp", ATTR{clock_name}=="hyperv", SYMLINK += "ptp_hyperv"
+  '';
+  services.timesyncd.enable = false;
+  services.chrony = {
+    enable = true;
+    servers = [ ];
+    extraConfig = ''
+      refclock PHC /dev/ptp_hyperv poll 3 dpoll -2 offset 0 stratum 2
+      makestep 1.0 -1
+    '';
   };
 
   # No way in: no password, no SSH. What it is, it says on the serial console.

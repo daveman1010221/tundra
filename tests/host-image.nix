@@ -7,7 +7,15 @@
 let host = import ./host-machine.nix; in
 {
   name = "host-image";
-  nodes.machine = host.machine;
+  nodes.machine = { lib, ... }: {
+    imports = [ host.machine ];
+    # Azure's clock is Hyper-V's PTP device (host/azure.nix); QEMU's is KVM's, given the same name here, as the topology
+    # source is stood in for: chrony reads a PHC either way.
+    boot.kernelModules = [ "ptp_kvm" ];
+    services.udev.extraRules = lib.mkAfter ''
+      SUBSYSTEM=="ptp", ATTR{clock_name}=="KVM virtual PTP", SYMLINK += "ptp_hyperv"
+    '';
+  };
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) machine; } + ''
     machine.wait_for_unit("multi-user.target")
     with subtest("the store is on dm-verity, and the root is a tmpfs"):
@@ -17,6 +25,34 @@ let host = import ./host-machine.nix; in
     with subtest("it says what it is, on the console and in its journal"):
       machine.wait_until_succeeds("journalctl -b -u tundra-host-marker | grep -q 'tundra-host: store: .*ACTIVE'")
       machine.succeed("journalctl -b -u tundra-host-marker | grep -q 'tundra-host: root: tmpfs'")
+    with subtest("its audit is on from boot and locked, with the NixOS STIG's rules, and never halts the machine"):
+      cmdline = machine.succeed("cat /proc/cmdline")
+      assert "audit=1" in cmdline and "audit_backlog_limit=8192" in cmdline, cmdline
+      machine.wait_for_unit("auditd.service")
+      # The rules loaded, and where not, the loader's own words.
+      machine.wait_until_succeeds("systemctl show -p ActiveState --value audit-rules-nixos.service | grep -qxE 'active|failed'")
+      state = machine.succeed("systemctl show -p ActiveState --value audit-rules-nixos.service").strip()
+      assert state == "active", machine.succeed("journalctl -b -u audit-rules-nixos.service --no-pager -o cat")
+      status = machine.succeed("auditctl -s")
+      for want in ["enabled 2", "backlog_limit 8192", "loginuid_immutable 1 locked"]:
+        assert want in status, f"{want} in {status}"
+      rules = machine.succeed("auditctl -l")
+      for key in ["execpriv", "privileged-mount", "delete", "module_chng", "access", "perm_mod", "identity", "logins",
+                  "privileged-usermod", "privileged-chage"]:
+        assert f"key={key}" in rules or f"-k {key}" in rules, f"{key} in {rules}"
+      conf = machine.succeed("cat /etc/audit/auditd.conf")
+      # Availability is the overriding concern (the maintainer, 2026-12-21: fight through an incident, never halt), as
+      # V-268105 and V-268106 allow: a full or failing audit disk is said to the system's log, never a halt.
+      for want in ["disk_full_action = SYSLOG", "disk_error_action = SYSLOG", "space_left = 25%",
+                   "admin_space_left = 10%", "space_left_action = syslog", "admin_space_left_action = syslog",
+                   "log_group = root"]:
+        assert want in conf, f"{want} in auditd.conf"
+      machine.wait_until_succeeds("grep -q DAEMON_START /var/log/audit/audit.log")
+      assert machine.succeed("stat -c %a /var/log/audit").strip() == "700"
+    with subtest("its clock follows the platform's, and nothing else"):
+      machine.wait_until_succeeds("chronyc -n sources | grep -E '^#\\* PHC0'", timeout=120)
+      assert "Leap status     : Normal" in machine.succeed("chronyc -n tracking")
+      assert "^" not in machine.succeed("chronyc -n sources | tail -n +3"), "a network time server"
     with subtest("no way in: no password for root, no SSH"):
       held = machine.succeed("getent shadow root | cut -d: -f2").strip()
       assert held[:1] in ("!", "*"), f"root's password field is {held!r}, not locked"
