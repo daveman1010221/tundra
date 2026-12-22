@@ -66,6 +66,22 @@ let host = import ./host-machine.nix; in
       # Anyone on the machine reads it, and through it the node's own files.
       machine.succeed("su -s /bin/sh nobody -c 'cat /run/tundra/node/pid'")
       machine.succeed(f"test -s /proc/{pid}/root/etc/kubernetes/admin.conf")  # the node's root, read through it
+    with subtest("a reader on the machine reads the node's components' logs, and changes nothing"):
+      # As Polar's end effector runs: a user that is not the node's, with only what reaching the node's files takes.
+      def ask(asked, capabilities="CAP_DAC_READ_SEARCH CAP_SYS_PTRACE"):
+        return machine.succeed(
+          "systemd-run --quiet --wait --pipe -p User=nobody -p NoNewPrivileges=yes "
+          + f"-p 'CapabilityBoundingSet={capabilities}' -p 'AmbientCapabilities={capabilities}' "
+          + "${nodes.machine.nixpkgs.pkgs.curl}/bin/curl -sS -m 20 -o - -w ' status=%{http_code}' "
+          + f"--unix-socket /proc/{pid}/root/run/vigil/vigild.sock {asked} || true")
+      logs = ask("'http://vigild/v1/logs?services=kubelet'")
+      assert "status=200" in logs and "kubelet" in logs, f"the reader read no logs: {logs[-400:]}"
+      change = ask(
+        "-H 'Content-Type: application/json' -d '{\"action\":\"stop\",\"services\":[\"kube-proxy\"]}' "
+        + "http://vigild/v1/services")
+      assert "status=403" in change or "status=401" in change, f"the reader was let change a service: {change[-400:]}"
+      # Without them it does not reach the socket at all.
+      assert "status=000" in ask("http://vigild/v1/services", capabilities="")
     with subtest("the machine plumbs only a namespace of the node's user's own"):
       plumbed = "journalctl -u tundra-node-network | grep -c 'link is up'"
       before = machine.succeed(plumbed).strip()

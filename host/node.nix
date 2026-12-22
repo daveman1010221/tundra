@@ -155,6 +155,19 @@ let
     '';
   };
 
+  # What the machine may ask the node's supervisor: to read, never to change (vigild's `read`; Polar's end effector reads
+  # the components' logs so). A process of the machine that is not the node's user is, to the node, the user nobody maps
+  # to (65534). It reaches the socket through the node's first process's root (/run/tundra/node/pid), which takes a
+  # capability of its own (CAP_SYS_PTRACE) or being the node's user, so the socket's mode opens it to no other user of
+  # the machine; and vigild answers each caller by its user, whatever the mode. The node's own layer is 001 (nix-container-lib).
+  machineReads = pkgs.writeText "002-machine-reader.yaml" ''
+    identities:
+      machine-reader:
+        access: read
+        local:
+          user-id: 65534
+  '';
+
   # The node's container, as `just up` runs it, in the foreground under its service: systemd supervises conmon, and
   # hears from it once the container runs. It joins the namespace its user holds, once the machine has given that its
   # address, and is told its address and pods' range, as cluster.sh tells a cluster's node. Its root and its settings
@@ -193,6 +206,8 @@ let
         --env NODE_NAME="$name" \
         --env NODE_IP="$node_ip" \
         --env POD_CIDR="$pod_cidr" \
+        --env VIGIL_SOCKET_MODE=666 \
+        --volume ${machineReads}:/run/vigil/layers/002-machine-reader.yaml:ro \
         ${node.rootfs} "''${command[@]}"
     '';
   };
