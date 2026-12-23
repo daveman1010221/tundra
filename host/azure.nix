@@ -129,6 +129,16 @@ in
 
   # No way in: no password, no SSH. What it is, it says on the serial console.
   users.mutableUsers = false;
+  # A group with no number of its own is numbered as the image is built, by its place among the others, so one group more
+  # in the next image gives it another; and what it owns on a disk that outlives the image is then nobody's. (A node's
+  # container could no longer write its own files, and died at every start: Azure, 2026-12-23.) So a user whose number is
+  # fixed has a group whose number is.
+  assertions = lib.mapAttrsToList (name: user: {
+    assertion = user.uid == null || !(config.users.groups ? ${user.group}) || config.users.groups.${user.group}.gid != null;
+    message = "The user ${name} has a fixed number (${toString user.uid}), but its group ${user.group} has none: give it one (users.groups.${user.group}.gid).";
+  }) config.users.users;
+  # NixOS numbers this user and not its group.
+  users.groups.systemd-coredump.gid = config.users.users.systemd-coredump.uid;
   users.users.root.hashedPassword = "!";
   users.allowNoPasswordLogin = true;
   services.openssh.enable = false;

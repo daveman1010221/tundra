@@ -499,7 +499,8 @@ in
   };
 
   config = {
-    users.groups.tundra = { };
+    # Fixed as its user is: its files outlive the image, on the state disk.
+    users.groups.tundra.gid = uid;
     users.users.tundra = {
       isSystemUser = true;
       # Fixed, so that its user manager's unit (user@900) can be named below.

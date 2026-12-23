@@ -21,7 +21,7 @@ let
   host = import ./host-machine.nix;
   topologyOf = if topology == null then host.topology else topology;
   # A machine of the cluster: the same image for both (every role's node), its topology saying which it is.
-  machine = { name, role, index, peer, peerIndex }: { nodes, ... }: {
+  machine = { name, role, index, peer, peerIndex }: { nodes, extendModules, ... }: {
     imports = [
       host.machine ../host/node.nix
       (topologyOf {
@@ -31,6 +31,9 @@ let
       # What the test asks each machine's sockets with, and makes a person's key with.
       ({ pkgs, ... }: { environment.systemPackages = [ pkgs.socat pkgs.openssl ]; })
     ] ++ extra;
+    # The same machine from a later image, one with a group more, named before every other: what a new release is to a
+    # machine that keeps its disk.
+    system.build.laterImage = (extendModules { modules = [ { users.groups."a-later-group" = { }; } ]; }).config.system.build.image;
     # What the machine puts on its console, where the test reads it: Azure's console is the serial port, the harness's is
     # its screen.
     systemd.services.tundra-node-console.serviceConfig.TTYPath = lib.mkForce "/dev/ttyS0";
@@ -201,11 +204,14 @@ in
       w1.wait_until_succeeds("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra "
         + "podman exec tundra-node sh -c 'nft list table ip kube_nftpolicy >/dev/null'", timeout=300)
   '' else "") + ''
-    with subtest("the worker's machine restarts on the disk it had, and its node comes back by itself"):
-      # Found on Azure, 2026-12-23: a worker's machine started on a disk an earlier run had left, and its container died
-      # within seconds of every start, over and over. No test had started a worker twice.
+    with subtest("the worker's machine starts from a later image on the disk it had, and its node comes back by itself"):
+      # Found on Azure, 2026-12-23: a worker's machine started from a new image on the disk an older one had left, and
+      # its container died within seconds of every start, over and over. The new image had more groups, so the node's
+      # group had another number, and the node could no longer write its own files. No test had started a worker twice,
+      # nor from a second image.
       w1.shutdown()
-      w1.start()
+      start_from_image(w1, "${nodes.w1.virtualisation.qemu.package}/bin/qemu-img",
+        "${nodes.w1.system.build.laterImage}/${nodes.w1.image.filePath}")
       w1.wait_for_unit("multi-user.target")
       ran = "journalctl -b _SYSTEMD_USER_UNIT=tundra-node.service --no-pager -o cat"
       try:
