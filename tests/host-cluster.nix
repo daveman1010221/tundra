@@ -28,8 +28,8 @@ let
         inherit name role index;
         peers = [ { index = peerIndex; address = nodes.${peer}.networking.primaryIPAddress; } ];
       })
-      # What the test carries a join with, to each machine's join socket.
-      ({ pkgs, ... }: { environment.systemPackages = [ pkgs.socat ]; })
+      # What the test asks each machine's sockets with, and makes a person's key with.
+      ({ pkgs, ... }: { environment.systemPackages = [ pkgs.socat pkgs.openssl ]; })
     ] ++ extra;
     tundra.node = { inherit builds; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     # The machine's uplink is its first interface; the test's network between machines is the second, which the test
@@ -48,7 +48,13 @@ in
   nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "control"; peerIndex = 1; };
 
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) control w1; } + ''
-    import base64, shlex
+    import base64, json, shlex
+
+    # One request to one of a machine's sockets, one reply, as what carries it between the machines asks.
+    def ask(m, request, socket="join"):
+      reply = m.succeed("echo " + shlex.quote(json.dumps(request))
+        + f" | socat -t 120 - UNIX-CONNECT:/run/tundra/{socket}.sock")
+      return json.loads(reply)
 
     def as_tundra(m, command, stdin=None):
       line = "runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra sh -c " + shlex.quote(command)
@@ -73,13 +79,7 @@ in
 
     ${if join == null then ''
     with subtest("the worker joins through the machines' join service: its keys made and kept in its custodian"):
-      # The test carries the join between the machines, as Polar's overlay does: one request to a machine's join
-      # socket, one reply.
-      import json
-      def ask(m, request):
-        reply = m.succeed("echo " + shlex.quote(json.dumps(request))
-          + " | socat -t 120 - UNIX-CONNECT:/run/tundra/join.sock")
-        return json.loads(reply)
+      # The test carries the join between the machines, as Polar's overlay does.
       w1.wait_until_succeeds("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra "
         + "podman exec tundra-node test -S /run/custodian/custodian.sock", timeout=900)
       need = ask(w1, {"op": "need"})
@@ -113,6 +113,41 @@ in
     '' else join}
     def k(command):
       return in_node(control, "kubectl --kubeconfig /etc/kubernetes/admin.conf " + command)
+
+    with subtest("a person administers the cluster with a certificate of their own, for a key they made and kept"):
+      # The key is made on w1, standing for the person's own machine; only its request leaves it.
+      w1.succeed("openssl req -new -sha384 -newkey ec -pkeyopt ec_paramgen_curve:P-384 -noenc -subj /CN=anyone "
+        + "-keyout /tmp/person.key -out /tmp/person.csr 2>&1")
+      csr = w1.succeed("cat /tmp/person.csr")
+      until = int(control.succeed("date +%s")) + 900
+      asked = {"name": "alice", "until": until, "request": csr}
+      signed = ask(control, asked, "administrator")
+      assert "refused" not in signed, signed
+      assert signed["server"].startswith("https://10.77.1.2:"), signed["server"]
+      for name in ("certificate", "ca"):
+        w1.succeed(f"echo {shlex.quote(signed[name])} > /tmp/person.{name}")
+      ends = w1.succeed("date +%s -d \"$(openssl x509 -in /tmp/person.certificate -noout -enddate | cut -d= -f2)\"")
+      assert int(ends) == until, f"it ends at {ends}, not {until}"
+      # Reached from the node's namespace, whose kubectl speaks for them with their key alone.
+      for name in ("key", "certificate", "ca"):
+        content = base64.b64encode(w1.succeed(f"cat /tmp/person.{name}").encode()).decode()
+        as_tundra(control, f"podman exec -i tundra-node sh -c 'umask 077; cat > /tmp/person.{name}'", content)
+      person = (f"kubectl --kubeconfig /dev/null --server {signed['server']} --certificate-authority /tmp/person.ca "
+        + "--client-certificate /tmp/person.certificate --client-key /tmp/person.key ")
+      who = json.loads(in_node(control, person + "auth whoami -o json"))["status"]["userInfo"]
+      assert who["username"] == "person:alice" and "tundra:cluster-admins" in who["groups"], who
+      assert in_node(control, person + "auth can-i '*' '*' --all-namespaces").strip() == "yes"
+      # Refused, and nothing signed: a name no person has, an end past or too far, no request, a flag for a name.
+      for wrong in ({"name": "system:masters"}, {"name": "--help"}, {"until": until - 86400}, {"until": until + 86400},
+                    {"until": "soon"}, {"request": "none"}, {"name": None}):
+        reply = ask(control, {**asked, **wrong}, "administrator")
+        assert "refused" in reply and "certificate" not in reply, (wrong, reply)
+      # A worker's machine signs none, the join's socket makes no administrator, and only root and the socket's own
+      # group reach it.
+      assert "refused" in ask(w1, asked, "administrator")
+      assert "refused" in ask(control, {"op": "administrator", **asked})
+      assert control.succeed("stat -c '%a %U' /run/tundra/administrator.sock").strip() == "660 root"
+      control.fail("runuser -u nobody -- socat - UNIX-CONNECT:/run/tundra/administrator.sock </dev/null")
 
     with subtest("the worker joins, Ready, at its node's own address"):
       w1.wait_until_succeeds("journalctl _SYSTEMD_USER_UNIT=tundra-node-init.service | grep -q 'tundra-node: w1, joined'",

@@ -51,6 +51,16 @@ let
     export name host_ip node_ip pod_cidr
   '';
 
+  # What the services that answer a request on a socket share: a command in the node, a refusal (a reply like any other,
+  # its reason in it), and the address the cluster's API server answers at.
+  answering = ''
+    in_node() { podman exec -i ${container} "$@"; }
+    refuse() { jq -cn --arg why "$1" '{refused: $why}'; exit 0; }
+    api_server() {
+      printf 'https://%s:%s' "$node_ip" "$(in_node cat /etc/tundra/ports.json </dev/null | jq -r '.["kube-apiserver"].api.port')"
+    }
+  '';
+
   # The topology, checked: a name a node may have, one of the roles, an index in range, and peers each with an index
   # in range, not the machine's own, and an IPv4 address.
   checkTopology = pkgs.writeShellApplication {
@@ -280,16 +290,14 @@ let
   joinScript = pkgs.writeShellApplication {
     name = "tundra-join";
     runtimeInputs = [ podman pkgs.coreutils pkgs.gnugrep pkgs.jq pkgs.openssl ];
-    text = addresses + ''
+    text = addresses + answering + ''
       request=$(head -c 1048576)
       op=$(jq -r '.op // empty' <<<"$request")
       role=$(jq -r .role ${topology})
-      in_node() { podman exec -i ${container} "$@"; }
       custodian() {
         podman exec -i --user ${toString joinUid}:${toString joinUid} ${container} \
           custodian --socket /run/custodian/custodian.sock "$@"
       }
-      refuse() { jq -cn --arg why "$1" '{refused: $why}'; exit 0; }
       slots=(kubelet-client kubelet-serving kube-proxy kube-nftpolicy)
 
       # Whether the custodian holds the kubelet's client certificate with more than half its life left.
@@ -380,8 +388,7 @@ let
               || refuse "tundra-pki did not sign $slot for $node"
             certificates=$(jq -c --arg s "$slot" --arg c "$cert" '. + {($s): $c}' <<<"$certificates")
           done
-          api=$(in_node cat /etc/tundra/ports.json </dev/null | jq -r '.["kube-apiserver"].api.port')
-          jq -cn --argjson c "$certificates" --arg server "https://$node_ip:$api" \
+          jq -cn --argjson c "$certificates" --arg server "$(api_server)" \
             --arg ca "$(in_node cat /etc/kubernetes/pki/ca.crt </dev/null)" \
             --arg client "$(in_node cat /etc/kubernetes/pki/kubelet-client-ca.crt </dev/null)" \
             --arg serving "$(in_node cat /etc/kubernetes/pki/kubelet-serving-ca.crt </dev/null)" \
@@ -391,6 +398,77 @@ let
         *) refuse "a $role machine does not answer \"$op\"" ;;
       esac
     '';
+  };
+
+  # An administrator's certificate, asked of a control plane's machine: one JSON request on standard input,
+  #   {"name", "until", "request"} -> {"certificate", "ca", "server"}
+  # the person's name, when the certificate ends (seconds since 1970) and their own certificate request; the reply, what
+  # their kubeconfig needs beside the key they made and keep. For whatever decides who may administer the cluster (Polar's
+  # administrator's listener), which is the gate: this signs for any name it is given. Its own socket and group, never the
+  # join's: what carries a worker's join has no way to make an administrator.
+  administratorScript = pkgs.writeShellApplication {
+    name = "tundra-administrator";
+    runtimeInputs = [ podman pkgs.coreutils pkgs.jq ];
+    text = addresses + answering + ''
+      request=$(head -c 65536)
+      role=$(jq -r .role ${topology})
+      case "$role" in
+        control-plane|single) ;;
+        *) refuse "a $role machine signs no administrator's certificate" ;;
+      esac
+      person=$(jq -er '.name | strings' <<<"$request") || refuse "no name"
+      ends=$(jq -er '.until | numbers' <<<"$request") || refuse "no moment for it to end"
+      [[ $ends =~ ^[0-9]{1,12}$ ]] || refuse "no moment for it to end: $ends"
+      ca=$(in_node cat /etc/kubernetes/pki/ca.crt </dev/null) || refuse "the control plane has no CA yet"
+      certificate=$(jq -r '.request | strings' <<<"$request" \
+        | in_node tundra-pki sign-administrator --name="$person" --until="$ends") \
+        || refuse "tundra-pki did not sign for $person"
+      jq -cn --arg certificate "$certificate" --arg ca "$ca" --arg server "$(api_server)" \
+        '{certificate: $certificate, ca: $ca, server: $server}'
+      echo "tundra-administrator: signed for $person, until $(date -u -d "@$ends" +%FT%TZ)" >&2
+    '';
+  };
+
+  # A program that answers one request at a time on a socket of the machine's, as the node's user.
+  answers = { description, socket, group, program }: {
+    socket = {
+      inherit description;
+      wantedBy = [ "sockets.target" ];
+      socketConfig = {
+        ListenStream = socket;
+        Accept = true;
+        SocketMode = "0660";
+        SocketGroup = group;
+        RemoveOnStop = true;
+      };
+    };
+    service = {
+      description = "${description}, one request";
+      path = [ "/run/wrappers" ];
+      unitConfig.RequiresMountsFor = "/var/lib/tundra";
+      environment = { XDG_RUNTIME_DIR = "/run/user/${toString uid}"; HOME = "/var/lib/tundra"; };
+      serviceConfig = {
+        User = "tundra";
+        Group = "tundra";
+        StandardInput = "socket";
+        StandardOutput = "socket";
+        StandardError = "journal";
+        ExecStart = lib.getExe program;
+        TimeoutSec = 120;
+      };
+    };
+  };
+  join = answers {
+    description = "The machine's join of a worker";
+    socket = "/run/tundra/join.sock";
+    group = cfg.joinGroup;
+    program = joinScript;
+  };
+  administrator = answers {
+    description = "The machine's signing of an administrator's certificate";
+    socket = "/run/tundra/administrator.sock";
+    group = cfg.administratorGroup;
+    program = administratorScript;
   };
 in
 {
@@ -408,6 +486,11 @@ in
       type = lib.types.str;
       default = "root";
       description = "The group that reaches the machine's join socket (/run/tundra/join.sock), beside root: what carries a worker's join between the machines (Polar's overlay), which asks a control plane to sign only for a worker it admitted. It signs certificates for any node name it is given, so nothing else may reach it.";
+    };
+    administratorGroup = lib.mkOption {
+      type = lib.types.str;
+      default = "root";
+      description = "The group that reaches the machine's administrator socket (/run/tundra/administrator.sock), beside root: what decides who may administer the cluster (Polar's administrator's listener). It signs an administrator's certificate for any person's name it is given, so nothing else may reach it.";
     };
     stateDevice = lib.mkOption {
       type = lib.types.str;
@@ -479,33 +562,11 @@ in
 
     virtualisation.podman.enable = true;
 
-    # The join, a request at a time on its socket (tundra-join, above), as the node's user.
-    systemd.sockets.tundra-join = {
-      description = "The machine's join of a worker";
-      wantedBy = [ "sockets.target" ];
-      socketConfig = {
-        ListenStream = "/run/tundra/join.sock";
-        Accept = true;
-        SocketMode = "0660";
-        SocketGroup = cfg.joinGroup;
-        RemoveOnStop = true;
-      };
-    };
-    systemd.services."tundra-join@" = {
-      description = "The machine's join of a worker, one request";
-      path = [ "/run/wrappers" ];
-      unitConfig.RequiresMountsFor = "/var/lib/tundra";
-      environment = { XDG_RUNTIME_DIR = "/run/user/${toString uid}"; HOME = "/var/lib/tundra"; };
-      serviceConfig = {
-        User = "tundra";
-        Group = "tundra";
-        StandardInput = "socket";
-        StandardOutput = "socket";
-        StandardError = "journal";
-        ExecStart = lib.getExe joinScript;
-        TimeoutSec = 120;
-      };
-    };
+    # The join and the administrator's certificate, a request at a time, each on its own socket (above).
+    systemd.sockets.tundra-join = join.socket;
+    systemd.services."tundra-join@" = join.service;
+    systemd.sockets.tundra-administrator = administrator.socket;
+    systemd.services."tundra-administrator@" = administrator.service;
 
     # What a kubelet in a user namespace needs of the cgroup tree, as a development host delegates it.
     systemd.services."user@".serviceConfig.Delegate = "cpu cpuset io memory pids";
