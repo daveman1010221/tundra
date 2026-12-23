@@ -31,6 +31,9 @@ let
       # What the test asks each machine's sockets with, and makes a person's key with.
       ({ pkgs, ... }: { environment.systemPackages = [ pkgs.socat pkgs.openssl ]; })
     ] ++ extra;
+    # What the machine puts on its console, where the test reads it: Azure's console is the serial port, the harness's is
+    # its screen.
+    systemd.services.tundra-node-console.serviceConfig.TTYPath = lib.mkForce "/dev/ttyS0";
     tundra.node = { inherit builds; stateDevice = "/dev/disk/by-id/virtio-tundra-state"; };
     # The machine's uplink is its first interface; the test's network between machines is the second, which the test
     # framework addresses itself.
@@ -197,5 +200,27 @@ in
       # Its table, which it writes only once its watches of the API are in step.
       w1.wait_until_succeeds("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra "
         + "podman exec tundra-node sh -c 'nft list table ip kube_nftpolicy >/dev/null'", timeout=300)
-  '' else "") + script;
+  '' else "") + ''
+    with subtest("the worker's machine restarts on the disk it had, and its node comes back by itself"):
+      # Found on Azure, 2026-12-23: a worker's machine started on a disk an earlier run had left, and its container died
+      # within seconds of every start, over and over. No test had started a worker twice.
+      w1.shutdown()
+      w1.start()
+      w1.wait_for_unit("multi-user.target")
+      ran = "journalctl -b _SYSTEMD_USER_UNIT=tundra-node.service --no-pager -o cat"
+      try:
+        w1.wait_until_succeeds("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra "
+          + "podman exec tundra-node test -S /run/custodian/custodian.sock", timeout=300)
+        # It stays up: the same first process a minute and a half later.
+        first = w1.succeed("cat /run/tundra/node/pid")
+        w1.sleep(90)
+        assert w1.succeed("cat /run/tundra/node/pid") == first, "the node's container did not stay up"
+        # What the container said as it started is on the machine's console too, as it said it (no journal's prefix): on
+        # a machine with no login, a node that ends as it starts says why there or nowhere.
+        said = [line for line in w1.get_console_log().splitlines() if "vigild starting" in line and "]: " not in line]
+        assert len(said) == 1, said
+      except Exception:
+        print(w1.succeed(ran + " | tail -n 150"))
+        raise
+  '' + script;
 }

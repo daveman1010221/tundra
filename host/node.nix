@@ -659,13 +659,15 @@ in
       };
     };
     # The node's progress on the machine's console, the only place a machine with no login is read from: what its
-    # init says, as it says it.
+    # container says as it starts and as it ends, and what its init says, as they say it (the container's own output,
+    # `stdout`: podman's log driver writes the journal the same lines again).
     systemd.services.tundra-node-console = {
-      description = "The Tundra node's init, on the console";
+      description = "The Tundra node's container and its init, on the console";
       wantedBy = [ "multi-user.target" ];
       serviceConfig = {
         Type = "exec";
-        ExecStart = "${config.systemd.package}/bin/journalctl --boot --follow --output=cat _UID=${toString uid} _SYSTEMD_USER_UNIT=tundra-node-init.service";
+        ExecStart = "${config.systemd.package}/bin/journalctl --boot --follow --output=cat _UID=${toString uid}"
+          + " _SYSTEMD_USER_UNIT=tundra-node.service _SYSTEMD_USER_UNIT=tundra-node-init.service _TRANSPORT=stdout";
         StandardOutput = "tty";
         TTYPath = "/dev/console";
       };
