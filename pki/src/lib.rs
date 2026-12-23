@@ -69,6 +69,10 @@ pub enum Step {
 /// life is the revocation Kubernetes's client certificates otherwise lack.
 pub const LEAF_DAYS: i64 = 7;
 
+/// The longest an administrator's certificate lives ([`Pki::sign_administrator`]): twelve hours, a day's work. Nothing
+/// revokes one, so its end is what does.
+pub const ADMINISTRATOR_HOURS: i64 = 12;
+
 /// The record of what has been issued, beside the PKI: each certificate's specification as it was issued, which
 /// [`Pki::renew`] issues again from.
 pub const ISSUED: &str = "issued.json";
@@ -393,6 +397,29 @@ pub fn node_leaf(name: &str, ip: &str, which: NodeLeaf) -> Leaf {
         .into_iter()
         .find(|leaf| leaf.file == file)
         .unwrap_or_else(|| unreachable!("node() defines every NodeLeaf"))
+}
+
+/// The person `name`'s certificate as an administrator: in [`ADMIN_GROUP`], under a name of their own that no component's
+/// can be (`person:<name>`), which is what the API server's audit log says did each thing.
+fn administrator_leaf(name: &str) -> Result<Leaf> {
+    let within = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if name.len() > 63
+        || !name.starts_with(within)
+        || !name.ends_with(within)
+        || !name.chars().all(|c| within(c) || c == '.' || c == '-')
+    {
+        return Err(anyhow!(
+            "no person's name: {name:?} (lower-case letters, digits, dots and dashes, at most 63)"
+        ));
+    }
+    Ok(leaf(
+        &format!("administrators/{name}"),
+        CLUSTER,
+        &format!("person:{name}"),
+        &[ADMIN_GROUP],
+        Usage::Client,
+        &[],
+    ))
 }
 
 /// A PKI directory (`/etc/kubernetes/pki`).
@@ -817,12 +844,35 @@ impl Pki {
         let request = rcgen::CertificateSigningRequestParams::from_pem(request_pem)
             .context("the request does not read, or is not signed by its own key")?;
         if request.public_key.algorithm() != &PKCS_ECDSA_P384_SHA384 {
-            return Err(anyhow!("the request's key is not ECDSA P-384"));
+            return Err(anyhow!(
+                "the request is not an ECDSA P-384 key's, signed with SHA-384"
+            ));
         }
         let issuer = self.issuer(leaf.ca)?;
         let cert = leaf_params(leaf, now, life)?.signed_by(&request.public_key, &issuer)?;
         self.record_signed(&leaf.file, cert.der(), now)?;
         Ok(cert.pem())
+    }
+
+    /// The person `name`'s certificate as an administrator, for the key of `request_pem`, which they made and keep
+    /// ([`Pki::sign_request`]), ending exactly at `until` (seconds since 1970), at most [`ADMINISTRATOR_HOURS`] off: the
+    /// moment, not a length, so a request signed twice never outlives the first. Whoever calls this has already decided that
+    /// `name` may administer the cluster, and that the request is theirs.
+    pub fn sign_administrator(
+        &self,
+        name: &str,
+        request_pem: &str,
+        now: OffsetDateTime,
+        until: i64,
+    ) -> Result<String> {
+        let start = now.unix_timestamp();
+        if until <= start || until > start + ADMINISTRATOR_HOURS * 3600 {
+            return Err(anyhow!(
+                "an administrator's certificate ends within {ADMINISTRATOR_HOURS} hours of now ({start}), not at {until}"
+            ));
+        }
+        let end = OffsetDateTime::from_unix_timestamp(until)?;
+        self.sign_request(&administrator_leaf(name)?, request_pem, now, end - now)
     }
 
     /// A line in [`SIGNED`] for the certificate `der`, signed for `file` at `now`, written and synced before it is handed

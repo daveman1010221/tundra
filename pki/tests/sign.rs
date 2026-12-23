@@ -1,14 +1,14 @@
 //! A joining worker's requests, signed on the control plane (Polar's docs/plans/node-base/joining.md): each certificate
 //! is the worker's own leaf as `node` defines it, its subject, use and names this PKI's, whatever the request asked,
 //! for the request's own key, from the leaf's own CA; a request not signed by its key, or for a key not P-384, is never
-//! signed.
+//! signed. And an administrator's, a person's own, by the same rules.
 use ::time::{Duration, OffsetDateTime};
 use proptest::prelude::*;
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256,
     PKCS_ECDSA_P384_SHA384,
 };
-use tundra_pki::{LEAF_DAYS, NodeLeaf, Pki, Usage, node_leaf};
+use tundra_pki::{ADMIN_GROUP, ADMINISTRATOR_HOURS, LEAF_DAYS, NodeLeaf, Pki, Usage, node_leaf};
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::*;
 
@@ -189,5 +189,76 @@ fn every_signed_request_is_recorded_and_a_refused_one_is_not() {
         assert_eq!(&line["serial"], serial.as_str());
         assert_eq!(&line["public_key"], key.as_str());
         assert!(line["not_after"].as_i64().unwrap() > line["not_before"].as_i64().unwrap());
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(16))]
+
+    /// Whatever the request asks, an administrator's certificate is the person's own, in the administrators' group alone,
+    /// for the request's key, a client's only, and ends at the moment asked, no earlier and no later.
+    #[test]
+    fn an_administrator_s_certificate_is_the_person_s_own_for_their_own_key(
+        person in "[a-z0-9]([a-z0-9.-]{0,20}[a-z0-9])?",
+        asked_name in "[a-z:]{1,20}",
+        asked_group in "[a-z:]{1,20}",
+        asked_names in prop::collection::vec("[a-z]{1,10}\\.example", 0..3),
+        ahead in 1..=ADMINISTRATOR_HOURS * 3600,
+    ) {
+        let (dir, pki) = pki();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let now = OffsetDateTime::now_utc();
+        let until = now.unix_timestamp() + ahead;
+        let pem = pki
+            .sign_administrator(&person, &request(&key, &asked_name, &[asked_group], &asked_names), now, until)
+            .unwrap();
+        let (_, block) = parse_x509_pem(pem.as_bytes()).unwrap();
+        let (_, cert) = X509Certificate::from_der(&block.contents).unwrap();
+        let spki = rcgen::PublicKeyData::subject_public_key_info(&key);
+        prop_assert_eq!(cert.public_key().raw, spki.as_slice(), "the request's own key");
+        let commons: Vec<_> = cert.subject().iter_common_name().filter_map(|c| c.as_str().ok()).collect();
+        prop_assert_eq!(commons, vec![format!("person:{person}")]);
+        let orgs: Vec<_> = cert.subject().iter_organization().filter_map(|o| o.as_str().ok()).collect();
+        prop_assert_eq!(orgs, vec![ADMIN_GROUP]);
+        prop_assert!(cert.subject_alternative_name().unwrap().is_none(), "none of the request's names");
+        let eku = cert.extended_key_usage().unwrap().unwrap().value;
+        prop_assert_eq!((eku.server_auth, eku.client_auth), (false, true));
+        prop_assert!(!cert.is_ca());
+        prop_assert_eq!(cert.validity().not_after.timestamp(), until);
+        let ca_pem = std::fs::read_to_string(pki.path(tundra_pki::CLUSTER.file, "crt")).unwrap();
+        let (_, ca_block) = parse_x509_pem(ca_pem.as_bytes()).unwrap();
+        let (_, ca) = X509Certificate::from_der(&ca_block.contents).unwrap();
+        prop_assert!(cert.verify_signature(Some(ca.public_key())).is_ok(), "from the cluster's CA");
+        let recorded = std::fs::read_to_string(dir.path().join(tundra_pki::SIGNED)).unwrap();
+        let line: serde_json::Value = serde_json::from_str(recorded.trim()).unwrap();
+        prop_assert_eq!(&line["file"], &serde_json::json!(format!("administrators/{person}")));
+    }
+
+    /// A name that is no person's, or an end already past or beyond the bound, is refused, and nothing is signed or
+    /// recorded.
+    #[test]
+    fn no_other_name_and_no_longer_life_is_signed(
+        name in prop_oneof![
+            Just(String::new()),
+            "[a-z]{1,5}[:/ A-Z_\n][a-z]{0,5}",
+            "[.-][a-z]{1,5}",
+            "[a-z]{1,5}[.-]",
+            "[a-z]{64,80}",
+        ],
+        ahead in prop_oneof![
+            Just(i64::MIN / 2),
+            -100_000i64..=0,
+            ADMINISTRATOR_HOURS * 3600 + 1..100_000_000,
+            Just(i64::MAX / 2),
+        ],
+    ) {
+        let (dir, pki) = pki();
+        let key = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let asked = request(&key, "x", &[], &[]);
+        let now = OffsetDateTime::now_utc();
+        let start = now.unix_timestamp();
+        prop_assert!(pki.sign_administrator(&name, &asked, now, start + 60).is_err());
+        prop_assert!(pki.sign_administrator("someone", &asked, now, start + ahead).is_err());
+        prop_assert!(!dir.path().join(tundra_pki::SIGNED).exists(), "a refusal recorded");
     }
 }

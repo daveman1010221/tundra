@@ -252,6 +252,16 @@ enum Command {
         #[arg(long, value_enum)]
         leaf: Which,
     },
+    /// A person's certificate request, read from standard input, signed as an administrator's certificate in their own
+    /// name (`person:<name>`), to standard output. They made the key and keep it; whether they may administer the cluster
+    /// is decided before this is run.
+    SignAdministrator {
+        #[arg(long)]
+        name: String,
+        /// When the certificate ends, in seconds since 1970, at most twelve hours off.
+        #[arg(long)]
+        until: i64,
+    },
     /// A kubeconfig in system:masters for one hour, written to --out (not beside the PKI): for binding the
     /// administrators' group to cluster-admin, the one act that needs it.
     SuperAdmin {
@@ -453,6 +463,12 @@ fn main() -> Result<()> {
                 time::Duration::days(LEAF_DAYS),
             )?;
             print!("{certificate}");
+        }
+        Command::SignAdministrator { name, until } => {
+            let mut request = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut request)?;
+            let _held = pki.lock()?;
+            print!("{}", pki.sign_administrator(&name, &request, now, until)?);
         }
         Command::SuperAdmin { server, out, hours } => {
             let (cert, key) = pki.super_admin(now, hours)?;
