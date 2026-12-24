@@ -243,8 +243,7 @@ cmd_up() {
         return
     fi
     for n in "${WORKERS[@]}"; do
-        podman exec "$(ctr "$n")" test -f /etc/kubernetes/kubelet.conf 2>/dev/null \
-            || { echo "Next: just cluster-init, to join the new nodes"; return; }
+        has_joined "$n" || { echo "Next: just cluster-init, to join the new nodes"; return; }
     done
     # Certificates that lapsed or came due while the cluster was down, renewed and carried now.
     cmd_renew
@@ -300,6 +299,12 @@ node_credentials() {
 fingerprint_carried() {
     podman exec "$(ctr "$CONTROL_PLANE")" sh -c \
         "cd /etc/kubernetes/pki && cat ca.crt kubelet-client-ca.crt nodes/$1/*.crt | sha256sum | cut -d' ' -f1"
+}
+
+# Whether a worker has ever joined: it keeps the fingerprint of what the join carried to it. Its kubelet's kubeconfig
+# does not say so: a node that started again has none until it joins again (tundra-prepare).
+has_joined() {
+    podman exec "$(ctr "$1")" test -f /etc/kubernetes/pki/carried.sha256 2>/dev/null
 }
 
 # A worker given its certificates as the control plane now has them, if it holds others or none: its serving
@@ -412,7 +417,8 @@ fill_slot() {
 # naming the custodian's slots for their keys (the kubelet's last: a joining worker's kubelet waits for it, and its
 # being there is what makes the worker joined). It joins again when its custodian holds no certificate (its node
 # restarted), when that is past half its life, or when the CAs changed, in which case its custodian starts again, to pin
-# the new ones. A worker that was joined has its services restarted to take the new certificates.
+# the new ones. A worker whose components run has them restarted to take the new certificates; one whose node restarted
+# has none running, for they wait for their kubeconfigs, as at its first join.
 # Whether the worker's node carries the custodian (its images do from Tundra's custodian on).
 has_custodian() {
     podman exec "$(ctr "$1")" sh -c 'command -v custodian' >/dev/null 2>&1
@@ -427,6 +433,7 @@ refresh_worker() {
     want=$(fingerprint)
     held=$(podman exec "$c" cat /etc/kubernetes/pki/carried.sha256 2>/dev/null || true)
     if [ "$want" = "$held" ] && holds_fresh "$c"; then return; fi
+    # Its components have their kubeconfigs, and run with them: a node that started again has none (tundra-prepare).
     podman exec "$c" test -f /etc/kubernetes/kubelet.conf 2>/dev/null && joined=yes
     if [ -n "$held" ] && [ "$want" != "$held" ]; then
         # The custodian pins the CAs once: new ones need a custodian started again.
@@ -497,7 +504,7 @@ cmd_renew() {
     for n in "${WORKERS[@]}"; do
         if [ "$(state "$(ctr "$n")")" != running ]; then
             echo "$n is not running: its certificates are carried at the next renew."
-        elif ! podman exec "$(ctr "$n")" test -f /etc/kubernetes/kubelet.conf 2>/dev/null; then
+        elif ! has_joined "$n"; then
             echo "$n is not joined yet: cluster-init joins it."
         else
             refresh_worker "$n"

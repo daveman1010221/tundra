@@ -228,5 +228,23 @@ in
       except Exception:
         print(w1.succeed(ran + " | tail -n 150"))
         raise
-  '' + script;
+  '' + (if join == null then ''
+    with subtest("the worker joins again as it joined first: its kubelet starts once, when its keys are there"):
+      # Found on Polar's development cluster, 2026-12-24: the custodian's keys had gone with the node's last start, but
+      # the kubeconfigs naming them had not, so the kubelet started on keys nobody held, and the join, moments later,
+      # restarted it while containerd was creating a container. That container was left created and never started, its
+      # pod could not remove it, and an hour later, when the pod's containers were next started again, two of the
+      # cluster's services stopped for good.
+      w1.fail("runuser -u tundra -- env XDG_RUNTIME_DIR=/run/user/900 HOME=/var/lib/tundra podman exec tundra-node "
+        + "pgrep -x kubelet")
+      need = ask(w1, {"op": "need"})
+      assert need["requests"] is not None, need
+      signed = ask(control, {"op": "sign", "node": "w1", "ip": "10.77.2.2", "requests": need["requests"]})
+      assert ask(w1, {"op": "install", **signed}) == {"done": True}
+      w1.wait_until_succeeds("journalctl -b _SYSTEMD_USER_UNIT=tundra-node-init.service | grep -q 'tundra-node: w1, joined'",
+        timeout=300)
+      # Its supervisor has seen it stop never: the last column, its last exit, is empty.
+      kubelet = next(l for l in in_node(w1, "vigil services list").splitlines() if l.startswith("kubelet ")).split()
+      assert kubelet[2] == "active" and kubelet[-1] == "-", kubelet
+  '' else "") + script;
 }

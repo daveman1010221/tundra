@@ -1110,6 +1110,13 @@
             sed "s|@NODE_IP@|$NODE_IP|" /etc/tundra/registry-hosts.toml.in > /etc/containerd/certs.d/localhost:30500/hosts.toml
           fi
           mkdir -p /run/tundra
+          # The custodian starts empty (its keys are in its memory alone), so a kubeconfig of the last start's that names
+          # one of its slots for its key names a key that is gone. It goes too: each component waits for its kubeconfig,
+          # so it starts once, when the join has made the keys anew, and the join restarts nothing.
+          for config in /etc/kubernetes/*.conf; do
+            [ -e "$config" ] || continue
+            if grep -q "client-key-data: $(printf custodian | base64)" "$config"; then rm "$config"; fi
+          done
           # etcd's data and keys are etcd's, where the node runs it as its own user (node-common.dhall): its data
           # directory, and the keys tundra-pki wrote before etcd had a user (it writes new ones to etcd).
           if grep -q '^etcd:' /etc/passwd; then

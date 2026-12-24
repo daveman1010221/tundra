@@ -259,8 +259,8 @@ let
       '';
       # A worker carries no kubectl: its kubelet's own health, on the port its image registers, says it runs; the
       # control plane says it is Ready.
-      # Joined once its custodian holds the kubelet's certificate: a kubeconfig kept on the state disk from before the
-      # node started again names a slot its custodian, started empty, has no key in, until the join fills it again.
+      # Joined once its kubelet has its kubeconfig and its custodian holds the certificate that names: a node that
+      # started again has neither until it joins again (tundra-prepare).
       worker = ''
         until podman exec ${container} test -s /etc/kubernetes/kubelet.conf 2>/dev/null \
           && podman exec --user ${toString joinUid}:${toString joinUid} ${container} \
@@ -359,6 +359,8 @@ let
             jq -r --arg s "$slot" '.certificates[$s]' <<<"$request" | custodian install --slot "$slot" \
               || refuse "the custodian did not take $slot's certificate"
           done
+          # Its components have their kubeconfigs, and run with them: a node that started again has none until now
+          # (tundra-prepare), so nothing of it is restarted as it starts.
           joined=no
           in_node test -f /etc/kubernetes/kubelet.conf </dev/null && joined=yes
           jq -r .cas.ca <<<"$request" | put /etc/kubernetes/pki/ca.crt 644
