@@ -970,7 +970,9 @@
         # ── image preload ─────────────────────────────────────────────────────
         # A one-shot service: once containerd answers, it imports every OCI tarball in /var/lib/preload-images/ into
         # containerd's k8s.io namespace, so static pod images are there without any network access at cluster init,
-        # and leaves /run/tundra/images-preloaded for the kubelet, which waits for it.
+        # and leaves /run/tundra/images-preloaded for the kubelet, which waits for it. Each is pinned (the CRI's label), so
+        # the kubelet never collects it to free a full disk: a node carries an image because it may have nowhere to pull
+        # it from again.
         imagePreloadRun = pkgs.writeShellScriptBin "tundra-image-preload" ''
           export PATH=${servicePath}:${containerd}/bin
           until ctr version >/dev/null 2>&1; do sleep 1; done
@@ -991,7 +993,7 @@
           for tarball in "$PRELOAD_DIR"/*.tar; do
             [ -f "$tarball" ] || continue
             echo "image-preload: importing $tarball into containerd k8s.io namespace..."
-            ctr -n k8s.io images import "$tarball" \
+            ctr -n k8s.io images import --label io.cri-containerd.pinned=pinned "$tarball" \
               && echo "image-preload: OK $tarball" \
               || echo "image-preload: WARN failed to import $tarball"
           done
@@ -1181,7 +1183,9 @@
         #   worker        — a cluster's: containerd, the kubelet and kube-proxy, and the CoreDNS image
         # `extraServices` and `extraDerivations`: what another flake adds to the node, a service of the node's own
         # supervisor and what it runs (Polar's end effector, docs in Polar's node-base plan); Tundra knows nothing of them.
-        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [], tag ? k8sVersion }:
+        # `preloadImages`: further images the node starts with, for one that can pull nothing yet, by file name; each an
+        # image tarball `ctr images import` takes. A node with no pods carries none.
+        mkNode = { configNixPath, role, extraServices ? [], extraDerivations ? [], preloadImages ? {}, tag ? k8sVersion }:
           let
             base = import configNixPath;
             runsPods         = role != "control-plane";
@@ -1308,6 +1312,9 @@
             mkdir -p var/lib/preload-images
             cp ${coreDNSImage} var/lib/preload-images/coredns.tar
             cp ${pauseImage} var/lib/preload-images/pause.tar
+            ${pkgs.lib.concatStrings (pkgs.lib.mapAttrsToList (name: image: ''
+              cp ${image} var/lib/preload-images/${name}.tar
+            '') preloadImages)}
 
             mkdir -p var/lib/kubelet run/containerd run/kubernetes lib/modules
           '' + pkgs.lib.optionalString runsControlPlane ''
@@ -1357,6 +1364,13 @@
         nodeControlPlane  = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; };
         nodeWorker        = mkNode { configNixPath = ./worker.nix; role = "worker"; };
         # Every role's node, as a machine's image carries them: its topology chooses which runs (host/node.nix).
+        # Every role's node with the same extras.
+        mkNodes = { extraServices ? [], extraDerivations ? [], preloadImages ? {}, tag }:
+          let extras = { inherit extraServices extraDerivations preloadImages tag; }; in {
+            single        = mkNode ({ configNixPath = ./node.nix;          role = "single"; } // extras);
+            control-plane = mkNode ({ configNixPath = ./control-plane.nix; role = "control-plane"; } // extras);
+            worker        = mkNode ({ configNixPath = ./worker.nix;        role = "worker"; } // extras);
+          };
         nodeBuilds = { single = nodeSingle; control-plane = nodeControlPlane; worker = nodeWorker; };
         controlPlaneImage = nodeControlPlane.image;
         workerImage       = nodeWorker.image;
@@ -1560,15 +1574,11 @@
         hostImageAzure = tundraHost.vhd;
 
       in {
-        # The node images with what another flake adds to every node (`mkNode`'s extraServices and extraDerivations):
-        # Polar's, with its end effector.
+        # The nodes with what another flake adds to every one (`mkNode`'s extraServices, extraDerivations and
+        # preloadImages): Polar's, with its end effector.
         # Tagged by the caller (`tag`, "1.37.1-polar" say), so they never take the name of Tundra's own.
         # Every role's node with what another flake adds to every node, as a machine carries them (lib.host's `builds`).
-        lib.nodeBuilds = { extraServices ? [], extraDerivations ? [], tag }: {
-          single          = mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; };
-          control-plane   = mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; };
-          worker          = mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; };
-        };
+        lib.nodeBuilds = mkNodes;
         # A machine for Azure carrying a composer's nodes and its own modules: { machine, image, vhd } (mkHost); without
         # `builds`, no node.
         lib.host = mkHost;
@@ -1580,10 +1590,11 @@
         # The two-machine cluster's test, for a composer to run over its own machine ({ builds, topology, extra, script }).
         lib.hostClusterTest = ./tests/host-cluster.nix;
 
-        lib.nodeImages = { extraServices ? [], extraDerivations ? [], tag }: {
-          node         = (mkNode { configNixPath = ./node.nix;          role = "single";        inherit extraServices extraDerivations tag; }).image;
-          controlPlane = (mkNode { configNixPath = ./control-plane.nix; role = "control-plane"; inherit extraServices extraDerivations tag; }).image;
-          worker       = (mkNode { configNixPath = ./worker.nix;        role = "worker";        inherit extraServices extraDerivations tag; }).image;
+        # The same nodes, as images.
+        lib.nodeImages = extras: let nodes = mkNodes extras; in {
+          node = nodes.single.image;
+          controlPlane = nodes.control-plane.image;
+          worker = nodes.worker.image;
         };
 
         checks.tundra-check = tundraCheck;
@@ -1622,7 +1633,13 @@
           '') bad)}
           echo "${toString (builtins.length good)} accepted, ${toString (builtins.length (builtins.attrNames bad))} refused" > $out
         '';
-        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix { builds = nodeBuilds; });
+        checks.host-node = hostPkgs.testers.runNixOSTest (import ./tests/host-node.nix {
+          builds = mkNodes {
+            tag = "${k8sVersion}-test";
+            # A composer's own, by file name (the test asks containerd for it by its image name).
+            preloadImages.carried = pkgs.dockerTools.buildImage { name = "tundra.invalid/carried"; tag = "1"; };
+          };
+        });
         checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
         checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPki;

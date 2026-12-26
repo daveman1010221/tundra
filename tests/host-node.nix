@@ -58,6 +58,13 @@ let host = import ./host-machine.nix; in
         "su -s /bin/sh tundra -c 'cd; XDG_RUNTIME_DIR=/run/user/$(id -u) podman exec tundra-node "
         + "kubectl --kubeconfig /etc/kubernetes/admin.conf -n kube-system get pods -l k8s-app=kube-dns -o wide' "
         + "| grep Running | grep -q ' 10.244.1.'", timeout=600)
+    with subtest("a composer's own image is there too, and the kubelet never collects one the node carries"):
+      import json
+      held = json.loads(in_node("crictl --runtime-endpoint unix:///run/containerd/containerd.sock images -o json"))["images"]
+      pinned = {tag: image.get("pinned") for image in held for tag in image["repoTags"]}
+      for name in ["tundra.invalid/carried:1", "registry.k8s.io/coredns/coredns:", "registry.k8s.io/pause:"]:
+        found = [tag for tag in pinned if tag.startswith(name)]
+        assert found and all(pinned[tag] for tag in found), f"{name}: {pinned}"
     with subtest("the node's first process is published for the machine, at /run/tundra/node/pid"):
       machine.wait_until_succeeds("test -s /run/tundra/node/pid", timeout=60)
       pid = machine.succeed("cat /run/tundra/node/pid").strip()
