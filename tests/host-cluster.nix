@@ -21,13 +21,13 @@ let
   host = import ./host-machine.nix;
   topologyOf = if topology == null then host.topology else topology;
   # A machine of the cluster: the same image for both (every role's node), its topology saying which it is.
-  machine = { name, role, index, peer, peerIndex }: { nodes, extendModules, ... }: {
+  machine = { name, role, index, peer, peerIndex, pool ? null }: { nodes, extendModules, ... }: {
     imports = [
       host.machine ../host/node.nix
-      (topologyOf {
+      (topologyOf ({
         inherit name role index;
         peers = [ { index = peerIndex; address = nodes.${peer}.networking.primaryIPAddress; } ];
-      })
+      } // lib.optionalAttrs (pool != null) pool))
       # What the test asks each machine's sockets with, and makes a person's key with.
       ({ pkgs, ... }: { environment.systemPackages = [ pkgs.socat pkgs.openssl ]; })
     ] ++ extra;
@@ -51,7 +51,11 @@ in
 {
   name = "host-cluster";
   nodes.control = machine { name = "control"; role = "control-plane"; index = 1; peer = "w1"; peerIndex = 2; };
-  nodes.w1 = machine { name = "w1"; role = "worker"; index = 2; peer = "control"; peerIndex = 1; };
+  # The worker's pool is an open one, labelled and not tainted, so that the test's own pods still run there.
+  nodes.w1 = machine {
+    name = "w1"; role = "worker"; index = 2; peer = "control"; peerIndex = 1;
+    pool = { pool = "services"; dedicated = false; };
+  };
 
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) control w1; } + ''
     import base64, json, shlex
@@ -163,6 +167,10 @@ in
         + "kubectl --kubeconfig /etc/kubernetes/admin.conf get node w1 | grep -q ' Ready'", timeout=600)
       addresses = k("get node w1 -o jsonpath='{.status.addresses[?(@.type==\"InternalIP\")].address}'").strip()
       assert addresses == "10.77.2.2", f"w1's address is {addresses!r}"
+      # Its topology's pool, as a composer's placement reads it (Polar's polar.dev/pool): open, so labelled and not tainted.
+      pool = k("get node w1 -o jsonpath='{.metadata.labels.polar\\.dev/pool}'").strip()
+      assert pool == "services", f"w1's pool is {pool!r}"
+      assert k("get node w1 -o jsonpath='{.spec.taints}'").strip() == "", "an open pool's node is tainted"
 
     with subtest("CoreDNS runs on the worker, at a pod address of its range"):
       control.wait_until_succeeds(

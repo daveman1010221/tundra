@@ -12,3 +12,6 @@ and (.index | index)
 and ((.peers // []) | type == "array")
 and ([(.peers // [])[] | (.index | index) and (.address | ipv4)] | all)
 and (.index as $own | [(.peers // [])[].index] | (index($own) == null) and (length == (unique | length)))
+and ((.pool // null) == null
+  or (.role == "worker" and (.pool | type == "string" and test("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"))))
+and ((.dedicated // null) == null or ((.dedicated | type == "boolean") and (.pool // null) != null))

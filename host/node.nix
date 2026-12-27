@@ -36,6 +36,8 @@ let
   podman = config.virtualisation.podman.package;
   container = "tundra-node";
   topology = "/run/tundra/topology.json";
+  # The label and taint a worker's pool is named by on its node, as a dev cluster's are (cluster.dhall, poolKey).
+  poolKey = "polar.dev/pool";
   # Each of the node's volumes, by a name made from where it is mounted (/var/lib/kubelet: tundra-var-lib-kubelet).
   volumeName = path: "tundra" + lib.replaceStrings [ "/" ] [ "-" ] path;
 
@@ -62,19 +64,22 @@ let
   '';
 
   # The topology, checked: a name a node may have, one of the roles, an index in range, and peers each with an index
-  # in range, not the machine's own, and an IPv4 address.
+  # in range, not the machine's own, and an IPv4 address; and for a worker, the pool it may name, dedicated (labelled and
+  # tainted) unless it says otherwise.
   checkTopology = pkgs.writeShellApplication {
     name = "tundra-topology";
     runtimeInputs = [ pkgs.jq pkgs.coreutils ];
     text = ''
       until [ -s /run/tundra/topology.in ]; do sleep 1; done
       jq -e -f ${./topology.jq} /run/tundra/topology.in >/dev/null || { echo "tundra-topology: malformed; the node holds" >&2; exit 1; }
-      jq '{name, role, index, peers: (.peers // [])}' /run/tundra/topology.in > ${topology}.partial
+      jq '{name, role, index, peers: (.peers // [])}
+        + (if .pool then {pool, dedicated: (if .dedicated == null then true else .dedicated end)} else {} end)' \
+        /run/tundra/topology.in > ${topology}.partial
       chmod 0444 ${topology}.partial
       mv ${topology}.partial ${topology}
       name=$(jq -r .name ${topology})
       echo "$name" > /proc/sys/kernel/hostname
-      echo "tundra-topology: $name, $(jq -r .role ${topology}), index $(jq -r .index ${topology}), $(jq '.peers | length' ${topology}) peers"
+      echo "tundra-topology: $name, $(jq -r .role ${topology}), index $(jq -r .index ${topology}), $(jq '.peers | length' ${topology}) peers$(jq -r 'if .pool then ", pool \(.pool)\(if .dedicated then "" else ", open" end)" else "" end' ${topology})"
     '';
   };
   # Every Tundra image's name for the host (its CoreDNS forwards to 10.0.2.2:5300).
@@ -193,6 +198,14 @@ let
       settings=${node.rootfsConfig}
       env=()
       while IFS= read -r e; do env+=(--env "$e"); done < <(jq -r '.Env[]' "$settings")
+      # Its pool, where its topology names one: its node registers labelled with it, and tainted for it unless it is open.
+      pool=$(jq -r '.pool // empty' ${topology})
+      if [ -n "$pool" ]; then
+        env+=(--env "NODE_LABELS=${poolKey}=$pool")
+        if [ "$(jq -r .dedicated ${topology})" = true ]; then
+          env+=(--env "NODE_TAINTS=${poolKey}=$pool:NoSchedule")
+        fi
+      fi
       mapfile -t command < <(jq -r '.Cmd[]' "$settings")
       until [ -s ${netnsPid} ]; do sleep 1; done
       pid=$(cat ${netnsPid})
