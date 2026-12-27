@@ -30,11 +30,18 @@
   # from it (the disk is named to QEMU at start, so each machine is started as its disk is made).
   bootFromImage = machines: ''
     import os, subprocess, tempfile
+    # What each machine was last started from, so that it can be started again from the same.
+    started_from = {}
     def start_from_image(machine, qemu_img, image):
+      started_from[machine.name] = (qemu_img, image)
       disk = tempfile.NamedTemporaryFile(delete=False)
       subprocess.run([qemu_img, "create", "-f", "qcow2", "-b", image, "-F", "raw", disk.name], check=True)
       os.environ['NIX_DISK_IMAGE'] = disk.name
       machine.start()
+    # The machine turned off and on again, as Azure's are: from the image it had, its root new (in memory), its disks kept.
+    def start_again(machine):
+      machine.shutdown()
+      start_from_image(machine, *started_from[machine.name])
   '' + builtins.concatStringsSep "" (builtins.attrValues (builtins.mapAttrs (name: node: ''
     start_from_image(${name}, "${node.virtualisation.qemu.package}/bin/qemu-img",
       "${node.system.build.image}/${node.image.filePath}")

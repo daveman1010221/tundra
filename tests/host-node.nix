@@ -101,5 +101,12 @@ let host = import ./host-machine.nix; in
         assert machine.succeed(plumbed).strip() == before, f"the machine plumbed process {pid}"
       machine.succeed(f"echo {held} > /run/user/900/tundra/netns.pid")
       assert "10.77.1.2/30" in in_node("ip -4 -o addr show dev eth0")
+    with subtest("turned off and on again, the machine's root is new and its node's disk is what it was"):
+      machine.succeed("touch /var/lib/tundra/kept /etc/not-kept")
+      start_again(machine)
+      machine.wait_for_unit("multi-user.target")
+      machine.wait_until_succeeds("mountpoint -q /var/lib/tundra", timeout=120)
+      machine.succeed("test -e /var/lib/tundra/kept")
+      machine.fail("test -e /etc/not-kept")
   '';
 }
