@@ -43,6 +43,12 @@ CONFIG_HW_RANDOM_TPM=y
 CONFIG_DM_VERITY=y
 CONFIG_EROFS_FS=y
 CONFIG_DM_CRYPT=y
+# btrfs with zstd compression for the state disk, to try against ext4 (the maintainer, 2026-12-30), with fs-verity's
+# support, which whitey builds.
+CONFIG_BTRFS_FS=y
+CONFIG_BTRFS_FS_POSIX_ACL=y
+CONFIG_ZSTD_COMPRESS=y
+CONFIG_ZSTD_DECOMPRESS=y
 
 # Lockdown: confidentiality, as the maintainer's hosts (the maintainer, 2026-12-30), set in the build, not the command
 # line: whitey's own lines already say so (SECURITY_LOCKDOWN_LSM_EARLY, LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY).
