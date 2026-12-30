@@ -1,0 +1,94 @@
+# The Azure machine's kernel: whitey's defconfig (whitey.defconfig, copied from the maintainer's
+# /etc/nixos/hosts/whitey/overlays/defconfig at 3e5138d) with these lines after it, then olddefconfig in the sandbox, as
+# precisionws's is made (/etc/nixos/hosts/precisionws/overlays/kernel.fragment). A later line wins. Regenerate
+# azure.config and azure.defconfig from them when whitey's changes. What the stock kernel loaded on the enclave's machines
+# before this one, and why each group here: Polar's docs/plans/node-base/hardening.md, "Found running, in the enclave".
+
+# Azure's guest: the Hyper-V bus and its devices, built in so the initrd needs none.
+CONFIG_HYPERV=y
+CONFIG_HYPERV_UTILS=y
+CONFIG_HYPERV_BALLOON=y
+CONFIG_HYPERV_NET=y
+CONFIG_HYPERV_STORAGE=y
+CONFIG_HYPERV_KEYBOARD=y
+CONFIG_HID_HYPERV_MOUSE=y
+CONFIG_PCI_HYPERV=y
+CONFIG_VSOCKETS=y
+CONFIG_HYPERV_VSOCKETS=y
+CONFIG_DRM_HYPERV=m
+# Accelerated networking (the maintainer, 2026-12-30): MANA, the v6 sizes' virtual function, beside netvsc, which takes
+# over when Azure removes the function.
+CONFIG_NET_VENDOR_MICROSOFT=y
+CONFIG_MICROSOFT_MANA=y
+# The hypervisor's clock, through hv_utils' time sync, and a new VM generation told to the RNG.
+CONFIG_PTP_1588_CLOCK=y
+CONFIG_VMGENID=y
+# NVMe, the v6 sizes' disk interface, and SCSI for storvsc.
+CONFIG_BLK_DEV_NVME=y
+CONFIG_SCSI=y
+
+# Confidential machines (AMD SEV-SNP, under Azure's paravisor) once the quota exists; Trusted Launch until then.
+CONFIG_AMD_MEM_ENCRYPT=y
+CONFIG_VIRT_DRIVERS=y
+CONFIG_SEV_GUEST=y
+CONFIG_TSM_REPORTS=y
+# The vTPM, for the machine's sealed state key (node-base.md, part 3.7). Whitey blacklists its own TPM; this machine
+# needs Azure's.
+CONFIG_TCG_TPM=y
+CONFIG_TCG_CRB=y
+CONFIG_TCG_TIS=y
+CONFIG_HW_RANDOM_TPM=y
+
+# The image's own: the store on a dm-verity-checked erofs partition, the state disk under dm-crypt.
+CONFIG_DM_VERITY=y
+CONFIG_EROFS_FS=y
+CONFIG_DM_CRYPT=y
+
+# Lockdown: confidentiality, as the maintainer's hosts (the maintainer, 2026-12-30), set in the build, not the command
+# line: whitey's own lines already say so (SECURITY_LOCKDOWN_LSM_EARLY, LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY).
+
+# What a server in Azure has no use for, of what whitey builds: wireless, Bluetooth, sound, its GPU, USB devices, its
+# own boards' sensors and power, filesystems the image does not use, KVM (it runs no machines), WireGuard (Polar
+# excludes it), and IP autoconfiguration.
+# CONFIG_BT is not set
+# CONFIG_CFG80211 is not set
+# CONFIG_MAC80211 is not set
+# CONFIG_RFKILL is not set
+# CONFIG_WLAN is not set
+# CONFIG_SOUND is not set
+# CONFIG_DRM_AMDGPU is not set
+# CONFIG_USB_PRINTER is not set
+# CONFIG_USB_STORAGE is not set
+# CONFIG_TYPEC is not set
+# CONFIG_USB4 is not set
+# CONFIG_GIGABYTE_WMI is not set
+# CONFIG_AMD_HFI is not set
+# CONFIG_AMD_3D_VCACHE is not set
+# CONFIG_AMD_WBRF is not set
+# CONFIG_POWERCAP is not set
+# CONFIG_SENSORS_K10TEMP is not set
+# CONFIG_SENSORS_PROM21_XHCI is not set
+# CONFIG_SP5100_TCO is not set
+# CONFIG_I2C_I801 is not set
+# CONFIG_I2C_PIIX4 is not set
+# CONFIG_GPIO_AMDPT is not set
+# CONFIG_EDAC_AMD64 is not set
+# CONFIG_R8169 is not set
+# CONFIG_F2FS_FS is not set
+# CONFIG_EXFAT_FS is not set
+# CONFIG_ISO9660_FS is not set
+# CONFIG_NFS_FS is not set
+# CONFIG_KVM is not set
+# CONFIG_WIREGUARD is not set
+# CONFIG_IP_PNP is not set
+# CONFIG_IP_MROUTE is not set
+# CONFIG_NETCONSOLE is not set
+# CONFIG_BLK_DEV_MD is not set
+# CONFIG_ATA is not set
+# CONFIG_INPUT_JOYDEV is not set
+# CONFIG_CHECKPOINT_RESTORE is not set
+# CONFIG_EFI_MIXED is not set
+
+# Kept from whitey's, though they may go once shown unneeded: VXLAN (no node of Tundra's routed network loads it in
+# Azure), the iptables compatibility (x_tables, ipt_rpfilter and nft_compat are loaded there: what asks for them is to
+# be found), and AutoFDO and Propeller, which do nothing without a profile.
