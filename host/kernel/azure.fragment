@@ -50,6 +50,12 @@ CONFIG_BTRFS_FS_POSIX_ACL=y
 CONFIG_ZSTD_COMPRESS=y
 CONFIG_ZSTD_DECOMPRESS=y
 
+# LoadPin (the maintainer, 2026-12-30): modules and firmware only from the image's store, a dm-verity device. Whitey
+# names it among the security modules but does not build it.
+CONFIG_SECURITY_LOADPIN=y
+CONFIG_SECURITY_LOADPIN_ENFORCE=y
+CONFIG_SECURITY_LOADPIN_VERITY=y
+
 # Lockdown: confidentiality, as the maintainer's hosts (the maintainer, 2026-12-30), set in the build, not the command
 # line: whitey's own lines already say so (SECURITY_LOCKDOWN_LSM_EARLY, LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY).
 
