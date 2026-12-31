@@ -3,16 +3,17 @@
 # environment and with its own toolchain flags (its clang, ld.lld, llvm tools, pahole), so that what Kconfig finds of
 # the toolchain is what the build finds: made anywhere else, it found no pahole and quietly dropped DEBUG_INFO_BTF and
 # what rests on it, and an lld of another version dropped full LTO. Then checks that every line of the fragment holds.
+# Against nixpkgs-host, the machine's own nixpkgs, which the image builds its kernel from.
 # Run from Tundra's root: host/kernel/make-config.sh
 set -euo pipefail
 root=$(pwd)
 here=$root/host/kernel
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-kernel="let p = (builtins.getFlake \"$root\").inputs.nixpkgs.legacyPackages.x86_64-linux; in
+kernel="let p = (builtins.getFlake \"$root\").inputs.nixpkgs-host.legacyPackages.x86_64-linux; in
   (import $here/kernel.nix { pkgs = p; configfile = $here/azure.config; }).kernel"
 src=$(nix build --impure --no-link --print-out-paths --expr "
-  let p = (builtins.getFlake \"$root\").inputs.nixpkgs.legacyPackages.x86_64-linux; k = p.linux_7_3;
+  let p = (builtins.getFlake \"$root\").inputs.nixpkgs-host.legacyPackages.x86_64-linux; k = p.linux_7_3;
       patches = p.lib.concatMapStringsSep \" \" (x: \"\${x.patch}\") k.kernelPatches; in
   p.runCommand \"linux-src-patched\" { nativeBuildInputs = [ p.patch ]; } ''
     tar -xf \${k.src}; cd linux-*; for f in \${patches}; do patch -p1 < \$f; done; mkdir -p \$out; cp -r . \$out

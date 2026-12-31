@@ -62,7 +62,22 @@ let
   };
 in
 {
-  imports = [ "${modulesPath}/image/repart.nix" ./audit.nix ];
+  imports = [ "${modulesPath}/image/repart.nix" ./audit.nix ./firewall.nix ];
+
+  # The machine's kernel: a hardened one of our own (host/kernel; Polar's docs/plans/node-base/kernel.md). Its modules
+  # are signed by kbuild's own throwaway key until the module key is built (that plan's build order, step 2): an image
+  # made with it is a test's, never published.
+  boot.kernelPackages = import ./kernel/kernel.nix {
+    inherit pkgs;
+    configfile = ./kernel/azure.config;
+    moduleKey = "throwaway";
+  };
+  # Only what this kernel builds, as the maintainer's hosts have it: NixOS's default initrd modules name drivers it
+  # does not build.
+  boot.initrd.includeDefaultModules = false;
+  # LoadPin among the security modules NixOS starts (security.lsm, which it gives the kernel as lsm=, in place of the
+  # build's own list): the kernel builds it, enforcing, and pins modules and firmware to the verified store.
+  security.lsm = [ "loadpin" ];
 
   system.stateVersion = "26.05";
   system.image.id = "tundra-host";
@@ -76,7 +91,8 @@ in
   boot.initrd.kernelModules = [ "hv_vmbus" "hv_netvsc" "hv_utils" "hv_storvsc" "pci_hyperv" "nvme" ];
   boot.initrd.availableKernelModules = [ "mana" ];
   boot.consoleLogLevel = 7;
-  boot.kernelParams = [ "console=ttyS0,115200" "earlyprintk=ttyS0" ];
+  # FIPS mode, as the maintainer's hosts boot.
+  boot.kernelParams = [ "console=ttyS0,115200" "earlyprintk=ttyS0" "fips=1" ];
   virtualisation.hypervGuest.enable = true;
 
   fileSystems."/" = {

@@ -7,17 +7,52 @@
 let host = import ./host-machine.nix; in
 {
   name = "host-image";
-  nodes.machine = { lib, ... }: {
+  nodes.machine = { lib, pkgs, ... }: {
     imports = [ host.machine ];
     # Azure's clock is Hyper-V's PTP device (host/azure.nix); QEMU's is KVM's, given the same name here, as the topology
     # source is stood in for: chrony reads a PHC either way.
     boot.kernelModules = [ "ptp_kvm" ];
+    # Landlock's ABI, as the kernel answers it (landlock_create_ruleset with LANDLOCK_CREATE_RULESET_VERSION).
+    environment.systemPackages = [
+      (pkgs.writeCBin "landlock-abi" ''
+        #include <stdio.h>
+        #include <sys/syscall.h>
+        #include <unistd.h>
+        int main(void) {
+          long abi = syscall(SYS_landlock_create_ruleset, NULL, 0, 1U << 0);
+          printf("%ld\n", abi);
+          return abi < 0;
+        }
+      '')
+    ];
     services.udev.extraRules = lib.mkAfter ''
       SUBSYSTEM=="ptp", ATTR{clock_name}=="KVM virtual PTP", SYMLINK += "ptp_hyperv"
     '';
   };
   testScript = { nodes, ... }: host.bootFromImage { inherit (nodes) machine; } + ''
     machine.wait_for_unit("multi-user.target")
+    with subtest("its kernel is the hardened one: Landlock's current ABI, lockdown, signed modules, LoadPin, no IPv6"):
+      # Polar's agents need Landlock's restriction of connecting to Unix sockets, ABI 9 (the enclave, 2026-12-30).
+      abi = int(machine.succeed("landlock-abi").strip())
+      assert abi >= 9, f"Landlock ABI {abi}"
+      lsm = machine.succeed("cat /sys/kernel/security/lsm").strip()
+      assert "landlock" in lsm.split(",") and "loadpin" in lsm.split(","), lsm
+      assert "[confidentiality]" in machine.succeed("cat /sys/kernel/security/lockdown")
+      assert machine.succeed("cat /sys/module/module/parameters/sig_enforce").strip() == "Y"
+      assert machine.succeed("cat /proc/sys/kernel/loadpin/enforce").strip() == "1"
+      assert machine.succeed("cat /proc/sys/crypto/fips_enabled").strip() == "1"
+      machine.fail("test -e /proc/sys/net/ipv6")
+      # LoadPin pinned the store, the dm-verity device, and refused nothing: the initrd loads no module of its own, or
+      # LoadPin would pin it and refuse the store once it is gone.
+      kernel = machine.succeed("journalctl -k -b --no-pager -o cat")
+      pinned = [l for l in kernel.splitlines() if "LoadPin:" in l and " pinned obj=" in l]
+      assert pinned and "-modules/lib/modules/" in pinned[0] and "-shrunk/" not in pinned[0], pinned
+      assert not [l for l in kernel.splitlines() if "LoadPin:" in l and " denied " in l], kernel
+    with subtest("its firewall is nftables' IPv4 family, and nothing goes through iptables"):
+      machine.wait_for_unit("nftables.service")
+      rules = machine.succeed("nft list ruleset")
+      assert "table ip tundra-fw" in rules and "table inet" not in rules, rules
+      assert "x_tables" not in machine.succeed("cat /proc/modules")
     with subtest("the store is on dm-verity, and the root is a tmpfs"):
       assert "ACTIVE" in machine.succeed("dmsetup info --target verity usr")
       assert machine.succeed("df --output=source /nix/store | tail -n1").strip() == "/dev/mapper/usr"

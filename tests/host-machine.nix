@@ -9,10 +9,17 @@
     # The test harness gives root an empty password, for logging in to a test by hand (test-instrumentation.nix); the
     # image has none, and the harness reaches the machine by its own shell, so the machine under test is as the image is.
     users.users.root.hashedPasswordFile = lib.mkForce null;
+    # NixOS's QEMU guest profile, which the harness brings, offers its initrd 9p and virtiofs, which the machine's
+    # kernel does not build (host/kernel). The test machine's initrd goes without them; the image's own has no such
+    # leave, so a module it names and the kernel lacks fails its build (`host-image`, the package).
+    boot.initrd.allowMissingModules = true;
     virtualisation = {
       fileSystems = lib.mkVMOverride { };
       directBoot.enable = false;
       mountHostNixStore = false;
+      # The harness's shared directories (xchg, shared) are 9p mounts, and the machine's kernel builds no 9p
+      # (host/kernel): the tests reach the machine by its console alone, and none copies through them.
+      sharedDirectories = lib.mkForce { };
       useEFIBoot = true;
     };
   };

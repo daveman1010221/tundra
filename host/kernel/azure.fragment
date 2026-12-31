@@ -41,6 +41,9 @@ CONFIG_HW_RANDOM_TPM=y
 
 # The image's own: the store on a dm-verity-checked erofs partition, the state disk under dm-crypt.
 CONFIG_DM_VERITY=y
+# dm-verity asks the crypto API for sha256, which the library (CRYPTO_LIB_SHA256) alone does not answer: built in,
+# since the store it checks is where anything loadable comes from. Found when the image's store would not open.
+CONFIG_CRYPTO_SHA256=y
 CONFIG_EROFS_FS=y
 CONFIG_DM_CRYPT=y
 # btrfs with zstd compression for the state disk, to try against ext4 (the maintainer, 2026-12-30), with fs-verity's
@@ -55,6 +58,9 @@ CONFIG_ZSTD_DECOMPRESS=y
 CONFIG_SECURITY_LOADPIN=y
 CONFIG_SECURITY_LOADPIN_ENFORCE=y
 CONFIG_SECURITY_LOADPIN_VERITY=y
+# LoadPin pins the filesystem the first module comes from, so the initrd loads none: what it needs is built in. Found
+# when it pinned the initrd for efivarfs, then refused every module from the store once the initrd was gone.
+CONFIG_EFIVAR_FS=y
 
 # Lockdown: confidentiality, as the maintainer's hosts (the maintainer, 2026-12-30), set in the build, not the command
 # line: whitey's own lines already say so (SECURITY_LOCKDOWN_LSM_EARLY, LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY).
