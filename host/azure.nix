@@ -62,15 +62,15 @@ let
   };
 in
 {
-  imports = [ "${modulesPath}/image/repart.nix" ./audit.nix ./firewall.nix ];
+  imports = [ "${modulesPath}/image/repart.nix" ./audit.nix ./firewall.nix ./kernel/module-key.nix ];
 
   # The machine's kernel: a hardened one of our own (host/kernel; Polar's docs/plans/node-base/kernel.md). Its modules
-  # are signed by kbuild's own throwaway key until the module key is built (that plan's build order, step 2): an image
-  # made with it is a test's, never published.
+  # are signed by Polar's module key, which Polar's build runner shows its build alone (host/kernel/module-key.nix);
+  # Tundra's own tests sign them with kbuild's throwaway key, and an image made so is a test's, never published.
   boot.kernelPackages = import ./kernel/kernel.nix {
     inherit pkgs;
     configfile = ./kernel/azure.config;
-    moduleKey = "throwaway";
+    moduleKey = config.tundra.host.moduleKey;
   };
   # Only what this kernel builds, as the maintainer's hosts have it: NixOS's default initrd modules name drivers it
   # does not build.
