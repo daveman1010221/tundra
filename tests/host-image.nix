@@ -42,6 +42,12 @@ let host = import ./host-machine.nix; in
       assert machine.succeed("cat /proc/sys/kernel/loadpin/enforce").strip() == "1"
       assert machine.succeed("cat /proc/sys/crypto/fips_enabled").strip() == "1"
       machine.fail("test -e /proc/sys/net/ipv6")
+      # A CPU limit holds (cpu.max, as Kubernetes sets it): a busy loop at a 10% quota for 4 seconds is given about 0.4
+      # seconds of CPU, never all of it (on the maintainer's whitey, which builds no CFS bandwidth, it took 4).
+      machine.execute("systemd-run --wait -q --unit cpu-limit-probe -p CPUQuota=10% -p RemainAfterExit=yes "
+                      "-- timeout 4 sh -c 'while :; do :; done'")
+      cpu = int(machine.succeed("systemctl show -P CPUUsageNSec cpu-limit-probe").strip()) / 1e9
+      assert cpu < 1.5, f"a busy loop at a 10% quota used {cpu:.2f} s of CPU in 4 s"
       # LoadPin pinned the store, the dm-verity device, and refused nothing: the initrd loads no module of its own, or
       # LoadPin would pin it and refuse the store once it is gone.
       kernel = machine.succeed("journalctl -k -b --no-pager -o cat")

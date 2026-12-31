@@ -62,6 +62,11 @@ CONFIG_SECURITY_LOADPIN_VERITY=y
 # when it pinned the initrd for efivarfs, then refused every module from the store once the initrd was gone.
 CONFIG_EFIVAR_FS=y
 
+# CPU limits: the fair scheduler's bandwidth control, which Kubernetes' CPU limits (cpu.max) are enforced by. Whitey's
+# builds none: there cpu.max exists (sched_ext's group bandwidth) and nothing enforces it, measured 2026-12-30 (a busy
+# loop at a 10% quota took all of a CPU).
+CONFIG_CFS_BANDWIDTH=y
+
 # Lockdown: confidentiality, as the maintainer's hosts (the maintainer, 2026-12-30), set in the build, not the command
 # line: whitey's own lines already say so (SECURITY_LOCKDOWN_LSM_EARLY, LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY).
 
