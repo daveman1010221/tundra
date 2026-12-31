@@ -26,9 +26,16 @@
     custodian.url = "github:daveman1010221/custodian";
     custodian.inputs.nixpkgs.follows = "nixpkgs";
     custodian.inputs.flake-utils.follows = "flake-utils";
+    # The builder Tundra's Rust programs are built crate by crate with, from their plans (rust.nix), and the nightly
+    # toolchain it builds with.
+    cargo-nix-plans.url = "github:daveman1010221/cargo-nix-plans";
+    cargo-nix-plans.inputs.nixpkgs.follows = "nixpkgs";
+    cargo-nix-plans.inputs.rust-overlay.follows = "rust-overlay";
+    rust-overlay.url = "github:oxalica/rust-overlay";
+    rust-overlay.inputs.nixpkgs.follows = "nixpkgs";
   };
 
-  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy, custodian }:
+  outputs = { self, nixpkgs, nixpkgs-host, flake-utils, vigil-rs, nix-container-lib, kube-nftpolicy, custodian, cargo-nix-plans, rust-overlay }:
     # x86_64 Linux, and aarch64 Linux: an Apple-silicon Mac's podman machine, or an arm64 server.
     flake-utils.lib.eachSystem [ "x86_64-linux" "aarch64-linux" ] (system:
       let
@@ -1509,7 +1516,18 @@
           root = ./.;
           fileset = pkgs.lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./checks ./pki ./policies ];
         };
-        tundraCheck = pkgs.rustPlatform.buildRustPackage {
+        # Built crate by crate from their plans (rust.nix), on the nightly toolchain; Tundra's own pkgs are unchanged.
+        rust = import ./rust.nix {
+          pkgs = import nixpkgs { inherit system; overlays = [ rust-overlay.overlays.default ]; };
+          inherit (pkgs) lib;
+          cargoNixPlans = cargo-nix-plans;
+          inherit system;
+        };
+        # The programs, from their plans.
+        tundraCheck = rust.programs.tundra-check;
+        tundraPki = rust.programs.tundra-pki;
+        # Their tests, run as Cargo runs them (the plans build the programs; these build them too, to test them).
+        tundraCheckTests = pkgs.rustPlatform.buildRustPackage {
           pname = "tundra-check";
           version = "0.1.0";
           src = rustSrc;
@@ -1520,7 +1538,7 @@
         };
         # The cluster's PKI (pki/): its CAs, one per trust domain, each component's certificate (none in
         # system:masters), and the kubeconfigs that name them. Run in the control plane, where its CAs are.
-        tundraPki = pkgs.rustPlatform.buildRustPackage {
+        tundraPkiTests = pkgs.rustPlatform.buildRustPackage {
           pname = "tundra-pki";
           version = "0.1.0";
           src = rustSrc;
@@ -1597,7 +1615,7 @@
           worker = nodes.worker.image;
         };
 
-        checks.tundra-check = tundraCheck;
+        checks.tundra-check = tundraCheckTests;
         checks.host-image = hostPkgs.testers.runNixOSTest ./tests/host-image.nix;
         # The topology's check (host/topology.jq), which decides whether a machine's node may start: what it accepts, and
         # each malformed topology it refuses, for its own reason.
@@ -1642,7 +1660,7 @@
         });
         checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
         checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
-        checks.tundra-pki = tundraPki;
+        checks.tundra-pki = tundraPkiTests;
         # cluster.sh's API port, read as a renewal run by its timer reads it (tests/api-port.sh).
         checks.cluster-api-port = pkgs.runCommand "tundra-cluster-api-port"
           { nativeBuildInputs = [ pkgs.bash pkgs.jq pkgs.dhall-json pkgs.coreutils ]; } ''
@@ -1652,6 +1670,7 @@
         packages = {
           kubernetes  = kubernetes;
           e2e-test    = e2eTest;
+          inherit (rust) plans planValidations unitGraphs inventory;
           tundra-check   = tundraCheck;
           tundra-pki     = tundraPki;
           node-image          = nodeImage;

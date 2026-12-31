@@ -1,5 +1,28 @@
 {
   "nodes": {
+    "cargo-nix-plans": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ],
+        "rust-overlay": [
+          "rust-overlay"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798755673,
+        "narHash": "sha256-9Wz4IqZCbF7F1f0JpV1bqsEEs/bXgTWkxdNfMYPrHOY=",
+        "owner": "daveman1010221",
+        "repo": "cargo-nix-plans",
+        "rev": "c780bdb7dbdb81c0069fab3e6580c01b957ee26b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "daveman1010221",
+        "repo": "cargo-nix-plans",
+        "type": "github"
+      }
+    },
     "custodian": {
       "inputs": {
         "flake-utils": [
@@ -125,13 +148,35 @@
     },
     "root": {
       "inputs": {
+        "cargo-nix-plans": "cargo-nix-plans",
         "custodian": "custodian",
         "flake-utils": "flake-utils",
         "kube-nftpolicy": "kube-nftpolicy",
         "nix-container-lib": "nix-container-lib",
         "nixpkgs": "nixpkgs",
         "nixpkgs-host": "nixpkgs-host",
+        "rust-overlay": "rust-overlay",
         "vigil-rs": "vigil-rs"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798708126,
+        "narHash": "sha256-sT3h7y+LNJZb9RojEr6/eHUKUxtVo3RShpQ3IQosz60=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "a1f0647af3cee99ebb5588c72b326ec46437bd9f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
       }
     },
     "systems": {
