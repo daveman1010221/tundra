@@ -69,40 +69,44 @@
         k8sTag         = "v${k8sVersion}";
         k8sMinor       = builtins.elemAt (pkgs.lib.splitString "." k8sVersion) 1;
         k8sSha256      = "sha256-iSlaw3XrD9/migaW2BvmFXcdayfHrZu2ddxv/Q0s5fM=";
-        coreDNSVersion = "1.14.6";
-
-        # ── CoreDNS OCI image ─────────────────────────────────────────────────
-        # Fetched by Nix at build time and bundled into the node image.
-        # The image-preload service imports it into containerd before
-        # kubelet starts, so CoreDNS is available without any network access
-        # at cluster init time.
-        #
-        # To update: set sha256 = pkgs.lib.fakeHash, run `nix build`, copy
-        # the correct hash from the error output, replace fakeHash with it.
-        coreDNSImage = pkgs.dockerTools.pullImage {
-          imageName      = "registry.k8s.io/coredns/coredns";
-          imageDigest    = "sha256:900f9c109f7a33545d3c811516e8376df9019147b750f5ce3e254468769176ea";
-          # The digest names the image for every architecture; what is fetched is this system's, so its hash is too.
-          sha256         = {
-            x86_64-linux  = "sha256-FBp3wbQ9tkw9nf5w1tgs6ysx8UBBHaHxUHL7TJYK9L0=";
-            aarch64-linux = "sha256-w7qlO6fLE8JCVxIBBokc32nNL6yioP8fijgYUxyhHp0=";
-          }.${system};
-          finalImageName = "registry.k8s.io/coredns/coredns";
-          finalImageTag  = "v${coreDNSVersion}";
+        # ── CoreDNS and the pause image, built from source ────────────────────
+        # Every image a node carries is built here, as Kubernetes is, never pulled from a registry: a build in Polar's pod
+        # fetches only sources, and a node boots with no registry in reach (the maintainer, 2026-12-25: "we will end up
+        # building everything from source"; 2026-12-31, when Polar's first build of Tundra could not fetch the two images
+        # pulled before). Both are preloaded (imagePreloadScript) and pinned, so the kubelet never collects them; their
+        # names are Tundra's own (tundra.invalid), since neither is the upstream registry's image.
+        coreDNSVersion = pkgs.coredns.version;
+        coreDNSImage = pkgs.dockerTools.buildImage {
+          name = "tundra.invalid/coredns";
+          tag = "v${coreDNSVersion}";
+          copyToRoot = [ pkgs.coredns ];
+          # As upstream's image runs it: its user, the one the Deployment holds it to (runAsUser 65532).
+          config = { Entrypoint = [ "/bin/coredns" ]; User = "65532:65532"; };
+          compressor = "none";
         };
 
-        # ── the pause image ───────────────────────────────────────────────────
-        # Every pod's sandbox (containerd's pinned `sandbox` image), fetched by Nix and preloaded like CoreDNS's, so a
-        # node pulls nothing to run its first pod: a machine that boots with no registry in reach still runs pods.
-        pauseImage = pkgs.dockerTools.pullImage {
-          imageName      = "registry.k8s.io/pause";
-          imageDigest    = "sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4";
-          sha256         = {
-            x86_64-linux  = "sha256-cUFZbZrduX9FQBtrZnceMqXtK0qgRwFqySZT2YlPOJs=";
-            aarch64-linux = "sha256-M8EdukbZ0cHiswRfkKo1umwnq0eCcvCbWHvMCISpFac=";
-          }.${system};
-          finalImageName = "registry.k8s.io/pause";
-          finalImageTag  = "3.10.2";
+        # Every pod's sandbox (containerd's pinned `sandbox` image): Kubernetes' own pause, compiled from the source the
+        # kubelet is built from, static, at the version its Makefile names.
+        pauseVersion = "3.10.2";
+        pause = pkgs.stdenv.mkDerivation {
+          pname = "pause";
+          version = pauseVersion;
+          src = kubernetesSrc;
+          buildInputs = [ pkgs.glibc.static ];
+          dontConfigure = true;
+          buildPhase = ''
+            grep -qx 'TAG ?= ${pauseVersion}' build/pause/Makefile
+            $CC -Os -Wall -Werror -static -DVERSION=v${pauseVersion} -o pause build/pause/linux/pause.c
+          '';
+          installPhase = "install -Dm755 pause $out/bin/pause";
+        };
+        pauseImage = pkgs.dockerTools.buildImage {
+          name = "tundra.invalid/pause";
+          tag = pauseVersion;
+          copyToRoot = [ pause ];
+          # As upstream's image runs it.
+          config = { Entrypoint = [ "/bin/pause" ]; User = "65535:65535"; };
+          compressor = "none";
         };
 
         # ── packages from nixpkgs ─────────────────────────────────────────────
@@ -633,7 +637,7 @@
                   NoNewKeyring = true
           # The pause image, preloaded (pauseImage).
           [plugins."io.containerd.cri.v1.images".pinned_images]
-            sandbox = "registry.k8s.io/pause:3.10.2"
+            sandbox = "tundra.invalid/pause:${pauseVersion}"
           [plugins."io.containerd.cri.v1.images".registry]
             config_path = "/etc/containerd/certs.d"
         '';
@@ -908,7 +912,7 @@
                     dnsPolicy = "Default";
                     containers = [ {
                       name = "coredns";
-                      image = "registry.k8s.io/coredns/coredns:v${coreDNSVersion}";
+                      image = "tundra.invalid/coredns:v${coreDNSVersion}";
                       imagePullPolicy = "Never";
                       args = [ "-conf" "/etc/coredns/Corefile" ];
                       volumeMounts = [ { name = "config-volume"; mountPath = "/etc/coredns"; readOnly = true; } ];

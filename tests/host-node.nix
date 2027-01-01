@@ -62,7 +62,7 @@ let host = import ./host-machine.nix; in
       import json
       held = json.loads(in_node("crictl --runtime-endpoint unix:///run/containerd/containerd.sock images -o json"))["images"]
       pinned = {tag: image.get("pinned") for image in held for tag in image["repoTags"]}
-      for name in ["tundra.invalid/carried:1", "registry.k8s.io/coredns/coredns:", "registry.k8s.io/pause:"]:
+      for name in ["tundra.invalid/carried:1", "tundra.invalid/coredns:", "tundra.invalid/pause:"]:
         found = [tag for tag in pinned if tag.startswith(name)]
         assert found and all(pinned[tag] for tag in found), f"{name}: {pinned}"
     with subtest("the node's first process is published for the machine, at /run/tundra/node/pid"):
