@@ -210,6 +210,9 @@ deployment above Tundra. Before an event leaves the node, `tundra-check`'s libra
 level, and the command is in it), and marks the event. It never drops the event: a record dropped for looking secret
 would be a way to act unrecorded.
 
+**Rootless and the STIG.** Why a rootless node meets the intent of the rules written for a cluster run as root, control
+by control, for an authorization package: [docs/rootless-and-the-stig.md](docs/rootless-and-the-stig.md).
+
 **Admission.** Every policy runs inside the API server, as CEL; there are no webhooks.
 - **Pod Security** enforces `restricted` for every namespace by default, and exempts nothing by name.
   - A namespace that can't meet `restricted` is labelled `pod-security.kubernetes.io/enforce=privileged`. There,
