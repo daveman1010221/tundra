@@ -1662,6 +1662,22 @@
             preloadImages.carried = pkgs.dockerTools.buildImage { name = "tundra.invalid/carried"; tag = "1"; };
           };
         });
+        # A build action's own /proc as Polar's runner mounts it (tests/host-action-proc.nix).
+        checks.host-action-proc = hostPkgs.testers.runNixOSTest (import ./tests/host-action-proc.nix {
+          builds = mkNodes {
+            tag = "${k8sVersion}-test";
+            preloadImages.action-proc = pkgs.dockerTools.buildImage {
+              name = "tundra.invalid/action-proc";
+              tag = "1";
+              copyToRoot = pkgs.buildEnv {
+                name = "action-proc-root";
+                paths = [ pkgs.bashInteractive pkgs.coreutils pkgs.findutils pkgs.util-linux ];
+                pathsToLink = [ "/bin" ];
+              };
+              compressor = "none";
+            };
+          };
+        });
         checks.host-cluster = hostPkgs.testers.runNixOSTest (import ./tests/host-cluster.nix { builds = nodeBuilds; });
         checks.host-late-disk = hostPkgs.testers.runNixOSTest (import ./tests/host-late-disk.nix { builds = nodeBuilds; });
         checks.tundra-pki = tundraPkiTests;
