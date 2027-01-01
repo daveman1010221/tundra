@@ -60,10 +60,16 @@ Tundra uses user namespaces to contain, and narrows that kernel surface with:
   unprivileged BPF off by default, hardened usercopy, memory zeroed on allocation, Landlock and Yama built in.
 - **No ptrace at all** (`kernel.yama.ptrace_scope = 3`, `host/node.nix:610`), so root in the node cannot read another
   process, the custodian's keys included.
+- **Polar's own confinement**, on top of the node's: every Polar workload installs Landlock and seccomp on itself as it
+  starts (polar-lock), each agent's grants taken from its declared settings. Polar's build runner holds each build
+  action in user, mount, PID, network, IPC and UTS namespaces of its own, under its own seccomp profile
+  (`polar/runner.json`, which the node carries), with Landlock on what the action may write and run.
 
 What remains, stated plainly: `io_uring` is enabled in the machine's kernel (a frequent source of kernel bugs), and the
 creation of unprivileged user namespaces is not restricted to the node and the build runner, as Ubuntu's AppArmor
-restriction would do. Both are candidates for further narrowing.
+restriction would do. Both are candidates for further narrowing. Any such restriction must keep Polar's build runner
+allowed: each build action is made in user namespaces of its own, and a build may make one more inside (nixpkgs' image
+builder maps one to run `systemd-repart`), which the runner's profile permits by design.
 
 ## 5. A worked example: the /proc masks
 
@@ -79,7 +85,10 @@ masks; their cost is low.
 
 Polar's build runner, which gives each build action its own PID namespace, mounts a partial procfs there
 (`subset=pid`): only the action's own processes, and none of the host-wide files at all. It needs no unmasking, and
-`tests/host-action-proc.nix` holds it on every node.
+`tests/host-action-proc.nix` holds it on every node. It has a price, chosen knowingly to keep the masks: the action's
+`/proc` holds no system files, so Polar's own code asks the kernel instead (`sysinfo(2)` for memory, `gethostname()` for
+the node's name), and another project's build that reads `/proc/meminfo`, `/proc/cpuinfo` or `/proc/stat` fails under
+Polar where it would pass under Nix, naming the file.
 
 ## 6. Gaps found while writing this
 
@@ -90,5 +99,5 @@ Polar's build runner, which gives each build action its own PID namespace, mount
 - `host/node.nix:604-606` calls `net.ipv4.ip_forward = 1` on the machine "a divergence from a STIG rule … to write down
   with the NixOS STIG's". It has no record yet, and no rule id.
 - Polar's `docs/plans/node-base/hardening.md` speaks of seventeen rules that assume a root-run cluster, but lists them
-  nowhere; section 3 above names the ones that matter. The same document still calls V-242403 "marked for review",
-  though it was decided on 2026-12-13.
+  nowhere, and still calls V-242403 "marked for review", though it was decided on 2026-12-13. Polar's to correct; it
+  will point to section 3 above.
