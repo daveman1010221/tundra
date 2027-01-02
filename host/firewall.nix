@@ -16,6 +16,9 @@ let
 in
 {
   networking.firewall.enable = false;
+  # The loopback, trusted as NixOS's firewall trusts it, but only while it is on (firewall.nix sets this under
+  # `cfg.enable`): untrusted, a new connection on it is refused, a lookup sent to systemd-resolved's stub among them.
+  networking.firewall.trustedInterfaces = [ "lo" ];
   networking.nftables.enable = true;
   networking.nftables.tables."tundra-fw" = {
     family = "ip";

@@ -24,6 +24,8 @@ let host = import ./host-machine.nix; in
           return abi < 0;
         }
       '')
+      # To ask the machine's resolver itself, as a static program does.
+      pkgs.dnsutils
     ];
     services.udev.extraRules = lib.mkAfter ''
       SUBSYSTEM=="ptp", ATTR{clock_name}=="KVM virtual PTP", SYMLINK += "ptp_hyperv"
@@ -59,6 +61,12 @@ let host = import ./host-machine.nix; in
       rules = machine.succeed("nft list ruleset")
       assert "table ip tundra-fw" in rules and "table inet" not in rules, rules
       assert "x_tables" not in machine.succeed("cat /proc/modules")
+    with subtest("its own resolver answers a lookup over the loopback, which its firewall trusts as NixOS's does"):
+      # A static program (Polar's, with musl) asks the stub systemd-resolved listens on, as /etc/resolv.conf names it:
+      # a new connection on the loopback, refused by the firewall's input chain unless the loopback is trusted.
+      machine.wait_for_unit("systemd-resolved.service")
+      answer = machine.succeed("dig +short +time=3 +tries=1 @127.0.0.53 localhost").strip()
+      assert answer == "127.0.0.1", answer
     with subtest("the store is on dm-verity, and the root is a tmpfs"):
       assert "ACTIVE" in machine.succeed("dmsetup info --target verity usr")
       assert machine.succeed("df --output=source /nix/store | tail -n1").strip() == "/dev/mapper/usr"
